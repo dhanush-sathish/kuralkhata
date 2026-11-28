@@ -1,0 +1,14 @@
+.env
+.env.local
+node_modules/
+dist/
+api/node_modules/
+api/dist/
+web/node_modules/
+web/dist/
+e2e/node_modules/
+e2e/test-results/
+e2e/playwright-report/
+*.log
+.DS_Store
+Thumbs.db

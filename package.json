@@ -1,0 +1,10 @@
+{
+  "name": "kuralkhata-workspace",
+  "version": "1.0.0",
+  "private": true,
+  "description": "KuralKhata voice-first digital ledger for Tamil Nadu maligai kadais",
+  "scripts": {
+    "test:e2e": "npm --prefix e2e test",
+    "build": "npm --prefix api run build && npm --prefix web run build"
+  }
+}

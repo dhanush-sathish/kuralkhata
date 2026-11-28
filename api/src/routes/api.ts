@@ -1,0 +1,380 @@
+import express from 'express';
+import type pg from 'pg';
+import type { AppConfig } from '../config.js';
+import { resetDemoData } from '../db/seed.js';
+import {
+  AppError,
+  generate_whatsapp_reminder,
+  get_customer_history,
+  get_dashboard_summary,
+  list_customers,
+  list_entries,
+  log_customer_khata,
+  log_general_ledger,
+  query_customer_balance,
+  undo_entry,
+} from '../services/ledger.js';
+import { extractActions, type ParseExtractionResult } from '../services/parser.js';
+import { resolveActions } from '../services/resolver.js';
+import type { PendingClarification, ResolvedAction } from '../types.js';
+import { formatInr } from '../utils/format.js';
+
+export interface RouterDeps {
+  pool: pg.Pool;
+  config: AppConfig;
+  isReady: () => boolean;
+}
+
+export function createApiRouter(deps: RouterDeps): express.Router {
+  const router = express.Router();
+  const { pool, config, isReady } = deps;
+
+  router.get('/health', async (_req, res) => {
+    if (!isReady()) {
+      res.status(503).json({ status: 'starting', db: 'initializing' });
+      return;
+    }
+    try {
+      await pool.query('SELECT 1');
+      res.json({ status: 'ok', db: 'connected', provider: config.dbProvider });
+    } catch (err) {
+      res.status(503).json({
+        status: 'error',
+        db: 'disconnected',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  router.get('/meta', (_req, res) => {
+    res.json({
+      shop_name: config.shopName,
+      timezone: config.shopTimezone,
+      db_provider: config.dbProvider,
+      gemini_configured: Boolean(config.geminiApiKey),
+      gemini_model: config.geminiApiKey ? config.geminiModel : null,
+      seed_demo_data: config.seedDemoData,
+      enable_demo_reset: config.enableDemoReset,
+    });
+  });
+
+  router.get('/dashboard', async (_req, res, next) => {
+    try {
+      const summary = await get_dashboard_summary({ pool, timezone: config.shopTimezone });
+      res.json(summary);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/customers', async (req, res, next) => {
+    try {
+      const search = typeof req.query.q === 'string' ? req.query.q : '';
+      const customers = await list_customers(search, { pool });
+      res.json({ customers });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/customers/:id/balance', async (req, res, next) => {
+    try {
+      const id = Number(req.params.id);
+      const result = await query_customer_balance(id, { pool });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/customers/:id/history', async (req, res, next) => {
+    try {
+      const id = Number(req.params.id);
+      const result = await get_customer_history(id, { pool });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/customers/:id/reminder', async (req, res, next) => {
+    try {
+      const id = Number(req.params.id);
+      const result = await generate_whatsapp_reminder(id, {
+        pool,
+        shop_name: config.shopName,
+      });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/entries', async (req, res, next) => {
+    try {
+      const ledger =
+        req.query.ledger === 'general' || req.query.ledger === 'khata'
+          ? req.query.ledger
+          : undefined;
+      const customerId = req.query.customer_id ? Number(req.query.customer_id) : undefined;
+      const limit = req.query.limit ? Number(req.query.limit) : 50;
+      const entries = await list_entries({
+        pool,
+        ledger,
+        customer_id: Number.isInteger(customerId) ? customerId : undefined,
+        limit: Number.isFinite(limit) ? limit : 50,
+      });
+      res.json({ entries });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/ledger/general', async (req, res, next) => {
+    try {
+      const { item, qty = 1, unit = 'unit', amount_inr, payment_mode, idempotency_key, notes } =
+        req.body ?? {};
+      const result = await log_general_ledger(item, Number(qty), unit, Number(amount_inr), payment_mode, {
+        pool,
+        idempotency_key,
+        notes,
+      });
+      res.status(result.duplicate ? 200 : 201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/ledger/khata', async (req, res, next) => {
+    try {
+      const {
+        customer_id,
+        items_list = [],
+        total_amount_inr,
+        entry_type,
+        payment_mode,
+        idempotency_key,
+        notes,
+      } = req.body ?? {};
+      const result = await log_customer_khata(
+        Number(customer_id),
+        items_list,
+        Number(total_amount_inr),
+        entry_type,
+        {
+          pool,
+          payment_mode,
+          idempotency_key,
+          notes,
+        }
+      );
+      res.status(result.duplicate ? 200 : 201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/ledger/undo', async (req, res, next) => {
+    try {
+      const { entry_id, idempotency_key } = req.body ?? {};
+      const result = await undo_entry(
+        entry_id !== undefined ? Number(entry_id) : undefined,
+        { pool, idempotency_key }
+      );
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/parse', async (req, res, next) => {
+    try {
+      const { text, stt_confidence, context } = req.body ?? {};
+      if (typeof text !== 'string' || !text.trim()) {
+        throw new AppError('text is required for /api/parse');
+      }
+
+      const pendingContext = (context?.pending as PendingClarification | undefined) ?? null;
+
+      let extraction: ParseExtractionResult;
+      if (pendingContext) {
+        extraction = {
+          actions: [],
+          parser_mode: 'rules',
+          notice: config.geminiApiKey ? null : 'Voice AI key not set - using built-in parser',
+        };
+      } else {
+        extraction = await extractActions(text, config);
+      }
+
+      const resolved = await resolveActions({
+        pool,
+        shopName: config.shopName,
+        drafts: extraction.actions,
+        sttConfidence: typeof stt_confidence === 'number' ? stt_confidence : undefined,
+        pendingContext,
+        rawText: text,
+        parserMode: extraction.parser_mode,
+        notice: extraction.notice,
+      });
+
+      res.json(resolved);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/execute', async (req, res, next) => {
+    try {
+      const { actions } = (req.body ?? {}) as { actions?: ResolvedAction[] };
+      if (!Array.isArray(actions) || actions.length === 0) {
+        throw new AppError('actions array is required for /api/execute');
+      }
+
+      const results: Array<{
+        action_index: number;
+        intent: string;
+        ok: boolean;
+        duplicate?: boolean;
+        message_ta: string;
+        message_en: string;
+        balance_inr?: number | null;
+        entry?: unknown;
+        error?: string;
+      }> = [];
+
+      for (const action of actions) {
+        try {
+          if (action.intent === 'general_sale') {
+            const firstItem = action.items?.[0] ?? { item: 'groceries', qty: 1, unit: 'unit' };
+            const saved = await log_general_ledger(
+              firstItem.item,
+              firstItem.qty,
+              firstItem.unit,
+              Number(action.amount_inr),
+              (action.payment_mode === 'upi' ? 'upi' : 'cash') as 'cash' | 'upi',
+              {
+                pool,
+                idempotency_key: action.idempotency_key,
+              }
+            );
+            results.push({
+              action_index: action.action_index,
+              intent: action.intent,
+              ok: true,
+              duplicate: saved.duplicate,
+              message_ta: saved.message_ta,
+              message_en: saved.message_en,
+              entry: saved.entry,
+            });
+          } else if (action.intent === 'khata_credit' || action.intent === 'khata_repayment') {
+            const saved = await log_customer_khata(
+              Number(action.customer_id),
+              action.items ?? [],
+              Number(action.amount_inr),
+              action.intent === 'khata_credit' ? 'credit' : 'repayment',
+              {
+                pool,
+                payment_mode: action.payment_mode === 'upi' ? 'upi' : 'cash',
+                idempotency_key: action.idempotency_key,
+              }
+            );
+            results.push({
+              action_index: action.action_index,
+              intent: action.intent,
+              ok: true,
+              duplicate: saved.duplicate,
+              message_ta: saved.message_ta,
+              message_en: saved.message_en,
+              balance_inr: saved.balance_inr,
+              entry: saved.entry,
+            });
+          } else if (action.intent === 'undo') {
+            const targetId = (action as ResolvedAction & { target_entry_id?: number })
+              .target_entry_id;
+            const undone = await undo_entry(targetId, {
+              pool,
+              idempotency_key: action.idempotency_key,
+            });
+            results.push({
+              action_index: action.action_index,
+              intent: action.intent,
+              ok: true,
+              duplicate: undone.duplicate,
+              message_ta: undone.message_ta,
+              message_en: undone.message_en,
+              balance_inr: undone.customer_balance_inr,
+              entry: undone.reversal_entry,
+            });
+          } else if (action.intent === 'balance_query') {
+            const bal = await query_customer_balance(Number(action.customer_id), { pool });
+            results.push({
+              action_index: action.action_index,
+              intent: action.intent,
+              ok: true,
+              message_ta: bal.message_ta,
+              message_en: bal.message_en,
+              balance_inr: bal.balance_inr,
+            });
+          } else if (action.intent === 'whatsapp_reminder') {
+            const rem = await generate_whatsapp_reminder(Number(action.customer_id), {
+              pool,
+              shop_name: config.shopName,
+            });
+            results.push({
+              action_index: action.action_index,
+              intent: action.intent,
+              ok: true,
+              message_ta: rem.message_ta,
+              message_en: rem.message_en,
+              balance_inr: rem.balance_inr,
+            });
+          } else {
+            throw new AppError(`Unsupported action intent: ${String(action.intent)}`);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          results.push({
+            action_index: action.action_index,
+            intent: action.intent,
+            ok: false,
+            message_ta: `பிழை: ${msg}`,
+            message_en: `Error: ${msg}`,
+            error: msg,
+          });
+        }
+      }
+
+      const allOk = results.every((r) => r.ok);
+      const summaryTa = results.map((r) => r.message_ta).join(' ');
+      const summaryEn = results.map((r) => r.message_en).join(' ');
+
+      res.status(allOk ? 200 : 207).json({
+        ok: allOk,
+        message_ta: summaryTa || `₹${formatInr(0)}`,
+        message_en: summaryEn,
+        results,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/demo/reset', async (_req, res, next) => {
+    try {
+      if (!config.enableDemoReset) {
+        throw new AppError('Demo reset is disabled (ENABLE_DEMO_RESET=false).', 403, 'FORBIDDEN');
+      }
+      await resetDemoData(pool, config.shopTimezone);
+      res.json({
+        ok: true,
+        message_ta: 'மாதிரி தரவுகள் மீட்டமைக்கப்பட்டன.',
+        message_en: 'Demo data has been reset.',
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  return router;
+}

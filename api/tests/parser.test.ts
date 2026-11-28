@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  convertSpokenNumbersToDigits,
+  extractActions,
+  parseWithRules,
+  splitMultiCommands,
+} from '../src/services/parser.js';
+
+test('Tamil and Tanglish number words convert accurately', () => {
+  assert.equal(convertSpokenNumbersToDigits('nooru muppadhu'), '130');
+  assert.equal(convertSpokenNumbersToDigits('irunooru'), '200');
+  assert.equal(convertSpokenNumbersToDigits('aayiram'), '1000');
+  assert.equal(convertSpokenNumbersToDigits('oru aayiram irunooru'), '1200');
+  assert.equal(convertSpokenNumbersToDigits('arai kilo arisi'), '0.5 kilo arisi');
+  assert.equal(convertSpokenNumbersToDigits('rendu packet paal'), '2 packet paal');
+  assert.equal(convertSpokenNumbersToDigits('நூறு முப்பது ரூபாய்'), '130 ரூபாய்');
+});
+
+test('Thousand-separator commas do not split commands while multi-commands do', () => {
+  const single = splitMultiCommands('Murugan-ku 1,380 rupees credit podu');
+  assert.equal(single.length, 1);
+
+  const multi = splitMultiCommands(
+    'Murugan account-la 130 rupees credit podu, general ledger-la 45 rupees milk cash sale add pannu'
+  );
+  assert.equal(multi.length, 2);
+});
+
+test('Two-command Tanglish sentence produces two independent actions', () => {
+  const actions = parseWithRules(
+    'Murugan account-la 130 rupees credit podu, general ledger-la 45 rupees milk cash sale add pannu'
+  );
+  assert.equal(actions.length, 2);
+
+  assert.equal(actions[0].intent, 'khata_credit');
+  assert.equal(actions[0].customer_name?.toLowerCase(), 'murugan');
+  assert.equal(actions[0].amount_inr, 130);
+
+  assert.equal(actions[1].intent, 'general_sale');
+  assert.equal(actions[1].amount_inr, 45);
+  assert.equal(actions[1].payment_mode, 'cash');
+  assert.equal(actions[1].items[0]?.item, 'milk');
+});
+
+test('Item aliases, fractions, units, and customer suffixes parse accurately', () => {
+  const credit = parseWithRules('Murugan-ku arai kilo sakkarai nooru muppadhu rupees credit podu');
+  assert.equal(credit.length, 1);
+  assert.equal(credit[0].intent, 'khata_credit');
+  assert.equal(credit[0].customer_name?.toLowerCase(), 'murugan');
+  assert.equal(credit[0].amount_inr, 130);
+  assert.equal(credit[0].items[0]?.item, 'sugar');
+  assert.equal(credit[0].items[0]?.qty, 0.5);
+  assert.equal(credit[0].items[0]?.unit, 'kg');
+
+  const repay = parseWithRules('Anvar irunooru rupees thandhaanga');
+  assert.equal(repay[0].intent, 'khata_repayment');
+  assert.equal(repay[0].customer_name?.toLowerCase(), 'anvar');
+  assert.equal(repay[0].amount_inr, 200);
+
+  const bal = parseWithRules('Muruganoda baakki evlo');
+  assert.equal(bal[0].intent, 'balance_query');
+  assert.equal(bal[0].customer_name?.toLowerCase(), 'murugan');
+
+  const rem = parseWithRules('Selvi-ku whatsapp reminder anuppu');
+  assert.equal(rem[0].intent, 'whatsapp_reminder');
+  assert.equal(rem[0].customer_name?.toLowerCase(), 'selvi');
+
+  const undo = parseWithRules('last entry cancel pannu undo');
+  assert.equal(undo[0].intent, 'undo');
+});
+
+test('500 g quantity is not confused with amount_inr', () => {
+  const actions = parseWithRules('500 g paruppu 90 rupees upi sale');
+  assert.equal(actions[0].intent, 'general_sale');
+  assert.equal(actions[0].amount_inr, 90);
+  assert.equal(actions[0].payment_mode, 'upi');
+  assert.equal(actions[0].items[0]?.item, 'toor dal');
+  assert.equal(actions[0].items[0]?.qty, 500);
+  assert.equal(actions[0].items[0]?.unit, 'g');
+});
+
+test('Gemini failure or missing key falls back silently to rule-based parser', async () => {
+  const noKey = await extractActions('Selvi 150 credit podu', {
+    geminiApiKey: '',
+    geminiModel: 'gemini-2.5-flash',
+  });
+  assert.equal(noKey.parser_mode, 'rules');
+  assert.equal(noKey.actions[0].intent, 'khata_credit');
+  assert.equal(noKey.actions[0].amount_inr, 150);
+
+  const failingFetch = (async () =>
+    new Response('Upstream error', { status: 500 })) as unknown as typeof fetch;
+  const httpFail = await extractActions(
+    'Selvi 150 credit podu',
+    { geminiApiKey: 'fake-key', geminiModel: 'gemini-2.5-flash' },
+    failingFetch
+  );
+  assert.equal(httpFail.parser_mode, 'rules');
+  assert.match(httpFail.notice || '', /fell back/i);
+  assert.equal(httpFail.actions[0].amount_inr, 150);
+
+  const badJsonFetch = (async () =>
+    new Response(
+      JSON.stringify({ candidates: [{ content: { parts: [{ text: '{not-valid-json' }] } }] }),
+      { status: 200 }
+    )) as unknown as typeof fetch;
+  const badJson = await extractActions(
+    'Selvi 200 credit podu',
+    { geminiApiKey: 'fake-key', geminiModel: 'gemini-2.5-flash' },
+    badJsonFetch
+  );
+  assert.equal(badJson.parser_mode, 'rules');
+  assert.equal(badJson.actions[0].amount_inr, 200);
+});
