@@ -1,3 +1,4 @@
+import { Clock, RotateCcw } from 'lucide-react';
 import type { LedgerEntryRecord } from '../types';
 
 interface TransactionCardProps {
@@ -38,64 +39,59 @@ export function TransactionCard({ entry, timezone, onUndo }: TransactionCardProp
       : entry.entry_type;
 
   const title = entry.customer_name
-    ? `${entry.customer_name} (${entry.customer_area || ''}) • ${itemsText}`
-    : `General Sale • ${itemsText}`;
+    ? `${entry.customer_name}${entry.customer_area ? ` (${entry.customer_area})` : ''} • ${itemsText}`
+    : `Counter Sale • ${itemsText}`;
 
-  const typeLabel =
+  const typeBadge =
     entry.entry_type === 'credit'
-      ? 'CREDIT'
+      ? { label: 'UDHAAR +₹', classes: 'bg-[#FEF3C7] text-[#B45309]' }
       : entry.entry_type === 'repayment'
-        ? 'REPAID'
+        ? { label: 'REPAID -₹', classes: 'bg-[#D1FAE5] text-[#047857]' }
         : entry.entry_type === 'reversal'
-          ? `UNDO #${entry.reverses_entry_id}`
-          : entry.payment_mode.toUpperCase();
+          ? { label: `UNDO #${entry.reverses_entry_id}`, classes: 'bg-slate-200 text-slate-700' }
+          : entry.payment_mode === 'upi'
+            ? { label: 'UPI SALE', classes: 'bg-teal-50 text-[#0F766E]' }
+            : { label: 'CASH SALE', classes: 'bg-[#D1FAE5] text-[#047857]' };
 
   return (
     <div
-      className={`rounded-2xl border p-3.5 shadow-sm ${
+      className={`rounded-2xl border p-3.5 transition ${
         isReversal
-          ? 'border-slate-200 bg-slate-100'
+          ? 'border-slate-200 bg-slate-100/80'
           : isReversed
             ? 'border-slate-200 bg-slate-50 opacity-75'
-            : 'border-slate-200 bg-white'
+            : 'border-slate-200 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.04)]'
       }`}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-1.5 mb-1">
-            <span
-              className={`rounded-md px-2 py-0.5 text-xs font-bold ${
-                entry.entry_type === 'credit'
-                  ? 'bg-rose-100 text-rose-800'
-                  : entry.entry_type === 'repayment'
-                    ? 'bg-emerald-100 text-emerald-800'
-                    : entry.entry_type === 'reversal'
-                      ? 'bg-slate-200 text-slate-800'
-                      : 'bg-teal-100 text-teal-800'
-              }`}
-            >
-              {typeLabel}
+          <div className="flex flex-wrap items-center gap-1.5 mb-1.5">
+            <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${typeBadge.classes}`}>
+              {typeBadge.label}
             </span>
 
             {isReversal ? (
-              <span className="rounded-md bg-slate-200 px-2 py-0.5 text-xs font-semibold text-slate-700">
+              <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
                 reversal
               </span>
             ) : isReversed ? (
-              <span className="rounded-md bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-900">
+              <span className="rounded-full bg-[#FEE2E2] px-2 py-0.5 text-[11px] font-semibold text-[#DC2626]">
                 reversed
               </span>
             ) : (
-              <span className="rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-xs font-semibold text-emerald-800">
+              <span className="rounded-full bg-[#D1FAE5]/70 px-2 py-0.5 text-[11px] font-semibold text-[#047857]">
                 saved
               </span>
             )}
 
-            <span className="text-xs text-slate-500">{formatTime(entry.created_at, timezone)}</span>
+            <span className="inline-flex items-center gap-1 text-xs text-slate-500">
+              <Clock className="h-3 w-3" />
+              {formatTime(entry.created_at, timezone)}
+            </span>
           </div>
 
           <p
-            className={`text-base font-semibold text-slate-900 break-words ${
+            className={`text-sm font-semibold text-slate-900 break-words leading-snug ${
               isReversed ? 'line-through text-slate-500' : ''
             }`}
           >
@@ -105,13 +101,13 @@ export function TransactionCard({ entry, timezone, onUndo }: TransactionCardProp
 
         <div className="shrink-0 text-right flex flex-col items-end gap-1.5">
           <span
-            className={`text-lg font-extrabold ${
+            className={`font-mono tabular-nums text-base font-bold ${
               isReversed || isReversal
                 ? 'text-slate-500 line-through'
                 : entry.entry_type === 'credit'
-                  ? 'text-rose-700'
+                  ? 'text-[#B45309]'
                   : entry.entry_type === 'repayment'
-                    ? 'text-emerald-700'
+                    ? 'text-[#047857]'
                     : 'text-slate-900'
             }`}
           >
@@ -122,8 +118,9 @@ export function TransactionCard({ entry, timezone, onUndo }: TransactionCardProp
             <button
               type="button"
               onClick={() => onUndo(entry)}
-              className="min-h-[48px] min-w-[64px] rounded-xl border border-slate-300 bg-slate-50 px-3 py-1.5 text-sm font-bold text-slate-700 active:bg-slate-200"
+              className="min-h-[48px] inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100 active:bg-slate-200"
             >
+              <RotateCcw className="h-3.5 w-3.5" />
               Undo
             </button>
           )}
