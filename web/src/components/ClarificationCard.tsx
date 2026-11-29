@@ -1,4 +1,4 @@
-import { HelpCircle, MapPin, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import type { PendingClarification } from '../types';
 
 interface ClarificationCardProps {
@@ -20,23 +20,20 @@ export function ClarificationCard({
 }: ClarificationCardProps) {
   return (
     <div
-      className="rounded-2xl border border-amber-300 bg-[#FEF3C7]/70 p-4 shadow-sm"
+      className="rounded-2xl border-2 border-[#D99B00] bg-[#FEF9E7] p-4 space-y-3"
       data-testid="clarification-card"
     >
       <div className="flex items-start justify-between gap-3">
-        <div className="flex items-start gap-2.5 min-w-0">
-          <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-200/80 text-[#B45309]">
-            <HelpCircle className="h-4 w-4" />
-          </div>
-          <div className="min-w-0">
-            <p className="text-base font-bold text-slate-900">{pending.question_en}</p>
-            <p className="text-sm font-semibold text-amber-900 mt-0.5">{pending.question_ta}</p>
-          </div>
+        <div className="min-w-0">
+          <p className="text-[20px] font-extrabold text-[#1C1917] leading-snug">
+            {pending.question_ta}
+          </p>
+          <p className="text-[14px] font-semibold text-[#574C3F] mt-0.5">{pending.question_en}</p>
         </div>
         <button
           type="button"
           onClick={onDismiss}
-          className="min-h-[48px] min-w-[48px] -mr-2 -mt-2 inline-flex items-center justify-center rounded-xl text-slate-600 hover:bg-amber-200/50"
+          className="min-h-[48px] min-w-[48px] -mr-1 -mt-1 inline-flex items-center justify-center rounded-xl text-[#574C3F] hover:bg-[#F7EED8]"
           aria-label="Cancel question"
         >
           <X className="h-5 w-5" />
@@ -46,59 +43,43 @@ export function ClarificationCard({
       {pending.candidates &&
         pending.candidates.length > 0 &&
         pending.reason === 'disambiguate_customer' && (
-          <div className="mt-3 space-y-2">
-            {pending.candidates.map((cand) => {
-              const initials = cand.name.slice(0, 2).toUpperCase();
-              return (
-                <button
-                  key={cand.id}
-                  type="button"
-                  disabled={disabled}
-                  onClick={() => onQuickReply(`#${cand.id}`)}
-                  className="w-full min-h-[60px] flex items-center justify-between gap-3 rounded-xl border border-amber-300 bg-white px-3.5 py-2.5 text-left shadow-sm hover:border-[#0F766E] active:bg-slate-50 transition"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-teal-50 border border-teal-200 text-sm font-bold text-[#0F766E]">
-                      {initials}
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-base font-bold text-slate-900">
-                          {cand.name} ({cand.name_ta})
-                        </span>
-                        <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-700">
-                          <MapPin className="h-3 w-3 text-[#0F766E]" />
-                          {cand.area}
-                        </span>
-                      </div>
-                      <div className="text-xs text-slate-500 truncate mt-0.5">
-                        Last: {cand.last_purchase || 'No recent entry'}
-                      </div>
-                    </div>
+          <div className="space-y-2">
+            {pending.candidates.map((cand) => (
+              <button
+                key={cand.id}
+                type="button"
+                disabled={disabled}
+                onClick={() => onQuickReply(`#${cand.id}`)}
+                className="w-full min-h-[60px] flex items-center justify-between gap-3 rounded-xl border border-[#C7B797] bg-[#FFFDF5] px-4 py-2.5 text-left active:bg-[#F7EED8]"
+              >
+                <div className="min-w-0">
+                  <div className="text-[18px] font-extrabold text-[#1C1917]">
+                    {cand.name_ta} ({cand.name})
                   </div>
-                  <div className="shrink-0 text-right">
-                    <div className="font-mono tabular-nums text-base font-bold text-[#B45309]">
-                      ₹{formatInr(cand.balance_inr)}
-                    </div>
-                    <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                      Due
-                    </div>
+                  <div className="text-[13px] font-semibold text-[#574C3F] truncate">
+                    {cand.area} · {cand.last_purchase || 'No recent entry'}
                   </div>
-                </button>
-              );
-            })}
+                </div>
+                <div className="shrink-0 text-right">
+                  <div className="font-slab tabular-nums text-[22px] font-bold text-[#B91C1C]">
+                    ₹{formatInr(cand.balance_inr)}
+                  </div>
+                  <div className="text-[12px] font-bold text-[#574C3F]">பாக்கி · Due</div>
+                </div>
+              </button>
+            ))}
           </div>
         )}
 
       {pending.reason !== 'disambiguate_customer' && pending.quick_replies.length > 0 && (
-        <div className="mt-3 flex flex-wrap gap-2">
+        <div className="flex flex-wrap gap-2">
           {pending.quick_replies.map((opt) => (
             <button
               key={opt.value}
               type="button"
               disabled={disabled}
               onClick={() => onQuickReply(opt.value)}
-              className="min-h-[48px] rounded-xl border border-amber-300 bg-white px-4 py-2 text-sm font-bold text-slate-900 shadow-sm hover:border-[#0F766E] active:bg-slate-50"
+              className="min-h-[56px] rounded-xl border border-[#1C1917] bg-[#FFFDF5] hover:bg-[#EAB308] px-4 py-2 text-[16px] font-extrabold text-[#1C1917]"
             >
               {opt.label}
             </button>

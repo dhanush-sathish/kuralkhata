@@ -1,9 +1,12 @@
-import { Clock, RotateCcw } from 'lucide-react';
-import type { LedgerEntryRecord } from '../types';
+import { RotateCcw } from 'lucide-react';
+import { getTamilItemLabel, getTamilUnitLabel } from '../data/defaultLexicon';
+import type { LedgerEntryRecord, PriceListMap, TamilShopLexicon } from '../types';
 
 interface TransactionCardProps {
   entry: LedgerEntryRecord;
   timezone: string;
+  lexicon?: TamilShopLexicon;
+  priceList?: PriceListMap;
   onUndo?: (entry: LedgerEntryRecord) => void;
 }
 
@@ -25,107 +28,132 @@ function formatTime(iso: string, timezone: string): string {
   }
 }
 
-export function TransactionCard({ entry, timezone, onUndo }: TransactionCardProps) {
+export function TransactionCard({
+  entry,
+  timezone,
+  lexicon,
+  priceList,
+  onUndo,
+}: TransactionCardProps) {
   const isReversal = entry.entry_type === 'reversal';
   const isReversed = Boolean(entry.is_reversed);
 
-  const itemsText =
+  const itemsList =
     entry.items && entry.items.length > 0
       ? entry.items
-          .map((it) =>
-            it.unit === 'unit' && it.qty === 1 ? it.item : `${it.qty} ${it.unit} ${it.item}`
-          )
-          .join(', ')
-      : entry.entry_type;
+      : [{ item: entry.entry_type, qty: 1, unit: 'unit' }];
 
-  const title = entry.customer_name
-    ? `${entry.customer_name}${entry.customer_area ? ` (${entry.customer_area})` : ''} • ${itemsText}`
-    : `Counter Sale • ${itemsText}`;
-
-  const typeBadge =
+  const typeLabel =
     entry.entry_type === 'credit'
-      ? { label: 'UDHAAR +₹', classes: 'bg-[#FEF3C7] text-[#B45309]' }
+      ? { ta: 'கடன்', en: 'Credit', tone: 'text-[#B91C1C]' }
       : entry.entry_type === 'repayment'
-        ? { label: 'REPAID -₹', classes: 'bg-[#D1FAE5] text-[#047857]' }
+        ? { ta: 'வரவு', en: 'Paid', tone: 'text-[#15803D]' }
         : entry.entry_type === 'reversal'
-          ? { label: `UNDO #${entry.reverses_entry_id}`, classes: 'bg-slate-200 text-slate-700' }
+          ? { ta: `ரத்து #${entry.reverses_entry_id}`, en: 'Reversal', tone: 'text-[#574C3F]' }
           : entry.payment_mode === 'upi'
-            ? { label: 'UPI SALE', classes: 'bg-teal-50 text-[#0F766E]' }
-            : { label: 'CASH SALE', classes: 'bg-[#D1FAE5] text-[#047857]' };
+            ? { ta: 'UPI விற்பனை', en: 'UPI Sale', tone: 'text-[#1C1917]' }
+            : { ta: 'ரொக்க விற்பனை', en: 'Cash Sale', tone: 'text-[#15803D]' };
 
   return (
-    <div
-      className={`rounded-2xl border p-3.5 transition ${
+    <article
+      className={`rounded-xl border px-4 py-3 ${
         isReversal
-          ? 'border-slate-200 bg-slate-100/80'
+          ? 'border-[#DFD3B8] bg-[#F2E8CF]'
           : isReversed
-            ? 'border-slate-200 bg-slate-50 opacity-75'
-            : 'border-slate-200 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.04)]'
+            ? 'border-[#DFD3B8] bg-[#FAF5E6] opacity-70'
+            : 'border-[#DFD3B8] bg-[#FFFDF5]'
       }`}
     >
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-1.5 mb-1.5">
-            <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${typeBadge.classes}`}>
-              {typeBadge.label}
-            </span>
-
-            {isReversal ? (
-              <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
-                reversal
-              </span>
-            ) : isReversed ? (
-              <span className="rounded-full bg-[#FEE2E2] px-2 py-0.5 text-[11px] font-semibold text-[#DC2626]">
-                reversed
-              </span>
-            ) : (
-              <span className="rounded-full bg-[#D1FAE5]/70 px-2 py-0.5 text-[11px] font-semibold text-[#047857]">
-                saved
-              </span>
-            )}
-
-            <span className="inline-flex items-center gap-1 text-xs text-slate-500">
-              <Clock className="h-3 w-3" />
-              {formatTime(entry.created_at, timezone)}
-            </span>
-          </div>
-
-          <p
-            className={`text-sm font-semibold text-slate-900 break-words leading-snug ${
-              isReversed ? 'line-through text-slate-500' : ''
-            }`}
-          >
-            {title}
-          </p>
-        </div>
-
-        <div className="shrink-0 text-right flex flex-col items-end gap-1.5">
-          <span
-            className={`font-mono tabular-nums text-base font-bold ${
-              isReversed || isReversal
-                ? 'text-slate-500 line-through'
-                : entry.entry_type === 'credit'
-                  ? 'text-[#B45309]'
-                  : entry.entry_type === 'repayment'
-                    ? 'text-[#047857]'
-                    : 'text-slate-900'
-            }`}
-          >
-            {isReversal ? `-₹${formatInr(entry.amount_inr)}` : `₹${formatInr(entry.amount_inr)}`}
+      {/* Clean unboxed metadata header line */}
+      <div className="flex items-center justify-between gap-2 text-[13px] font-bold mb-1.5">
+        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
+          <span className={typeLabel.tone}>
+            {typeLabel.ta} · {typeLabel.en}
           </span>
-
-          {!isReversal && !isReversed && onUndo && (
-            <button
-              type="button"
-              onClick={() => onUndo(entry)}
-              className="min-h-[48px] inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100 active:bg-slate-200"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              Undo
-            </button>
-          )}
+          {isReversed && <span className="text-[#B91C1C]">· ரத்தானது / Reversed</span>}
         </div>
+        <time className="shrink-0 text-[#574C3F] font-semibold">
+          {formatTime(entry.created_at, timezone)}
+        </time>
       </div>
-    </div>
+
+      {/* Customer line if Khata */}
+      {entry.customer_name && (
+        <div className="text-[17px] font-extrabold text-[#1C1917] mb-1">
+          {entry.customer_name_ta || entry.customer_name}{' '}
+          <span className="text-[13px] font-semibold text-[#574C3F]">
+            ({entry.customer_name}
+            {entry.customer_area ? ` · ${entry.customer_area}` : ''})
+          </span>
+        </div>
+      )}
+
+      {/* Ledger Item Rows with Dotted Leaders */}
+      <div className="space-y-1">
+        {itemsList.map((it, idx) => {
+          const tamilName = lexicon ? getTamilItemLabel(it.item, lexicon, priceList) : it.item;
+          const qtyDisplay =
+            it.unit === 'unit' && it.qty === 1
+              ? ''
+              : `${it.qty} ${getTamilUnitLabel(it.unit)} `;
+          const showLineAmt = itemsList.length > 1 && typeof it.amount_inr === 'number';
+          return (
+            <div key={`${entry.id}-${idx}`} className="flex items-end gap-1">
+              <span
+                className={`text-[17px] font-bold leading-snug ${
+                  isReversed || isReversal ? 'line-through text-[#574C3F]' : 'text-[#1C1917]'
+                }`}
+              >
+                {qtyDisplay}
+                {tamilName}
+                {tamilName !== it.item && (
+                  <span className="ml-1.5 text-[12px] font-semibold text-[#574C3F]">
+                    {it.item}
+                  </span>
+                )}
+              </span>
+              <span className="dotted-leader" aria-hidden="true" />
+              {idx === itemsList.length - 1 ? (
+                <span
+                  className={`font-slab tabular-nums text-[22px] font-bold shrink-0 ${
+                    isReversed || isReversal
+                      ? 'text-[#574C3F] line-through'
+                      : entry.entry_type === 'credit'
+                        ? 'text-[#B91C1C]'
+                        : entry.entry_type === 'repayment'
+                          ? 'text-[#15803D]'
+                          : 'text-[#1C1917]'
+                  }`}
+                >
+                  {isReversal ? `-₹${formatInr(entry.amount_inr)}` : `₹${formatInr(entry.amount_inr)}`}
+                </span>
+              ) : showLineAmt ? (
+                <span className="font-slab tabular-nums text-[16px] font-semibold text-[#574C3F] shrink-0">
+                  ₹{formatInr(it.amount_inr!)}
+                </span>
+              ) : (
+                <span className="text-[13px] font-semibold text-[#574C3F] shrink-0">
+                  {it.qty} {it.unit}
+                </span>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Undo Action */}
+      {!isReversal && !isReversed && onUndo && (
+        <div className="mt-2.5 pt-2 border-t border-dashed border-[#DFD3B8] flex justify-end">
+          <button
+            type="button"
+            onClick={() => onUndo(entry)}
+            className="min-h-[48px] inline-flex items-center gap-1.5 rounded-xl border border-[#C7B797] bg-[#FAF5E6] hover:bg-[#F2E8CF] px-3.5 py-2 text-[14px] font-bold text-[#1C1917]"
+          >
+            <RotateCcw className="h-4 w-4" />
+            <span>ரத்து · Undo</span>
+          </button>
+        </div>
+      )}
+    </article>
   );
 }

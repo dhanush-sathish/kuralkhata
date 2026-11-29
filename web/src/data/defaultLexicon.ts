@@ -1,0 +1,220 @@
+import type { PriceListMap, TamilShopLexicon } from '../types';
+
+export const LEXICON_STORAGE_KEY = 'kuralkhata.lexicon.v1';
+export const PRICELIST_STORAGE_KEY = 'kuralkhata.pricelist.v1';
+export const SETTINGS_STORAGE_KEY = 'kuralkhata.settings.v1';
+
+export const DEFAULT_LEXICON: TamilShopLexicon = {
+  version: '1.0.0',
+  region: 'Tamil Nadu (Kongu: Tiruppur, Coimbatore, Erode + Madurai, Chennai)',
+  numbers: {
+    ஒண்ணு: 1,
+    ஒன்று: 1,
+    ஒரு: 1,
+    ரெண்டு: 2,
+    இரண்டு: 2,
+    மூணு: 3,
+    மூன்று: 3,
+    நாலு: 4,
+    நான்கு: 4,
+    அஞ்சு: 5,
+    ஐந்து: 5,
+    ஆறு: 6,
+    ஏழு: 7,
+    எட்டு: 8,
+    ஒம்போது: 9,
+    ஒன்பது: 9,
+    பத்து: 10,
+    இருபது: 20,
+    முப்பது: 30,
+    ஐம்பது: 50,
+    நூறு: 100,
+    இருநூறு: 200,
+    ஆயிரம்: 1000,
+  },
+  fractions: {
+    ஒன்றரை: 1.5,
+    இரண்டரை: 2.5,
+    முக்கால்: 0.75,
+    அரை: 0.5,
+    கால்: 0.25,
+  },
+  units: {
+    கிலோ: 'kg',
+    கிராம்: 'g',
+    லிட்டர்: 'litre',
+    பாக்கெட்: 'packet',
+    டஜன்: 'dozen',
+    மூட்டை: 'bag',
+  },
+  items: [
+    { canonical: 'rice', tamil: 'அரிசி', defaultUnit: 'kg', defaultPriceInr: 65, synonyms: ['அரிசி', 'arisi', 'rice'] },
+    { canonical: 'toor dal', tamil: 'பருப்பு', defaultUnit: 'kg', defaultPriceInr: 160, synonyms: ['பருப்பு', 'paruppu', 'toor dal', 'dal'] },
+    { canonical: 'onion', tamil: 'வெங்காயம்', defaultUnit: 'kg', defaultPriceInr: 45, synonyms: ['வெங்காயம்', 'vengayam', 'onion'] },
+    { canonical: 'tomato', tamil: 'தக்காளி', defaultUnit: 'kg', defaultPriceInr: 40, synonyms: ['தக்காளி', 'thakkali', 'tomato'] },
+    { canonical: 'cooking oil', tamil: 'எண்ணெய்', defaultUnit: 'litre', defaultPriceInr: 185, synonyms: ['எண்ணெய்', 'ennai', 'cooking oil', 'oil'] },
+    { canonical: 'sugar', tamil: 'சீனி', defaultUnit: 'kg', defaultPriceInr: 48, synonyms: ['சீனி', 'சர்க்கரை', 'seeni', 'sakkarai', 'sugar'] },
+    { canonical: 'salt', tamil: 'உப்பு', defaultUnit: 'packet', defaultPriceInr: 25, synonyms: ['உப்பு', 'uppu', 'salt'] },
+    { canonical: 'milk', tamil: 'பால்', defaultUnit: 'packet', defaultPriceInr: 45, synonyms: ['பால்', 'paal', 'milk'] },
+    { canonical: 'maida', tamil: 'மைதா', defaultUnit: 'kg', defaultPriceInr: 50, synonyms: ['மைதா', 'maida'] },
+    { canonical: 'rava', tamil: 'ரவை', defaultUnit: 'kg', defaultPriceInr: 60, synonyms: ['ரவை', 'rava', 'sooji'] },
+    { canonical: 'coffee', tamil: 'காபித்தூள்', defaultUnit: 'packet', defaultPriceInr: 120, synonyms: ['காபித்தூள்', 'காபி', 'coffee'] },
+    { canonical: 'tea', tamil: 'டீத்தூள்', defaultUnit: 'packet', defaultPriceInr: 110, synonyms: ['டீத்தூள்', 'டீ', 'tea'] },
+    { canonical: 'soap', tamil: 'சோப்பு', defaultUnit: 'piece', defaultPriceInr: 35, synonyms: ['சோப்பு', 'soap'] },
+    { canonical: 'chilli powder', tamil: 'மிளகாய்த்தூள்', defaultUnit: 'packet', defaultPriceInr: 90, synonyms: ['மிளகாய்த்தூள்', 'chilli powder'] },
+    { canonical: 'wheat flour', tamil: 'கோதுமை மாவு', defaultUnit: 'kg', defaultPriceInr: 55, synonyms: ['கோதுமை மாவு', 'atta', 'wheat flour'] },
+    { canonical: 'tamarind', tamil: 'புளி', defaultUnit: 'kg', defaultPriceInr: 160, synonyms: ['புளி', 'puli', 'tamarind'] },
+    { canonical: 'egg', tamil: 'முட்டை', defaultUnit: 'dozen', defaultPriceInr: 84, synonyms: ['முட்டை', 'egg'] },
+    { canonical: 'biscuit', tamil: 'பிஸ்கட்', defaultUnit: 'packet', defaultPriceInr: 20, synonyms: ['பிஸ்கட்', 'biscuit'] },
+  ],
+  money_words: ['ரூபா', 'ரூவா', 'ரூபாய்', 'rupees', 'rs'],
+  intents: {
+    credit: ['கடன்', 'பாக்கி', 'எழுதிக்கோ', 'போடு', 'credit'],
+    repayment: ['குடுத்தாங்க', 'வந்துச்சு', 'கட்டிட்டாங்க', 'paid'],
+    cash: ['கேஷ்', 'ரொக்கம்', 'cash'],
+    upi: ['யுபிஐ', 'ஜிபே', 'upi'],
+    balance_query: ['எவ்வளவு பாக்கி', 'baakki evlo', 'balance'],
+    whatsapp_reminder: ['வாட்ஸ்அப்', 'ரிமைண்டர்', 'whatsapp'],
+    undo: ['ரத்து', 'undo'],
+  },
+  fillers: ['ஆ', 'ம்ம்', 'அப்புறம்', 'இன்னும்', 'சரி'],
+  customer_aliases: {
+    Murugan: ['முருகன்', 'murugan'],
+    Selvi: ['செல்வி', 'selvi'],
+    Karthik: ['கார்த்திக்', 'karthik'],
+    Anwar: ['அன்வர்', 'anwar'],
+  },
+};
+
+export function buildDefaultPriceList(lexicon: TamilShopLexicon): PriceListMap {
+  const map: PriceListMap = {};
+  for (const it of lexicon.items) {
+    map[it.canonical] = {
+      unitPrice: it.defaultPriceInr,
+      unit: it.defaultUnit,
+      tamil: it.tamil,
+    };
+  }
+  return map;
+}
+
+export function loadStoredLexicon(): TamilShopLexicon {
+  try {
+    const raw = window.localStorage.getItem(LEXICON_STORAGE_KEY);
+    if (!raw) return DEFAULT_LEXICON;
+    const parsed = JSON.parse(raw) as TamilShopLexicon;
+    if (parsed && Array.isArray(parsed.items) && parsed.numbers && parsed.fractions) {
+      return parsed;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_LEXICON;
+}
+
+export function saveStoredLexicon(lex: TamilShopLexicon): void {
+  try {
+    window.localStorage.setItem(LEXICON_STORAGE_KEY, JSON.stringify(lex));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadStoredPriceList(lexicon: TamilShopLexicon): PriceListMap {
+  const defaults = buildDefaultPriceList(lexicon);
+  try {
+    const raw = window.localStorage.getItem(PRICELIST_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as PriceListMap;
+    return { ...defaults, ...parsed };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveStoredPriceList(priceList: PriceListMap): void {
+  try {
+    window.localStorage.setItem(PRICELIST_STORAGE_KEY, JSON.stringify(priceList));
+  } catch {
+    // ignore
+  }
+}
+
+export function getTamilItemLabel(canonical: string, lexicon: TamilShopLexicon, priceList?: PriceListMap): string {
+  const fromPrice = priceList?.[canonical]?.tamil;
+  if (fromPrice) return fromPrice;
+  const found = lexicon.items.find((i) => i.canonical.toLowerCase() === canonical.toLowerCase());
+  return found?.tamil || canonical;
+}
+
+export function getTamilUnitLabel(unit: string): string {
+  switch (unit) {
+    case 'kg':
+      return 'கிலோ';
+    case 'g':
+      return 'கிராம்';
+    case 'litre':
+      return 'லிட்டர்';
+    case 'ml':
+      return 'மில்லி';
+    case 'packet':
+      return 'பாக்கெட்';
+    case 'dozen':
+      return 'டஜன்';
+    case 'bag':
+      return 'மூட்டை';
+    case 'piece':
+      return 'பீஸ்';
+    case 'bottle':
+      return 'பாட்டில்';
+    default:
+      return unit;
+  }
+}
+
+export function calculateRowPrice(
+  canonicalItem: string,
+  qty: number,
+  unit: string,
+  priceList: PriceListMap
+): { unitPrice: number; lineTotal: number } {
+  const entry = priceList[canonicalItem];
+  const unitPrice = entry?.unitPrice ?? 50;
+  let multiplier = qty;
+  if (unit === 'g' && entry?.unit === 'kg') {
+    multiplier = qty / 1000;
+  } else if (unit === 'ml' && entry?.unit === 'litre') {
+    multiplier = qty / 1000;
+  } else if (unit === 'bag' && entry?.unit === 'kg') {
+    multiplier = qty * 25;
+  }
+  const lineTotal = Math.max(1, Math.round(unitPrice * multiplier));
+  return { unitPrice, lineTotal };
+}
+
+/**
+ * Normalizes a transcript using the active user-editable lexicon before sending to /api/parse
+ * (removes fillers & applies custom item/number mappings from Settings).
+ */
+export function normalizeTranscriptWithLexicon(raw: string, lexicon: TamilShopLexicon): string {
+  const cleanedPunct = raw.replace(/\.{2,}|…/g, ' ');
+  const fillerSet = new Set(
+    lexicon.fillers.map((f) => f.replace(/\.+$/g, '').trim().toLowerCase())
+  );
+
+  const tokens = cleanedPunct.trim().split(/\s+/);
+  if (tokens.length <= 1) return raw.trim();
+
+  const out: string[] = [];
+  for (const tok of tokens) {
+    const core = tok.replace(/^[,;!?]+|[,;!?]+$/g, '');
+    if (fillerSet.has(core.toLowerCase()) || fillerSet.has(core)) {
+      if (tok.endsWith(',') && out.length > 0 && !out[out.length - 1].endsWith(',')) {
+        out[out.length - 1] = `${out[out.length - 1]},`;
+      }
+      continue;
+    }
+    out.push(tok);
+  }
+  return out.join(' ').replace(/\s+/g, ' ').trim();
+}

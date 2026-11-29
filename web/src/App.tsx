@@ -1,152 +1,146 @@
 import {
   AlertCircle,
-  ArrowDownLeft,
-  ArrowUpRight,
-  Banknote,
   BookOpen,
   CheckCircle2,
-  Database,
-  HelpCircle,
   Home,
-  IndianRupee,
   MessageCircle,
-  Mic,
-  MicOff,
+  Play,
   Receipt,
   RefreshCw,
   RotateCcw,
   Send,
-  ShieldCheck,
-  Smartphone,
-  Sparkles,
-  Users,
-  Wallet,
-  X,
+  Settings,
 } from 'lucide-react';
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api/client';
+import { BillTapeVoice } from './components/BillTapeVoice';
 import { ClarificationCard } from './components/ClarificationCard';
 import { ConfirmSheet } from './components/ConfirmSheet';
 import { KhataTab } from './components/KhataTab';
-import { TransactionCard } from './components/TransactionCard';
-import { speakReply, type SpeechLang, useSpeechInput } from './hooks/useSpeech';
+import { LiveBillLedger } from './components/LiveBillLedger';
+import { SalesTab } from './components/SalesTab';
+import { SettingsPanel } from './components/SettingsPanel';
+import {
+  buildDefaultPriceList,
+  calculateRowPrice,
+  DEFAULT_LEXICON,
+  getTamilItemLabel,
+  loadStoredLexicon,
+  loadStoredPriceList,
+  normalizeTranscriptWithLexicon,
+  saveStoredLexicon,
+  saveStoredPriceList,
+  SETTINGS_STORAGE_KEY,
+} from './data/defaultLexicon';
+import { type SpeechLang, useLiveVoiceConversation } from './hooks/useSpeech';
 import type {
   ApiMeta,
   CustomerWithBalance,
   DashboardSummary,
   LedgerEntryRecord,
+  LedgerItem,
+  LiveBillRow,
+  PaymentMode,
   PendingClarification,
+  PriceListMap,
   ResolvedAction,
+  TamilShopLexicon,
 } from './types';
 
-type TabKey = 'home' | 'sales' | 'khata';
-
-interface WorkflowChip {
-  label: string;
-  tag: string;
-  phrase: string;
-  toneClass: string;
+declare global {
+  interface Window {
+    kuralkhataSay?: (text: string) => Promise<void>;
+  }
 }
 
-const DEMO_WORKFLOW_CHIPS: WorkflowChip[] = [
-  {
-    label: 'Tanglish Credit',
-    tag: 'Udhaar',
-    phrase: 'Murugan Kumaran account-la nooru muppadhu rupees credit podu',
-    toneClass: 'border-amber-200 bg-[#FEF3C7]/60 text-[#B45309] hover:bg-[#FEF3C7]',
-  },
-  {
-    label: 'Cash Sale',
-    tag: 'Cash',
-    phrase: '2 packet paal 90 rupees cash sale',
-    toneClass: 'border-emerald-200 bg-[#D1FAE5]/60 text-[#047857] hover:bg-[#D1FAE5]',
-  },
-  {
-    label: '2-in-1 Command',
-    tag: 'Compound',
-    phrase:
-      'Selvi account-la 130 rupees credit podu, general ledger-la 45 rupees milk cash sale add pannu',
-    toneClass: 'border-teal-200 bg-teal-50 text-[#0F766E] hover:bg-teal-100/70',
-  },
-  {
-    label: 'Balance Check',
-    tag: 'Query',
-    phrase: 'Murugan Kumaran baakki evlo',
-    toneClass: 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100',
-  },
-  {
-    label: 'Repayment',
-    tag: 'Paid',
-    phrase: 'Anwar 200 rupees thandhaanga',
-    toneClass: 'border-emerald-200 bg-[#D1FAE5]/60 text-[#047857] hover:bg-[#D1FAE5]',
-  },
-  {
-    label: 'Two Murugans',
-    tag: 'Disambiguate',
-    phrase: 'Murugan 450 credit podu',
-    toneClass: 'border-amber-200 bg-[#FEF3C7]/60 text-[#B45309] hover:bg-[#FEF3C7]',
-  },
-  {
-    label: 'Undo Last',
-    tag: 'Undo',
-    phrase: 'undo',
-    toneClass: 'border-red-200 bg-[#FEE2E2]/60 text-[#DC2626] hover:bg-[#FEE2E2]',
-  },
-  {
-    label: 'WhatsApp Remind',
-    tag: 'WhatsApp',
-    phrase: 'Murugan Kumaran whatsapp reminder anuppu',
-    toneClass: 'border-emerald-300 bg-[#D1FAE5]/40 text-[#047857] hover:bg-[#D1FAE5]',
-  },
-];
+type TabKey = 'home' | 'sales' | 'khata' | 'settings';
+
+const DEMO_FOUR_ITEM_SENTENCE =
+  'அஞ்சு கிலோ பருப்பு, ஆ... பத்து கிலோ அரிசி, மூணு கிலோ வெங்காயம், ஒன்றரை கிலோ தக்காளி';
 
 function formatInr(amount: number): string {
-  return new Intl.NumberFormat('en-IN', { maximumFractionDigits: 0 }).format(amount);
+  return new Intl.NumberFormat('en-IN', { maximumFractionDigits: 0 }).format(Math.round(amount));
 }
 
-function generateIdempotencyKey(): string {
+function generateKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
   }
   return `kk-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function KuralKhataLogo() {
-  return (
-    <svg
-      viewBox="0 0 40 40"
-      className="h-9 w-9 shrink-0"
-      aria-hidden="true"
-    >
-      <rect width="40" height="40" rx="11" fill="#0F766E" />
-      <rect x="8" y="8" width="24" height="24" rx="5" fill="#FFFFFF" fillOpacity="0.14" />
-      <path
-        d="M20 12v10m-4.5-6.5v3m9-4.5v6m-9.5 4.5h10"
-        stroke="#FFFFFF"
-        strokeWidth="2.4"
-        strokeLinecap="round"
-      />
-      <circle cx="29.5" cy="11.5" r="3" fill="#34D399" />
-    </svg>
+function loadUserSettings(): { lang: SpeechLang; voiceEnabled: boolean } {
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { lang?: SpeechLang; voiceEnabled?: boolean };
+      return {
+        lang: parsed.lang === 'en-IN' ? 'en-IN' : 'ta-IN',
+        voiceEnabled: parsed.voiceEnabled !== false,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { lang: 'ta-IN', voiceEnabled: true };
+}
+
+function saveUserSettings(settings: { lang: SpeechLang; voiceEnabled: boolean }): void {
+  try {
+    window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // ignore
+  }
+}
+
+function isVoiceYes(text: string): boolean {
+  const norm = text.trim().toLowerCase();
+  return /^(சரி|ஆமா|ஆமாம்|சேர்த்துக்கோ|சேமி|ஓகே|aama|aamaa|seri|serthuko|yes|ok|okay|confirm|save)$/i.test(
+    norm
   );
 }
 
+function isVoiceNo(text: string): boolean {
+  const norm = text.trim().toLowerCase();
+  return /^(வேண்டாம்|இல்ல|இல்லை|ரத்து|vendam|illa|illai|no|cancel|discard)$/i.test(norm);
+}
+
 export function App() {
+  const initialSettings = loadUserSettings();
   const [activeTab, setActiveTab] = useState<TabKey>('home');
+  const [lang, setLang] = useState<SpeechLang>(initialSettings.lang);
+  const [voiceEnabled, setVoiceEnabled] = useState<boolean>(initialSettings.voiceEnabled);
+
+  const [lexicon, setLexicon] = useState<TamilShopLexicon>(() => loadStoredLexicon());
+  const [priceList, setPriceList] = useState<PriceListMap>(() =>
+    loadStoredPriceList(loadStoredLexicon())
+  );
+
   const [meta, setMeta] = useState<ApiMeta | null>(null);
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [customers, setCustomers] = useState<CustomerWithBalance[]>([]);
   const [entries, setEntries] = useState<LedgerEntryRecord[]>([]);
   const [salesFilter, setSalesFilter] = useState<'all' | 'cash' | 'upi'>('all');
 
-  const [showValueBanner, setShowValueBanner] = useState(true);
-  const [showDemoGuide, setShowDemoGuide] = useState(false);
-
-  const [inputText, setInputText] = useState('');
-  const [parsing, setParsing] = useState(false);
   const [loadingData, setLoadingData] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [inputText, setInputText] = useState('');
+  const [parsing, setParsing] = useState(false);
 
+  // Assistant short spoken/displayed reply (<15 words)
+  const [assistantReply, setAssistantReply] = useState<{
+    ta: string;
+    en: string;
+    whatsappUrl?: string | null;
+  } | null>(null);
+
+  // Live Bill draft built incrementally as the user speaks
+  const [liveBillRows, setLiveBillRows] = useState<LiveBillRow[]>([]);
+  const [liveBillPaymentMode, setLiveBillPaymentMode] = useState<PaymentMode>('cash');
+  const [liveBillCustomerId, setLiveBillCustomerId] = useState<number | null>(null);
+  const [savingBill, setSavingBill] = useState(false);
+
+  // Clarification & Confirmation states
   const [pendingClarification, setPendingClarification] = useState<PendingClarification | null>(
     null
   );
@@ -154,23 +148,27 @@ export function App() {
   const [submittingConfirm, setSubmittingConfirm] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
 
-  const [statusBanner, setStatusBanner] = useState<{
-    tone: 'success' | 'info' | 'error';
-    ta: string;
-    en: string;
-    whatsappUrl?: string | null;
-    canUndoLatest?: boolean;
+  // Saved green toast
+  const [savedToast, setSavedToast] = useState<{
+    detail: string;
+    canUndo: boolean;
   } | null>(null);
-  const [resettingDemo, setResettingDemo] = useState(false);
-  const preferEnglishReplyRef = useRef(false);
-  const speechLangRef = useRef<SpeechLang>('ta-IN');
+  const toastTimerRef = useRef<number | null>(null);
 
-  const speakBilingual = useCallback((taText: string, enText: string) => {
-    if (speechLangRef.current === 'en-IN' || preferEnglishReplyRef.current) {
-      speakReply(enText, 'en-IN');
-    } else {
-      speakReply(taText, speechLangRef.current);
+  const [resettingDemo, setResettingDemo] = useState(false);
+
+  const isDemoMode =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('demo') === '1';
+
+  const showSavedToast = useCallback((detail: string, canUndo = true) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
     }
+    setSavedToast({ detail, canUndo });
+    toastTimerRef.current = window.setTimeout(() => {
+      setSavedToast(null);
+    }, 5000);
   }, []);
 
   const loadAll = useCallback(async () => {
@@ -180,7 +178,7 @@ export function App() {
         api.getMeta(),
         api.getDashboard(),
         api.getCustomers(),
-        api.getEntries(undefined, 60),
+        api.getEntries(undefined, 80),
       ]);
       setMeta(metaData);
       setSummary(dashData);
@@ -195,7 +193,192 @@ export function App() {
 
   useEffect(() => {
     void loadAll();
+    // Sync default lexicon from server if user hasn't customized local storage yet
+    if (!window.localStorage.getItem('kuralkhata.lexicon.v1')) {
+      api
+        .getLexicon()
+        .then((serverLex) => {
+          setLexicon(serverLex);
+          setPriceList((prev) => ({ ...buildDefaultPriceList(serverLex), ...prev }));
+        })
+        .catch(() => {
+          // Safe fallback to bundled DEFAULT_LEXICON
+        });
+    }
   }, [loadAll]);
+
+  const handleLangChange = (nextLang: SpeechLang) => {
+    setLang(nextLang);
+    saveUserSettings({ lang: nextLang, voiceEnabled });
+  };
+
+  const handleVoiceEnabledChange = (enabled: boolean) => {
+    setVoiceEnabled(enabled);
+    saveUserSettings({ lang, voiceEnabled: enabled });
+  };
+
+  const handlePriceListChange = (next: PriceListMap) => {
+    setPriceList(next);
+    saveStoredPriceList(next);
+  };
+
+  const handleLexiconChange = (next: TamilShopLexicon) => {
+    setLexicon(next);
+    saveStoredLexicon(next);
+  };
+
+  // Convert parsed LedgerItem[] into LiveBillRow[] using editable price list
+  const buildBillRowsFromItems = useCallback(
+    (items: LedgerItem[], explicitAmountInr?: number | null): LiveBillRow[] => {
+      const validItems = items.filter((it) => it.item && it.item !== 'groceries');
+      if (validItems.length === 0) return [];
+
+      const computed = validItems.map((it) => {
+        const priced = calculateRowPrice(it.item, it.qty, it.unit, priceList);
+        return {
+          id: generateKey(),
+          item: it.item,
+          tamilLabel: getTamilItemLabel(it.item, lexicon, priceList),
+          qty: it.qty,
+          unit: it.unit,
+          unitPrice: priced.unitPrice,
+          lineTotal: priced.lineTotal,
+        };
+      });
+
+      // If single item and user explicitly spoke a rupee amount, honour exact spoken rupee total
+      if (computed.length === 1 && typeof explicitAmountInr === 'number' && explicitAmountInr > 0) {
+        computed[0].lineTotal = explicitAmountInr;
+      }
+
+      return computed;
+    },
+    [lexicon, priceList]
+  );
+
+  // Voice hook ref wrapper so callbacks always see latest state
+  const submitCommandRef = useRef<(rawText: string, sttConfidence?: number) => Promise<void>>(
+    async () => {}
+  );
+
+  const voice = useLiveVoiceConversation({
+    lang,
+    voiceEnabled,
+    onFinalUtterance: (transcript, confidence) => {
+      void submitCommandRef.current(transcript, confidence);
+    },
+  });
+
+  const deliverShortReply = useCallback(
+    async (ta: string, en: string, whatsappUrl?: string | null) => {
+      setAssistantReply({ ta, en, whatsappUrl: whatsappUrl ?? null });
+      await voice.speakAndResume(ta, en);
+    },
+    [voice]
+  );
+
+  const saveLiveBill = useCallback(
+    async (
+      rowsToSave: LiveBillRow[] = liveBillRows,
+      mode: PaymentMode = liveBillPaymentMode,
+      customerId: number | null = liveBillCustomerId
+    ) => {
+      if (rowsToSave.length === 0) return;
+
+      if (mode === 'credit' && !customerId) {
+        await deliverShortReply('எந்த வாடிக்கையாளர் கணக்கு?', 'Which customer for credit?');
+        return;
+      }
+
+      const totalAmount = rowsToSave.reduce((sum, r) => sum + r.lineTotal, 0);
+      const ledgerItems: LedgerItem[] = rowsToSave.map((r) => ({
+        item: r.item,
+        qty: r.qty,
+        unit: r.unit,
+        amount_inr: r.lineTotal,
+      }));
+
+      const customer = customerId ? customers.find((c) => c.id === customerId) : null;
+
+      const action: ResolvedAction =
+        mode === 'credit' && customer
+          ? {
+              action_index: 0,
+              intent: 'khata_credit',
+              idempotency_key: generateKey(),
+              customer_id: customer.id,
+              customer_name: customer.name,
+              customer_name_ta: customer.name_ta,
+              customer_area: customer.area,
+              items: ledgerItems,
+              amount_inr: totalAmount,
+              payment_mode: 'credit',
+              confidence: 1,
+              low_confidence: false,
+              requires_confirmation: true,
+              summary_en: `${customer.name} Rs ${formatInr(totalAmount)} credit`,
+              summary_ta: `${customer.name_ta} ₹${formatInr(totalAmount)} கடன்`,
+            }
+          : {
+              action_index: 0,
+              intent: 'general_sale',
+              idempotency_key: generateKey(),
+              items: ledgerItems,
+              amount_inr: totalAmount,
+              payment_mode: mode === 'upi' ? 'upi' : 'cash',
+              confidence: 1,
+              low_confidence: false,
+              requires_confirmation: true,
+              summary_en: `Bill Rs ${formatInr(totalAmount)} (${mode.toUpperCase()})`,
+              summary_ta: `பில் ₹${formatInr(totalAmount)}`,
+            };
+
+      setSavingBill(true);
+      try {
+        const res = await api.executeActions([action]);
+        if (!res.ok) {
+          const errMsg = res.results.find((r) => !r.ok)?.error || 'Save failed';
+          await deliverShortReply('சேமிக்க முடியவில்லை.', errMsg);
+          return;
+        }
+        setLiveBillRows([]);
+        setLiveBillCustomerId(null);
+        setPendingClarification(null);
+        voice.setTapeWords([]);
+
+        const detail = customer
+          ? `${customer.name_ta} (${customer.name}) · ₹${formatInr(totalAmount)}`
+          : `₹${formatInr(totalAmount)} · ${mode === 'upi' ? 'UPI' : 'ரொக்கம்'}`;
+        showSavedToast(detail, true);
+        await loadAll();
+
+        const shortTa = customer
+          ? `${customer.name_ta} கணக்கில் ₹${formatInr(totalAmount)} சேமிக்கப்பட்டது.`
+          : `₹${formatInr(totalAmount)} பில் சேமிக்கப்பட்டது.`;
+        const shortEn = customer
+          ? `Saved Rs ${formatInr(totalAmount)} to ${customer.name}.`
+          : `Saved Rs ${formatInr(totalAmount)} bill.`;
+        await deliverShortReply(shortTa, shortEn);
+      } catch (err) {
+        await deliverShortReply(
+          'சேமிக்க முடியவில்லை.',
+          err instanceof Error ? err.message : 'Save failed'
+        );
+      } finally {
+        setSavingBill(false);
+      }
+    },
+    [
+      customers,
+      deliverShortReply,
+      liveBillCustomerId,
+      liveBillPaymentMode,
+      liveBillRows,
+      loadAll,
+      showSavedToast,
+      voice,
+    ]
+  );
 
   const executeConfirmedActions = useCallback(
     async (actionsToSave: ResolvedAction[]) => {
@@ -211,24 +394,35 @@ export function App() {
           return;
         }
         const wasUndo = actionsToSave.every((a) => a.intent === 'undo');
+        const firstAction = actionsToSave[0];
+        const totalAmt = actionsToSave.reduce((sum, a) => sum + (a.amount_inr || 0), 0);
+        const detail = wasUndo
+          ? 'கடைசி பதிவு ரத்து செய்யப்பட்டது'
+          : firstAction.customer_name_ta
+            ? `${firstAction.customer_name_ta} · ₹${formatInr(totalAmt)}`
+            : `₹${formatInr(totalAmt)}`;
+
         setConfirmActions([]);
         setConfirmError(null);
         setPendingClarification(null);
-        setStatusBanner({
-          tone: 'success',
-          ta: res.message_ta,
-          en: res.message_en,
-          canUndoLatest: !wasUndo,
-        });
-        speakBilingual(res.message_ta, res.message_en);
+        setLiveBillRows([]);
+        voice.setTapeWords([]);
+        showSavedToast(detail, !wasUndo);
         await loadAll();
+
+        const shortTa = wasUndo
+          ? 'கடைசி பதிவு ரத்து செய்யப்பட்டது.'
+          : firstAction.customer_name_ta
+            ? `${firstAction.customer_name_ta} ₹${formatInr(totalAmt)} சேமிக்கப்பட்டது.`
+            : `₹${formatInr(totalAmt)} சேமிக்கப்பட்டது.`;
+        await deliverShortReply(shortTa, res.message_en);
       } catch (err) {
         setConfirmError(err instanceof Error ? err.message : 'Network error');
       } finally {
         setSubmittingConfirm(false);
       }
     },
-    [loadAll, speakBilingual]
+    [deliverShortReply, loadAll, showSavedToast, voice]
   );
 
   const submitCommandText = useCallback(
@@ -236,57 +430,137 @@ export function App() {
       const trimmed = rawText.trim();
       if (!trimmed) return;
 
-      const looksEnglish =
-        !/[\u0B80-\u0BFF]/.test(trimmed) &&
-        !/\b(podu|pannu|baakki|evlo|thandhaanga|kuduthaanga|nooru|irunooru|aayiram|arisi|paal|sakkarai|ennai|paruppu|arai|oda|udaiya|rooba)\b/i.test(
-          trimmed
-        ) &&
-        /\b(add|credit|sold|sale|paid|repay|check|balance|send|reminder|cash|upi|rupees|for|of)\b/i.test(
-          trimmed
-        );
-      preferEnglishReplyRef.current = looksEnglish;
-
+      // 1. Voice confirmation / cancellation when ConfirmSheet is open
       if (confirmActions.length > 0) {
-        const norm = trimmed.toLowerCase();
-        if (/^(aama|seri|yes|ok|confirm|ஆமா|சரி)$/i.test(norm)) {
+        if (isVoiceYes(trimmed)) {
           setInputText('');
           await executeConfirmedActions(confirmActions);
           return;
         }
-        if (/^(illa|vendam|no|cancel|இல்லை|வேண்டாம்)$/i.test(norm)) {
+        if (isVoiceNo(trimmed)) {
           setInputText('');
           setConfirmActions([]);
           setConfirmError(null);
-          setStatusBanner({
-            tone: 'info',
-            ta: 'ரத்து செய்யப்பட்டது. எதுவும் சேமிக்கப்படவில்லை.',
-            en: 'Cancelled. Nothing was saved.',
-          });
+          await deliverShortReply('சரி, ரத்து செய்யப்பட்டது.', 'Okay, cancelled.');
           return;
         }
       }
 
+      // 2. Voice confirmation / payment selection when Live Bill is active
+      if (liveBillRows.length > 0 && !pendingClarification) {
+        const lower = trimmed.toLowerCase();
+        if (isVoiceYes(trimmed)) {
+          setInputText('');
+          await saveLiveBill(liveBillRows, liveBillPaymentMode, liveBillCustomerId);
+          return;
+        }
+        if (isVoiceNo(trimmed)) {
+          setInputText('');
+          setLiveBillRows([]);
+          voice.setTapeWords([]);
+          await deliverShortReply('பில் நீக்கப்பட்டது.', 'Bill discarded.');
+          return;
+        }
+        if (/^(கேஷ்|ரொக்கம்|cash|rokkam)$/i.test(lower)) {
+          setInputText('');
+          setLiveBillPaymentMode('cash');
+          await saveLiveBill(liveBillRows, 'cash', null);
+          return;
+        }
+        if (/^(யுபிஐ|ஜிபே|upi|gpay)$/i.test(lower)) {
+          setInputText('');
+          setLiveBillPaymentMode('upi');
+          await saveLiveBill(liveBillRows, 'upi', null);
+          return;
+        }
+        // Check if user said a customer's name for credit (e.g. "முருகன் கடன்" or "செல்வி")
+        const matchedCust = customers.find(
+          (c) =>
+            trimmed.includes(c.name_ta) ||
+            lower.includes(c.name.toLowerCase()) ||
+            c.aliases.some((a) => lower.includes(a.toLowerCase()))
+        );
+        if (matchedCust && (/கடன்|பாக்கி|credit|khata/i.test(trimmed) || liveBillPaymentMode === 'credit')) {
+          setInputText('');
+          setLiveBillPaymentMode('credit');
+          setLiveBillCustomerId(matchedCust.id);
+          await saveLiveBill(liveBillRows, 'credit', matchedCust.id);
+          return;
+        }
+      }
+
+      // Normalize fillers with active user-editable lexicon before sending to /api/parse
+      const normalizedForParse = normalizeTranscriptWithLexicon(trimmed, lexicon);
       setParsing(true);
-      setStatusBanner(null);
+      voice.setState('thinking');
 
       try {
-        const parsed = await api.parseCommand(trimmed, sttConfidence, pendingClarification);
+        const parsed = await api.parseCommand(
+          normalizedForParse || trimmed,
+          sttConfidence,
+          pendingClarification
+        );
         setInputText('');
+
+        // Check if parsed output contains multi-item groceries (even when amount/payment is pending!)
+        const draftItems: LedgerItem[] =
+          parsed.pending?.draft?.items && parsed.pending.draft.items.length > 0
+            ? parsed.pending.draft.items
+            : parsed.actions[0]?.items && parsed.actions[0].items.length > 0
+              ? parsed.actions[0].items
+              : [];
+
+        const realGroceryItems = draftItems.filter((it) => it.item !== 'groceries');
+
+        // Build / append to Live Bill when item list is understood (e.g. the 4-item Tamil sentence!)
+        if (
+          realGroceryItems.length > 0 &&
+          (parsed.status === 'needs_clarification' ||
+            (parsed.status === 'ready' && parsed.actions.length === 1 && parsed.actions[0].intent === 'general_sale'))
+        ) {
+          const explicitAmt =
+            parsed.actions[0]?.amount_inr ?? parsed.pending?.draft?.amount_inr ?? null;
+          const newRows = buildBillRowsFromItems(realGroceryItems, explicitAmt);
+
+          if (newRows.length > 0) {
+            voice.markTapeDetached();
+            const mergedRows = [...liveBillRows, ...newRows];
+            setLiveBillRows(mergedRows);
+
+            const modeFromParse =
+              parsed.actions[0]?.payment_mode ?? parsed.pending?.draft?.payment_mode ?? null;
+            if (modeFromParse === 'upi' || modeFromParse === 'cash' || modeFromParse === 'credit') {
+              setLiveBillPaymentMode(modeFromParse);
+            }
+            if (parsed.actions[0]?.customer_id) {
+              setLiveBillCustomerId(parsed.actions[0].customer_id);
+            }
+
+            setPendingClarification(null);
+            const runningTotal = mergedRows.reduce((s, r) => s + r.lineTotal, 0);
+
+            // Short Tamil reply under 15 words asking ONE follow-up
+            const replyTa = modeFromParse
+              ? `${mergedRows.length} பொருட்கள், ₹${formatInr(runningTotal)}. சேமிக்கவா?`
+              : `${mergedRows.length} பொருட்கள், மொத்தம் ₹${formatInr(runningTotal)}. கேஷா, கடனா?`;
+            const replyEn = modeFromParse
+              ? `${mergedRows.length} items, Rs ${formatInr(runningTotal)}. Save now?`
+              : `${mergedRows.length} items, total Rs ${formatInr(runningTotal)}. Cash or credit?`;
+
+            await deliverShortReply(replyTa, replyEn);
+            return;
+          }
+        }
 
         if (parsed.status === 'needs_repeat') {
           setPendingClarification(null);
-          setStatusBanner({
-            tone: 'info',
-            ta: parsed.message_ta,
-            en: parsed.message_en,
-          });
-          speakBilingual(parsed.message_ta, parsed.message_en);
+          await deliverShortReply('தெளிவாகக் கேட்கவில்லை. மீண்டும் சொல்லுங்கள்.', 'Please repeat clearly.');
           return;
         }
 
         if (parsed.status === 'needs_clarification' && parsed.pending) {
           setPendingClarification(parsed.pending);
-          speakBilingual(parsed.pending.question_ta, parsed.pending.question_en);
+          await deliverShortReply(parsed.pending.question_ta, parsed.pending.question_en);
           return;
         }
 
@@ -297,55 +571,116 @@ export function App() {
             (a) => a.intent === 'whatsapp_reminder' && a.read_only_result
           );
           const waUrl = reminderAction?.read_only_result?.whatsapp_url ?? null;
-          setStatusBanner({
-            tone: 'info',
-            ta: parsed.message_ta,
-            en: parsed.message_en,
-            whatsappUrl: waUrl,
-          });
-          speakBilingual(parsed.message_ta, parsed.message_en);
+          await deliverShortReply(parsed.message_ta, parsed.message_en, waUrl);
           return;
         }
 
         if (parsed.status === 'ready' && parsed.actions.length > 0) {
           setConfirmError(null);
           setConfirmActions(parsed.actions);
-          speakBilingual(parsed.message_ta, parsed.message_en);
+          await deliverShortReply(parsed.message_ta, parsed.message_en);
         }
       } catch (err) {
-        setStatusBanner({
-          tone: 'error',
-          ta: 'கட்டளையைப் புரிந்துகொள்ள முடியவில்லை.',
-          en: err instanceof Error ? err.message : 'Failed to parse command',
-        });
+        await deliverShortReply(
+          'புரிந்துகொள்ள முடியவில்லை. மீண்டும் சொல்லுங்கள்.',
+          err instanceof Error ? err.message : 'Failed to parse command'
+        );
       } finally {
         setParsing(false);
       }
     },
-    [confirmActions, executeConfirmedActions, pendingClarification, speakBilingual]
+    [
+      buildBillRowsFromItems,
+      confirmActions,
+      customers,
+      deliverShortReply,
+      executeConfirmedActions,
+      lexicon,
+      liveBillCustomerId,
+      liveBillPaymentMode,
+      liveBillRows,
+      pendingClarification,
+      saveLiveBill,
+      voice,
+    ]
   );
 
-  const speech = useSpeechInput((transcript, confidence) => {
-    setInputText(transcript);
-    void submitCommandText(transcript, confidence);
-  });
-  speechLangRef.current = speech.lang;
+  submitCommandRef.current = submitCommandText;
+
+  // Expose window.kuralkhataSay("text") for ?demo=1 automated demo recording
+  useEffect(() => {
+    window.kuralkhataSay = async (text: string) => {
+      setActiveTab('home');
+      await voice.streamWordsToTape(text);
+      await submitCommandRef.current(text, 0.96);
+    };
+    return () => {
+      delete window.kuralkhataSay;
+    };
+  }, [voice]);
 
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
-    void submitCommandText(inputText);
+    const text = inputText.trim();
+    if (!text) return;
+    // Also show typed words briefly on the tape if live talk isn't active
+    void (async () => {
+      await voice.streamWordsToTape(text);
+      await submitCommandText(text, 1);
+    })();
+  };
+
+  const handlePillCancel = () => {
+    voice.discardUtterance();
+    setLiveBillRows([]);
+    setPendingClarification(null);
+    setConfirmActions([]);
+    setAssistantReply({ ta: 'நீக்கப்பட்டது.', en: 'Discarded.' });
+  };
+
+  const handlePillConfirmNow = () => {
+    const flushed = voice.flushCurrentUtterance();
+    if (flushed) {
+      void submitCommandText(flushed, 0.92);
+      return;
+    }
+    if (confirmActions.length > 0) {
+      void executeConfirmedActions(confirmActions);
+      return;
+    }
+    if (liveBillRows.length > 0) {
+      void saveLiveBill();
+    }
+  };
+
+  const handleUpdateBillRow = (rowId: string, patch: { qty?: number; lineTotal?: number }) => {
+    setLiveBillRows((prev) =>
+      prev.map((row) => {
+        if (row.id !== rowId) return row;
+        const nextQty = patch.qty ?? row.qty;
+        const nextTotal =
+          patch.lineTotal !== undefined
+            ? patch.lineTotal
+            : calculateRowPrice(row.item, nextQty, row.unit, priceList).lineTotal;
+        return { ...row, qty: nextQty, lineTotal: nextTotal };
+      })
+    );
+  };
+
+  const handleRemoveBillRow = (rowId: string) => {
+    setLiveBillRows((prev) => prev.filter((r) => r.id !== rowId));
   };
 
   const handleRequestUndoEntry = (entry: LedgerEntryRecord) => {
     const desc = entry.customer_name
-      ? `${entry.customer_name} ₹${formatInr(entry.amount_inr)}`
-      : `Counter Sale ₹${formatInr(entry.amount_inr)}`;
+      ? `${entry.customer_name_ta || entry.customer_name} ₹${formatInr(entry.amount_inr)}`
+      : `பில் ₹${formatInr(entry.amount_inr)}`;
     setConfirmError(null);
     setConfirmActions([
       {
         action_index: 0,
         intent: 'undo',
-        idempotency_key: generateIdempotencyKey(),
+        idempotency_key: generateKey(),
         target_entry_id: entry.id,
         items: entry.items,
         amount_inr: entry.amount_inr,
@@ -362,379 +697,144 @@ export function App() {
     const latestEffective = entries.find((e) => e.entry_type !== 'reversal' && !e.is_reversed);
     if (latestEffective) {
       handleRequestUndoEntry(latestEffective);
-    } else {
-      void submitCommandText('undo');
     }
   };
 
   const handleResetDemo = async () => {
     setResettingDemo(true);
     try {
-      const res = await api.resetDemo();
+      await api.resetDemo();
       setConfirmActions([]);
       setPendingClarification(null);
-      setStatusBanner({
-        tone: 'info',
-        ta: res.message_ta,
-        en: res.message_en,
+      setLiveBillRows([]);
+      setAssistantReply({
+        ta: 'மாதிரி தரவுகள் மீட்டமைக்கப்பட்டன.',
+        en: 'Demo data reset.',
       });
       await loadAll();
-    } catch (err) {
-      setStatusBanner({
-        tone: 'error',
-        ta: 'மீட்டமைக்க முடியவில்லை.',
-        en: err instanceof Error ? err.message : 'Reset failed',
-      });
     } finally {
       setResettingDemo(false);
     }
   };
 
   const timezone = meta?.timezone || 'Asia/Kolkata';
-  const generalEntries = entries.filter((e) => {
-    if (e.ledger !== 'general') return false;
-    if (salesFilter === 'all') return true;
-    return e.payment_mode === salesFilter;
-  });
-
-  const dueCustomersCount = customers.filter((c) => c.balance_inr > 0).length;
-  const settledCustomersCount = customers.length - dueCustomersCount;
-
-  const voiceChipText = meta?.gemini_configured
-    ? `Gemini AI (${meta.gemini_model || 'active'})`
-    : 'Tamil + Tanglish • built-in parser';
 
   return (
-    <div className="min-h-[100dvh] flex flex-col bg-[#F8FAFC] text-slate-900 overflow-x-hidden">
-      {/* Top Brand & Value-Hook Sticky Header */}
-      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur supports-[backdrop-filter]:bg-white/85 safe-top">
-        <div className="mx-auto max-w-6xl px-4 py-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <KuralKhataLogo />
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <h1 className="text-base sm:text-lg font-extrabold tracking-tight text-slate-900 truncate">
-                    KuralKhata
-                  </h1>
-                  <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full bg-[#D1FAE5] px-2.5 py-0.5 text-[11px] font-bold text-[#047857]">
-                    <span className="h-1.5 w-1.5 rounded-full bg-[#047857]" />
-                    Tamil + Tanglish Voice Ready
-                  </span>
-                </div>
-                <p className="text-xs font-medium text-slate-500 truncate">
-                  {meta?.shop_name || 'Sri Murugan Maligai'} • Voice-First Kirana Khata
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => setShowDemoGuide((v) => !v)}
-                aria-expanded={showDemoGuide}
-                className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100"
-              >
-                <HelpCircle className="h-4 w-4 text-[#0F766E]" />
-                <span className="hidden sm:inline">How It Works</span>
-                <span className="sm:hidden">Guide</span>
-              </button>
-
-              {meta?.enable_demo_reset && (
-                <button
-                  type="button"
-                  onClick={() => void handleResetDemo()}
-                  disabled={resettingDemo}
-                  className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${resettingDemo ? 'animate-spin' : ''}`} />
-                  <span className="hidden sm:inline">
-                    {resettingDemo ? 'Resetting...' : 'Reset Demo'}
-                  </span>
-                </button>
-              )}
-            </div>
+    <div className="min-h-[100dvh] flex flex-col khata-paper text-[#1C1917] overflow-x-hidden">
+      {/* Minimal Clean Top Bar — No badge rows, no AI labels, no marketing copy */}
+      <header className="sticky top-0 z-30 border-b-2 border-[#C7B797] bg-[#FAF5E6] safe-top">
+        <div className="mx-auto max-w-5xl px-4 h-[60px] flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h1 className="text-[20px] font-extrabold tracking-tight text-[#1C1917] truncate leading-tight">
+              குரல் கணக்கு
+            </h1>
+            <p className="text-[12px] font-semibold text-[#574C3F] truncate">
+              {meta?.shop_name || 'Sri Murugan Maligai'}
+            </p>
           </div>
 
-          {/* Compact Status Badges Row */}
-          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-            <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 border border-slate-200 px-2.5 py-0.5 text-[11px] font-semibold text-slate-700">
-              <Database className="h-3 w-3 text-[#0F766E]" />
-              {meta?.db_provider === 'supabase' ? 'Supabase DB' : 'Local database'}
-            </span>
-            <span
-              data-testid="voice-key-chip"
-              className="inline-flex items-center gap-1 rounded-full bg-teal-50 border border-teal-200 px-2.5 py-0.5 text-[11px] font-semibold text-[#0F766E]"
-            >
-              <Sparkles className="h-3 w-3" />
-              {voiceChipText}
-            </span>
-            <span className="sm:hidden inline-flex items-center gap-1 rounded-full bg-[#D1FAE5] px-2 py-0.5 text-[11px] font-bold text-[#047857]">
-              Voice Ready
-            </span>
-          </div>
-
-          {/* Popover Demo Guide */}
-          {showDemoGuide && (
-            <div className="mt-2.5 rounded-2xl border border-teal-200 bg-teal-50/70 p-3.5 text-xs text-slate-700 space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="font-bold text-[#0F766E] uppercase tracking-wider">
-                  How KuralKhata Works
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setShowDemoGuide(false)}
-                  className="rounded-lg p-1 text-slate-500 hover:bg-white"
-                  aria-label="Close guide"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              <p>
-                1. <strong>Speak or tap a chip</strong> in Tamil, Tanglish, or English (e.g.
-                &ldquo;Murugan Kumaran 450 credit podu&rdquo;).
-              </p>
-              <p>
-                2. <strong>Verify on the Receipt Card</strong> — nothing saves until you tap
-                Confirm.
-              </p>
-              <p>
-                3. <strong>Append-Only Ledger</strong> — undo adds a reversal row without erasing
-                history, and repayments never inflate sales totals.
-              </p>
-            </div>
-          )}
+          <button
+            type="button"
+            data-testid="settings-btn"
+            onClick={() => setActiveTab(activeTab === 'settings' ? 'home' : 'settings')}
+            aria-label="Open Settings"
+            className={`min-h-[52px] min-w-[52px] inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 font-bold text-[14px] ${
+              activeTab === 'settings'
+                ? 'bg-[#1C1917] border-[#1C1917] text-[#FAF5E6]'
+                : 'bg-[#FFFDF5] border-[#C7B797] text-[#1C1917]'
+            }`}
+          >
+            <Settings className="h-5 w-5 shrink-0" />
+            <span className="hidden sm:inline">அமைப்புகள்</span>
+          </button>
         </div>
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 mx-auto w-full max-w-6xl px-4 py-4 pb-24 lg:pb-8">
-        {/* Compact Dismissible 1-Line Value Hook */}
-        {showValueBanner && (
-          <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-teal-200/80 bg-white px-4 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-teal-50 text-[#0F766E]">
-                <ShieldCheck className="h-4 w-4" />
-              </span>
-              <p className="text-xs sm:text-sm font-medium text-slate-700">
-                Speak or type your shop&apos;s daily udhaar, cash sales, and repayments in Tamil or
-                English — <span className="font-semibold text-[#0F766E]">verified before saving</span>.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowValueBanner(false)}
-              className="shrink-0 rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
-              aria-label="Dismiss banner"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-        )}
-
-        {loadError && (
-          <div className="mb-4 rounded-2xl border border-red-200 bg-[#FEE2E2] p-4 text-sm font-semibold text-[#DC2626] flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <AlertCircle className="h-5 w-5 shrink-0" />
-              <span>{loadError}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => void loadAll()}
-              className="min-h-[44px] rounded-xl bg-[#DC2626] px-4 text-sm font-bold text-white"
-            >
-              Retry
-            </button>
-          </div>
-        )}
-
+      <main className="flex-1 mx-auto w-full max-w-5xl px-4 py-4 pb-28">
         {activeTab === 'home' && (
           <div className="space-y-4 lg:grid lg:grid-cols-12 lg:gap-6 lg:space-y-0 lg:items-start">
-            {/* LEFT COLUMN: Voice & Command Studio + Clarification + Undo Banner */}
-            <div className="space-y-4 lg:col-span-5 lg:sticky lg:top-28">
-              {/* Command & Voice Studio Card */}
+            {/* Primary Column: Today's Khata Totals + Live Voice Conversation + Bill Tape + Typed Backup */}
+            <div className="space-y-4 lg:col-span-7">
+              {/* Today's Total Sales & Total Credit Given */}
               <section
-                aria-label="Voice and Command Studio"
-                className="rounded-3xl border border-slate-200 bg-white p-4 sm:p-5 shadow-[0_2px_10px_rgba(15,23,42,0.05)]"
+                aria-label="Today's Totals"
+                data-testid="summary-grid"
+                className="khata-card rounded-2xl grid grid-cols-2 divide-x divide-[#DFD3B8]"
               >
-                <div className="flex items-center justify-between gap-2 mb-3">
-                  <div>
-                    <h2 className="text-sm font-extrabold uppercase tracking-wider text-slate-800">
-                      Voice &amp; Command Studio
-                    </h2>
-                    <p className="text-xs text-slate-500">
-                      Speak Tamil/Tanglish or type below
-                    </p>
-                  </div>
-
-                  <div>
-                    <label htmlFor="speech-lang" className="sr-only">
-                      Voice language
-                    </label>
-                    <select
-                      id="speech-lang"
-                      value={speech.lang}
-                      onChange={(e) => speech.setLang(e.target.value as SpeechLang)}
-                      className="min-h-[40px] rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1 text-base font-semibold text-slate-800 focus:border-[#0F766E] focus:outline-none"
-                    >
-                      <option value="ta-IN">தமிழ் (ta-IN)</option>
-                      <option value="en-IN">English (en-IN)</option>
-                      <option value="hi-IN">हिन्दी (hi-IN)</option>
-                    </select>
-                  </div>
-                </div>
-
-                {/* Tactile Microphone Button with Concentric Pulse Rings */}
-                <div className="flex items-center gap-4 rounded-2xl border border-slate-200 bg-[#F8FAFC] p-3.5 mb-3">
-                  <div className="relative flex items-center justify-center shrink-0">
-                    {speech.listening && (
-                      <>
-                        <span className="absolute inset-0 rounded-full bg-red-400/35 animate-voice-ring pointer-events-none" />
-                        <span className="absolute inset-0 rounded-full bg-red-400/25 animate-voice-ring-delayed pointer-events-none" />
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      data-testid="mic-btn"
-                      disabled={!speech.micSupported || parsing}
-                      onClick={speech.listening ? speech.stopListening : speech.startListening}
-                      aria-label={speech.listening ? 'Stop voice input' : 'Start voice input'}
-                      className={`relative z-10 min-h-[56px] min-w-[56px] h-14 w-14 inline-flex items-center justify-center rounded-full text-white shadow-md transition ${
-                        !speech.micSupported
-                          ? 'bg-slate-400 cursor-not-allowed'
-                          : speech.listening
-                            ? 'bg-[#DC2626]'
-                            : 'bg-[#0F766E] hover:bg-[#115E59] active:scale-95'
-                      }`}
-                    >
-                      {speech.micSupported ? (
-                        <Mic className="h-6 w-6" />
-                      ) : (
-                        <MicOff className="h-6 w-6" />
-                      )}
-                    </button>
-                  </div>
-
-                  <div className="min-w-0 flex-1">
-                    <div className="text-sm font-bold text-slate-900">
-                      {speech.listening
-                        ? 'Listening... speak clearly'
-                        : speech.micSupported
-                          ? 'Tap mic to speak entry'
-                          : 'Voice mic unavailable here'}
-                    </div>
-                    <p className="text-xs text-slate-500 mt-0.5 leading-snug">
-                      {speech.interimText
-                        ? `“${speech.interimText}”`
-                        : speech.speechError ||
-                          speech.disabledReason ||
-                          'Try: “Murugan Kumaran 450 credit podu”'}
-                    </p>
-                  </div>
-                </div>
-
-                {/* Text Input + Send */}
-                <form onSubmit={handleFormSubmit} className="flex items-center gap-2">
-                  <label htmlFor="command-input" className="sr-only">
-                    Speak or type command in Tamil, Tanglish, or English
-                  </label>
-                  <input
-                    id="command-input"
-                    data-testid="command-input"
-                    type="text"
-                    value={inputText}
-                    onChange={(e) => setInputText(e.target.value)}
-                    placeholder="Type: Murugan Kumaran 450 credit podu..."
-                    className="min-w-0 flex-1 min-h-[48px] rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-base text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    data-testid="send-btn"
-                    disabled={parsing || !inputText.trim()}
-                    className="min-h-[48px] min-w-[76px] shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0F766E] hover:bg-[#115E59] px-3.5 py-2 text-sm font-bold text-white shadow-sm transition disabled:opacity-45"
+                <div className="p-3.5 sm:p-4">
+                  <div className="text-[14px] font-extrabold text-[#1C1917]">இன்றைய விற்பனை</div>
+                  <div className="text-[11px] font-semibold text-[#574C3F]">Today&apos;s Sales</div>
+                  <div
+                    data-testid="card-total-sales"
+                    className="mt-1 font-slab tabular-nums text-[28px] sm:text-[32px] font-bold text-[#15803D] leading-none"
                   >
-                    <Send className="h-4 w-4" />
-                    <span>{parsing ? '...' : 'Send'}</span>
-                  </button>
-                </form>
-
-                {/* Categorized Quick-Try Chips */}
-                <div className="mt-3.5 pt-3 border-t border-slate-100">
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-2">
-                    Quick-Try Demo Workflows
+                    {loadingData ? '—' : `₹${formatInr(summary?.today_total_sales_inr ?? 0)}`}
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {DEMO_WORKFLOW_CHIPS.map((chip) => (
-                      <button
-                        key={chip.label}
-                        type="button"
-                        onClick={() => setInputText(chip.phrase)}
-                        className={`min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-bold transition ${chip.toneClass}`}
-                      >
-                        <span className="opacity-75 text-[10px] uppercase">{chip.tag}</span>
-                        <span>{chip.label}</span>
-                      </button>
-                    ))}
+                </div>
+
+                <div className="p-3.5 sm:p-4">
+                  <div className="text-[14px] font-extrabold text-[#1C1917]">இன்றைய கடன்</div>
+                  <div className="text-[11px] font-semibold text-[#574C3F]">
+                    Credit Given · மொத்த பாக்கி{' '}
+                    <span data-testid="card-pending-credit" className="font-slab font-bold text-[#B91C1C]">
+                      ₹{formatInr(summary?.total_pending_credit_inr ?? 0)}
+                    </span>
+                  </div>
+                  <div
+                    data-testid="card-credit-given"
+                    className="mt-1 font-slab tabular-nums text-[28px] sm:text-[32px] font-bold text-[#B91C1C] leading-none"
+                  >
+                    {loadingData ? '—' : `₹${formatInr(summary?.today_credit_given_inr ?? 0)}`}
                   </div>
                 </div>
               </section>
 
-              {/* Inline Undo / Result Confirmation Banner */}
-              {statusBanner && (
+              {/* Error State Banner */}
+              {loadError && (
                 <div
-                  data-testid="status-banner"
-                  className={`rounded-2xl border p-4 shadow-sm ${
-                    statusBanner.tone === 'success'
-                      ? 'border-emerald-200 bg-[#D1FAE5]/60 text-slate-900'
-                      : statusBanner.tone === 'error'
-                        ? 'border-red-200 bg-[#FEE2E2] text-[#DC2626]'
-                        : 'border-teal-200 bg-teal-50 text-slate-900'
-                  }`}
+                  role="alert"
+                  className="rounded-xl border border-[#FCA5A5] bg-[#FEE2E2] p-3.5 flex items-center justify-between gap-3"
                 >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-start gap-2.5 min-w-0">
-                      {statusBanner.tone === 'success' ? (
-                        <CheckCircle2 className="h-5 w-5 shrink-0 text-[#047857] mt-0.5" />
-                      ) : statusBanner.tone === 'error' ? (
-                        <AlertCircle className="h-5 w-5 shrink-0 text-[#DC2626] mt-0.5" />
-                      ) : (
-                        <IndianRupee className="h-5 w-5 shrink-0 text-[#0F766E] mt-0.5" />
-                      )}
-                      <div className="min-w-0">
-                        <p className="text-sm font-bold text-slate-900">{statusBanner.en}</p>
-                        <p className="text-xs font-medium text-slate-700 mt-0.5">
-                          {statusBanner.ta}
-                        </p>
-                      </div>
-                    </div>
-
-                    {statusBanner.canUndoLatest && (
-                      <button
-                        type="button"
-                        onClick={handleUndoLatest}
-                        className="min-h-[44px] shrink-0 inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-800 shadow-sm hover:bg-slate-50"
-                      >
-                        <RotateCcw className="h-3.5 w-3.5" />
-                        Undo
-                      </button>
-                    )}
+                  <div className="flex items-center gap-2 text-[#991B1B] font-bold text-[15px]">
+                    <AlertCircle className="h-5 w-5 shrink-0" />
+                    <span>{loadError}</span>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadAll()}
+                    className="min-h-[48px] shrink-0 rounded-xl bg-[#B91C1C] px-4 text-white font-bold text-[14px]"
+                  >
+                    மீண்டும் / Retry
+                  </button>
+                </div>
+              )}
 
-                  {statusBanner.whatsappUrl && (
+              {/* Assistant Short Reply Card (Large Tamil text, especially clear when phone has no Tamil TTS) */}
+              {assistantReply && (
+                <div
+                  data-testid="assistant-reply"
+                  className="khata-card rounded-2xl p-4 space-y-2 border-[#D99B00]"
+                >
+                  <p className="text-[22px] font-extrabold text-[#1C1917] leading-snug">
+                    {assistantReply.ta}
+                  </p>
+                  <p className="text-[14px] font-semibold text-[#574C3F]">{assistantReply.en}</p>
+                  {assistantReply.whatsappUrl && (
                     <a
-                      href={statusBanner.whatsappUrl}
+                      href={assistantReply.whatsappUrl}
                       target="_blank"
                       rel="noreferrer"
-                      className="mt-3 inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-[#25D366] hover:bg-[#1EBE5D] px-4 py-2 text-sm font-bold text-[#052E16] shadow-sm"
+                      className="inline-flex min-h-[56px] items-center justify-center gap-2 rounded-xl bg-[#15803D] px-4 py-2 text-[16px] font-extrabold text-white"
                     >
-                      <MessageCircle className="h-4 w-4" />
-                      Open WhatsApp Reminder
+                      <MessageCircle className="h-5 w-5" />
+                      <span>வாட்ஸ்அப்பில் அனுப்பு · Open WhatsApp</span>
                     </a>
                   )}
                 </div>
               )}
 
-              {/* Clarification / Two-Murugan Disambiguation Card */}
+              {/* Clarification / Disambiguation Card */}
               {pendingClarification && (
                 <ClarificationCard
                   pending={pendingClarification}
@@ -743,271 +843,304 @@ export function App() {
                   onDismiss={() => setPendingClarification(null)}
                 />
               )}
-            </div>
 
-            {/* RIGHT COLUMN: KPI Bento Strip (3 Cards) + Recent Ledger Entries */}
-            <div className="space-y-4 lg:col-span-7">
-              {/* KPI Summary Bento Strip (3 Cards) */}
-              <section aria-label="Shop KPI Summary">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3" data-testid="summary-grid">
-                  {/* Card 1: Total Udhaar Receivable */}
-                  <div className="rounded-2xl border border-amber-200 bg-white p-4 shadow-[0_1px_3px_rgba(15,23,42,0.05)]">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                        Total Udhaar Due
-                      </span>
-                      <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#FEF3C7] text-[#B45309]">
-                        <Wallet className="h-4 w-4" />
-                      </span>
-                    </div>
-                    <div
-                      data-testid="card-pending-credit"
-                      className="mt-1.5 font-mono tabular-nums text-2xl font-bold text-[#B45309]"
-                    >
-                      ₹{formatInr(summary?.total_pending_credit_inr ?? 0)}
-                    </div>
-                    <div className="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
-                      <span className="text-slate-500 font-medium">
-                        {dueCustomersCount} due • Today:
-                      </span>
-                      <span
-                        data-testid="card-credit-given"
-                        className="font-mono tabular-nums font-bold text-[#B45309]"
-                      >
-                        ₹{formatInr(summary?.today_credit_given_inr ?? 0)}
-                      </span>
-                    </div>
-                  </div>
+              {/* THE "BILL TAPE" VOICE VISUAL & LIVE CONVERSATION CONTROLS */}
+              <BillTapeVoice
+                conversationActive={voice.conversationActive}
+                state={voice.state}
+                tapeWords={voice.tapeWords}
+                waveformBars={voice.waveformBars}
+                micSupported={voice.micSupported}
+                disabledReason={voice.disabledReason}
+                speechError={voice.speechError}
+                hasDraftToSave={liveBillRows.length > 0 || confirmActions.length > 0}
+                onStartConversation={voice.startConversation}
+                onEndConversation={voice.endConversation}
+                onInterruptAndListen={voice.interruptAndListen}
+                onCancelUtterance={handlePillCancel}
+                onConfirmNow={handlePillConfirmNow}
+              />
 
-                  {/* Card 2: Cash Sales Recorded & Today's Inflow */}
-                  <div className="rounded-2xl border border-emerald-200 bg-white p-4 shadow-[0_1px_3px_rgba(15,23,42,0.05)]">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                        Cash Sales Today
-                      </span>
-                      <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#D1FAE5] text-[#047857]">
-                        <Banknote className="h-4 w-4" />
-                      </span>
-                    </div>
-                    <div
-                      data-testid="card-cash"
-                      className="mt-1.5 font-mono tabular-nums text-2xl font-bold text-[#047857]"
-                    >
-                      ₹{formatInr(summary?.today_cash_inr ?? 0)}
-                    </div>
-                    <div className="mt-2 pt-2 border-t border-slate-100 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-600">
-                      <span className="inline-flex items-center gap-1">
-                        <ArrowUpRight className="h-3 w-3 text-[#0F766E]" />
-                        Sales:{' '}
-                        <strong
-                          data-testid="card-total-sales"
-                          className="font-mono tabular-nums text-slate-900"
-                        >
-                          ₹{formatInr(summary?.today_total_sales_inr ?? 0)}
-                        </strong>
-                      </span>
-                      <span className="inline-flex items-center gap-1">
-                        <Smartphone className="h-3 w-3 text-[#0F766E]" />
-                        UPI:{' '}
-                        <strong
-                          data-testid="card-upi"
-                          className="font-mono tabular-nums text-[#0F766E]"
-                        >
-                          ₹{formatInr(summary?.today_upi_inr ?? 0)}
-                        </strong>
-                      </span>
-                      <span className="inline-flex items-center gap-1">
-                        <ArrowDownLeft className="h-3 w-3 text-[#047857]" />
-                        Repaid:{' '}
-                        <strong
-                          data-testid="card-repayments"
-                          className="font-mono tabular-nums text-[#047857]"
-                        >
-                          ₹{formatInr(summary?.today_repayments_inr ?? 0)}
-                        </strong>
-                      </span>
-                    </div>
-                  </div>
+              {/* Mobile Live Bill (renders directly below controls on portrait phone) */}
+              <div className="lg:hidden">
+                <LiveBillLedger
+                  rows={liveBillRows}
+                  paymentMode={liveBillPaymentMode}
+                  selectedCustomerId={liveBillCustomerId}
+                  customers={customers}
+                  saving={savingBill}
+                  onPaymentModeChange={setLiveBillPaymentMode}
+                  onCustomerChange={setLiveBillCustomerId}
+                  onUpdateRow={handleUpdateBillRow}
+                  onRemoveRow={handleRemoveBillRow}
+                  onClearBill={() => setLiveBillRows([])}
+                  onSaveBill={() => void saveLiveBill()}
+                />
+              </div>
 
-                  {/* Card 3: Active Customers / Khata Ledger */}
-                  <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-[0_1px_3px_rgba(15,23,42,0.05)]">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                        Active Khata
-                      </span>
-                      <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-teal-50 text-[#0F766E]">
-                        <Users className="h-4 w-4" />
-                      </span>
-                    </div>
-                    <div className="mt-1.5 font-mono tabular-nums text-2xl font-bold text-slate-900">
-                      {customers.length}
-                    </div>
-                    <div className="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between text-xs text-slate-600">
-                      <span>{dueCustomersCount} pending</span>
-                      <span className="font-semibold text-[#047857]">
-                        {settledCustomersCount} settled
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              </section>
-
-              {/* Recent Ledger Entries + Desktop Customer Khata Panel */}
-              <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-                <section
-                  aria-label="Recent Ledger Entries"
-                  className="xl:col-span-7"
+              {/* Always-Visible Typed Input Backup */}
+              <form
+                onSubmit={handleFormSubmit}
+                className="khata-card rounded-2xl p-3 flex items-center gap-2"
+              >
+                <label htmlFor="command-input" className="sr-only">
+                  Type Tamil or English shop bill
+                </label>
+                <input
+                  id="command-input"
+                  data-testid="command-input"
+                  type="text"
+                  value={inputText}
+                  onChange={(e) => setInputText(e.target.value)}
+                  placeholder="தட்டச்சு: அஞ்சு கிலோ பருப்பு... / Type here"
+                  className="min-w-0 flex-1 min-h-[56px] rounded-xl border border-[#C7B797] bg-white px-3.5 py-2 text-[17px] font-semibold text-[#1C1917] placeholder:text-[#7A6D5A] focus:border-[#1C1917] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  data-testid="send-btn"
+                  disabled={parsing || !inputText.trim()}
+                  className="min-h-[56px] min-w-[72px] shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#EAB308] hover:bg-[#D99B00] border border-[#1C1917] px-4 text-[16px] font-extrabold text-[#1C1917] disabled:opacity-45"
                 >
-                  <div className="flex items-center justify-between mb-2.5">
-                    <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                      Recent Ledger Entries
-                    </h2>
-                    <span className="text-xs font-semibold text-slate-500">
-                      {entries.length} records • append-only
-                    </span>
-                  </div>
+                  <Send className="h-5 w-5" />
+                  <span className="hidden sm:inline">{parsing ? '...' : 'அனுப்பு'}</span>
+                </button>
+              </form>
 
-                  {loadingData ? (
-                    <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">
-                      Loading ledger...
-                    </div>
-                  ) : (
-                    <div className="space-y-2.5" data-testid="recent-transactions">
-                      {entries.slice(0, 15).map((entry) => (
-                        <TransactionCard
-                          key={entry.id}
-                          entry={entry}
-                          timezone={timezone}
-                          onUndo={handleRequestUndoEntry}
-                        />
-                      ))}
-                    </div>
-                  )}
-                </section>
-
-                <section
-                  aria-label="Customer Khata Overview"
-                  className="hidden lg:block xl:col-span-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-[0_1px_3px_rgba(15,23,42,0.05)]"
-                >
-                  <div className="flex items-center justify-between mb-3">
-                    <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                      Customer Khata
-                    </h2>
+              {/* Scripted Demo Runner Bar when ?demo=1 is present */}
+              {isDemoMode && (
+                <div className="khata-card rounded-2xl p-3.5 space-y-2 border-[#D99B00]">
+                  <p className="text-[14px] font-extrabold text-[#1C1917]">
+                    Demo Mode (?demo=1) · window.kuralkhataSay(...)
+                  </p>
+                  <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
-                      onClick={() => setActiveTab('khata')}
-                      className="text-xs font-bold text-[#0F766E] hover:underline"
+                      data-testid="demo-4item-btn"
+                      onClick={() => void window.kuralkhataSay?.(DEMO_FOUR_ITEM_SENTENCE)}
+                      className="min-h-[48px] inline-flex items-center gap-1.5 rounded-xl bg-[#1C1917] text-[#FAF5E6] px-3.5 text-[14px] font-bold"
                     >
-                      View all →
+                      <Play className="h-4 w-4" />
+                      <span>4-Item Tamil Bill</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void window.kuralkhataSay?.('முருகன் குமரன் கணக்கில் இருநூறு ரூபா கடன் எழுதிக்கோ')
+                      }
+                      className="min-h-[48px] inline-flex items-center gap-1.5 rounded-xl border border-[#1C1917] bg-[#FFFDF5] text-[#1C1917] px-3.5 text-[14px] font-bold"
+                    >
+                      <Play className="h-4 w-4" />
+                      <span>Murugan Credit</span>
                     </button>
                   </div>
-                  <div className="space-y-2">
-                    {customers.map((cust) => {
+                </div>
+              )}
+
+              {/* Quiet unboxed fallback notice when optional Gemini key is not set */}
+              {meta && !meta.gemini_configured && (
+                <p
+                  data-testid="home-key-status"
+                  className="px-1 text-[13px] font-semibold text-[#574C3F]"
+                >
+                  Key not set · உள்ளமைந்த தமிழ் பகுப்பாய்வி செயல்படுகிறது (Built-in Tamil parser)
+                </p>
+              )}
+            </div>
+
+            {/* Desktop Secondary Column: Live Bill + Quick Khata Dues Glance */}
+            <aside className="hidden lg:block lg:col-span-5 space-y-4">
+              {liveBillRows.length > 0 ? (
+                <LiveBillLedger
+                  rows={liveBillRows}
+                  paymentMode={liveBillPaymentMode}
+                  selectedCustomerId={liveBillCustomerId}
+                  customers={customers}
+                  saving={savingBill}
+                  onPaymentModeChange={setLiveBillPaymentMode}
+                  onCustomerChange={setLiveBillCustomerId}
+                  onUpdateRow={handleUpdateBillRow}
+                  onRemoveRow={handleRemoveBillRow}
+                  onClearBill={() => setLiveBillRows([])}
+                  onSaveBill={() => void saveLiveBill()}
+                />
+              ) : (
+                <div className="khata-card rounded-2xl p-5 space-y-3">
+                  <div>
+                    <h2 className="text-[19px] font-extrabold text-[#1C1917]">
+                      தற்போதைய பில் · Live Bill
+                    </h2>
+                    <p className="text-[13px] font-semibold text-[#574C3F]">
+                      Spoken items drop here with prices from your Price List
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-dashed border-[#C7B797] bg-[#FAF5E6] p-4 text-[15px] text-[#574C3F]">
+                    <p className="font-bold text-[#1C1917]">
+                      உதாரணம்: &ldquo;அஞ்சு கிலோ பருப்பு, பத்து கிலோ அரிசி, மூணு கிலோ வெங்காயம், ஒன்றரை கிலோ தக்காளி&rdquo;
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Quick Customer Dues Notebook Page */}
+              <div className="khata-card rounded-2xl p-4 space-y-2.5">
+                <div className="flex items-baseline justify-between">
+                  <h2 className="text-[18px] font-extrabold text-[#1C1917]">
+                    பாக்கி கணக்கு · Khata Dues
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('khata')}
+                    className="text-[14px] font-extrabold text-[#B91C1C] underline"
+                  >
+                    அனைத்தும் →
+                  </button>
+                </div>
+
+                {loadingData ? (
+                  <div className="py-4 text-center text-[14px] text-[#574C3F]">
+                    <RefreshCw className="h-4 w-4 inline animate-spin mr-1.5" />
+                    Loading...
+                  </div>
+                ) : (
+                  <div className="divide-y divide-[#EDE3CC]">
+                    {customers.slice(0, 5).map((cust) => {
                       const hasDue = cust.balance_inr > 0;
                       return (
                         <button
                           key={cust.id}
                           type="button"
                           onClick={() => setActiveTab('khata')}
-                          className="w-full flex items-center justify-between gap-2 rounded-xl border border-slate-100 bg-[#F8FAFC] px-3 py-2.5 text-left hover:border-teal-200 transition"
+                          className="w-full py-2.5 flex items-end gap-1 text-left"
                         >
-                          <div className="min-w-0">
-                            <div className="text-sm font-bold text-slate-900 truncate">
-                              {cust.name}{' '}
-                              <span className="text-xs font-semibold text-[#0F766E]">
-                                {cust.name_ta}
-                              </span>
-                            </div>
-                            <div className="text-[11px] text-slate-500 truncate">{cust.area}</div>
-                          </div>
-                          <div className="shrink-0 text-right">
-                            <div
-                              className={`font-mono tabular-nums text-sm font-bold ${
-                                hasDue ? 'text-[#B45309]' : 'text-[#047857]'
-                              }`}
-                            >
-                              ₹{formatInr(cust.balance_inr)}
-                            </div>
-                            <div className="text-[10px] font-semibold text-slate-500">
-                              {hasDue ? 'Due' : 'Settled'}
-                            </div>
-                          </div>
+                          <span className="text-[17px] font-extrabold text-[#1C1917]">
+                            {cust.name_ta}
+                            <span className="ml-1.5 text-[12px] font-semibold text-[#574C3F]">
+                              {cust.area}
+                            </span>
+                          </span>
+                          <span className="dotted-leader" aria-hidden="true" />
+                          <span
+                            className={`font-slab tabular-nums text-[20px] font-bold shrink-0 ${
+                              hasDue ? 'text-[#B91C1C]' : 'text-[#15803D]'
+                            }`}
+                          >
+                            ₹{formatInr(cust.balance_inr)}
+                          </span>
                         </button>
                       );
                     })}
                   </div>
-                </section>
+                )}
               </div>
-            </div>
+            </aside>
           </div>
         )}
 
         {activeTab === 'sales' && (
-          <section className="mx-auto max-w-2xl space-y-3.5" aria-label="Sales Ledger">
-            <div className="flex items-center gap-2">
-              {(['all', 'cash', 'upi'] as const).map((mode) => (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() => setSalesFilter(mode)}
-                  className={`min-h-[48px] flex-1 rounded-xl px-3 py-2 text-sm font-bold capitalize border transition ${
-                    salesFilter === mode
-                      ? 'border-[#0F766E] bg-[#0F766E] text-white shadow-sm'
-                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  {mode === 'all' ? 'All Sales' : mode.toUpperCase()}
-                </button>
-              ))}
-            </div>
-
-            {generalEntries.length === 0 ? (
-              <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-base text-slate-600">
-                No sales entries yet.
-              </div>
-            ) : (
-              <div className="space-y-2.5">
-                {generalEntries.map((entry) => (
-                  <TransactionCard
-                    key={entry.id}
-                    entry={entry}
-                    timezone={timezone}
-                    onUndo={handleRequestUndoEntry}
-                  />
-                ))}
-              </div>
-            )}
-          </section>
+          <div className="mx-auto max-w-2xl">
+            <SalesTab
+              entries={entries}
+              timezone={timezone}
+              filter={salesFilter}
+              loading={loadingData}
+              error={loadError}
+              lexicon={lexicon}
+              priceList={priceList}
+              onFilterChange={setSalesFilter}
+              onUndo={handleRequestUndoEntry}
+              onRetry={() => void loadAll()}
+            />
+          </div>
         )}
 
         {activeTab === 'khata' && (
           <div className="mx-auto max-w-2xl">
             <KhataTab
               customers={customers}
+              entries={entries}
               timezone={timezone}
+              loading={loadingData}
+              error={loadError}
+              lexicon={lexicon}
+              priceList={priceList}
               onQuickCommand={(text) => {
                 setInputText(text);
                 setActiveTab('home');
               }}
               onUndoEntry={handleRequestUndoEntry}
+              onRetry={() => void loadAll()}
+            />
+          </div>
+        )}
+
+        {activeTab === 'settings' && (
+          <div className="mx-auto max-w-2xl">
+            <SettingsPanel
+              meta={meta}
+              lang={lang}
+              voiceEnabled={voiceEnabled}
+              hasTamilVoice={voice.hasTamilVoice}
+              priceList={priceList}
+              lexicon={lexicon}
+              resettingDemo={resettingDemo}
+              onBack={() => setActiveTab('home')}
+              onLangChange={handleLangChange}
+              onVoiceEnabledChange={handleVoiceEnabledChange}
+              onPriceListChange={handlePriceListChange}
+              onResetPriceList={() => handlePriceListChange(buildDefaultPriceList(lexicon))}
+              onLexiconChange={handleLexiconChange}
+              onResetLexicon={() => handleLexiconChange(DEFAULT_LEXICON)}
+              onResetDemo={() => void handleResetDemo()}
             />
           </div>
         )}
       </main>
 
-      {/* Bottom Navigation Tab Bar (Sticky Mobile / Compact Desktop Dock) */}
+      {/* Small Green Save Toast: "சேமிக்கப்பட்டது / Saved" */}
+      {savedToast && (
+        <div
+          role="status"
+          data-testid="saved-toast"
+          className="toast-enter fixed bottom-24 inset-x-4 z-40 mx-auto max-w-md rounded-xl bg-[#15803D] text-white px-4 py-3 flex items-center justify-between gap-3 border border-[#14532D]"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <CheckCircle2 className="h-6 w-6 shrink-0" />
+            <div className="min-w-0">
+              <div className="text-[17px] font-extrabold leading-tight">
+                சேமிக்கப்பட்டது / Saved
+              </div>
+              <div className="text-[13px] font-semibold opacity-95 truncate">
+                {savedToast.detail}
+              </div>
+            </div>
+          </div>
+
+          {savedToast.canUndo && (
+            <button
+              type="button"
+              onClick={handleUndoLatest}
+              className="min-h-[44px] shrink-0 inline-flex items-center gap-1 rounded-lg bg-[#FFFDF5] text-[#1C1917] px-3 text-[13px] font-extrabold"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Undo</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Bottom Tab Bar (முகப்பு Home, விற்பனை Sales, கடன் Khata) — solid cream, no blur */}
       <nav
         aria-label="Primary navigation"
-        className="fixed bottom-0 inset-x-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur px-3 py-1.5 shadow-[0_-4px_14px_rgba(15,23,42,0.06)] safe-bottom"
+        className="fixed bottom-0 inset-x-0 z-30 border-t-2 border-[#C7B797] bg-[#FAF5E6] px-2 py-1.5 safe-bottom"
       >
         <div className="mx-auto max-w-md grid grid-cols-3 gap-1.5">
           {(
             [
-              { key: 'home', label: 'Home', Icon: Home },
-              { key: 'sales', label: 'Sales Ledger', Icon: Receipt },
-              { key: 'khata', label: 'Khata', Icon: BookOpen },
+              { key: 'home', ta: 'முகப்பு', en: 'Home', Icon: Home },
+              { key: 'sales', ta: 'விற்பனை', en: 'Sales', Icon: Receipt },
+              { key: 'khata', ta: 'கடன்', en: 'Khata', Icon: BookOpen },
             ] as const
-          ).map(({ key, label, Icon }) => {
+          ).map(({ key, ta, en, Icon }) => {
             const active = activeTab === key;
             return (
               <button
@@ -1015,21 +1148,24 @@ export function App() {
                 type="button"
                 data-testid={`tab-${key}`}
                 onClick={() => setActiveTab(key)}
-                className={`min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl px-2 py-2 text-sm font-bold transition ${
+                className={`min-h-[58px] flex flex-col items-center justify-center rounded-xl px-2 py-1 transition ${
                   active
-                    ? 'bg-teal-50 text-[#0F766E] border border-teal-200'
-                    : 'text-slate-600 hover:bg-slate-50 active:bg-slate-100'
+                    ? 'bg-[#EAB308] border border-[#1C1917] text-[#1C1917]'
+                    : 'text-[#574C3F] hover:bg-[#F2E8CF]'
                 }`}
               >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span>{label}</span>
+                <Icon className="h-5 w-5 shrink-0" />
+                <span className="text-[15px] font-extrabold leading-tight mt-0.5 whitespace-nowrap">
+                  {ta}
+                </span>
+                <span className="text-[10px] font-bold leading-none whitespace-nowrap">{en}</span>
               </button>
             );
           })}
         </div>
       </nav>
 
-      {/* Mandatory Confirmation Receipt Sheet */}
+      {/* Confirmation Receipt Sheet for Khata Credit / Repayment / Undo */}
       <ConfirmSheet
         actions={confirmActions}
         submitting={submittingConfirm}

@@ -16,7 +16,7 @@ export function loadConfig(): AppConfig {
   const dbProvider: 'local' | 'supabase' = dbProviderRaw === 'supabase' ? 'supabase' : 'local';
 
   return {
-    port: Number.parseInt(process.env.PORT || '4000', 10) || 4000,
+    port: Number.parseInt(process.env.PORT || '3000', 10) || 3000,
     dbProvider,
     databaseUrl:
       process.env.DATABASE_URL || 'postgres://kuralkhata:kuralkhata@db:5432/kuralkhata',

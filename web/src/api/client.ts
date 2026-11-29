@@ -7,6 +7,7 @@ import type {
   ParseResponse,
   PendingClarification,
   ResolvedAction,
+  TamilShopLexicon,
   WhatsAppReminderResponse,
 } from '../types';
 
@@ -28,6 +29,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getMeta: () => requestJson<ApiMeta>('/api/meta'),
+  getLexicon: () => requestJson<TamilShopLexicon>('/api/skill/lexicon'),
   getDashboard: () => requestJson<DashboardSummary>('/api/dashboard'),
   getCustomers: (q = '') =>
     requestJson<{ customers: CustomerWithBalance[] }>(

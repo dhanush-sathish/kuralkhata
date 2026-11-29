@@ -132,3 +132,30 @@ test('Gemini failure or missing key falls back silently to rule-based parser', a
   assert.equal(badJson.parser_mode, 'rules');
   assert.equal(badJson.actions[0].amount_inr, 200);
 });
+
+test('Required 4-item Kongu Tamil sentence with filler produces exact 4 items and quantities', () => {
+  const input =
+    'அஞ்சு கிலோ பருப்பு, ஆ... பத்து கிலோ அரிசி, மூணு கிலோ வெங்காயம், ஒன்றரை கிலோ தக்காளி';
+  const actions = parseWithRules(input);
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].items.length, 4);
+  assert.deepEqual(actions[0].items, [
+    { item: 'toor dal', qty: 5, unit: 'kg' },
+    { item: 'rice', qty: 10, unit: 'kg' },
+    { item: 'onion', qty: 3, unit: 'kg' },
+    { item: 'tomato', qty: 1.5, unit: 'kg' },
+  ]);
+});
+
+test('Kongu colloquial numbers, units, and Tamil intents parse accurately', () => {
+  const repay = parseWithRules('அன்வர் இருநூறு ரூவா குடுத்தாங்க');
+  assert.equal(repay[0].intent, 'khata_repayment');
+  assert.equal(repay[0].customer_name, 'Anwar');
+  assert.equal(repay[0].amount_inr, 200);
+
+  const credit = parseWithRules('செல்வி கணக்கில் ஒண்ணு மூட்டை அரிசி ஆயிரம் ரூபா எழுதிக்கோ');
+  assert.equal(credit[0].intent, 'khata_credit');
+  assert.equal(credit[0].customer_name, 'Selvi');
+  assert.equal(credit[0].amount_inr, 1000);
+  assert.equal(credit[0].items[0]?.unit, 'bag');
+});

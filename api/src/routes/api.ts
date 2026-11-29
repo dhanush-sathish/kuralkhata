@@ -16,6 +16,7 @@ import {
 } from '../services/ledger.js';
 import { extractActions, type ParseExtractionResult } from '../services/parser.js';
 import { resolveActions } from '../services/resolver.js';
+import { loadTamilLexicon } from '../services/skillLoader.js';
 import type { PendingClarification, ResolvedAction } from '../types.js';
 import { formatInr } from '../utils/format.js';
 
@@ -56,6 +57,10 @@ export function createApiRouter(deps: RouterDeps): express.Router {
       seed_demo_data: config.seedDemoData,
       enable_demo_reset: config.enableDemoReset,
     });
+  });
+
+  router.get('/skill/lexicon', (_req, res) => {
+    res.json(loadTamilLexicon());
   });
 
   router.get('/dashboard', async (_req, res, next) => {
@@ -256,6 +261,7 @@ export function createApiRouter(deps: RouterDeps): express.Router {
               {
                 pool,
                 idempotency_key: action.idempotency_key,
+                items: action.items && action.items.length > 0 ? action.items : undefined,
               }
             );
             results.push({

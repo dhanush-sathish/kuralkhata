@@ -1,248 +1,12 @@
 import type { AppConfig } from '../config.js';
 import type { LedgerItem, ParsedActionDraft, ParsedIntent, PaymentMode } from '../types.js';
+import { loadTamilLexicon, loadTamilSkillPrompt } from './skillLoader.js';
 
 export interface ParseExtractionResult {
   actions: ParsedActionDraft[];
   parser_mode: 'gemini' | 'rules';
   notice: string | null;
 }
-
-const FRACTION_WORDS: Array<[RegExp, number]> = [
-  [/\bonnara\b|ஒன்றரை/gi, 1.5],
-  [/\brendara\b|ரெண்டரை/gi, 2.5],
-  [/\bmukkaal\b|முக்கால்/gi, 0.75],
-  [/\barai\b|\bara\b|\bhalf\b|அரை/gi, 0.5],
-  [/\bkaal\b|\bquarter\b|கால்/gi, 0.25],
-];
-
-const NUMBER_WORD_VALUES: Record<string, number> = {
-  // Tanglish / Tamil transliteration
-  oru: 1,
-  onnu: 1,
-  onru: 1,
-  rendu: 2,
-  irandu: 2,
-  moonu: 3,
-  moondru: 3,
-  naalu: 4,
-  naanku: 4,
-  anju: 5,
-  aindhu: 5,
-  aaru: 6,
-  ezhu: 7,
-  ettu: 8,
-  ombadhu: 9,
-  onbadhu: 9,
-  pathu: 10,
-  paththu: 10,
-  padhinonnu: 11,
-  pannendu: 12,
-  padhinaaru: 16,
-  iruvadhu: 20,
-  irupadhu: 20,
-  muppadhu: 30,
-  muppathu: 30,
-  naarpadhu: 40,
-  naappadhu: 40,
-  aimbadhu: 50,
-  ambadhu: 50,
-  aruvadhu: 60,
-  ezhuvadhu: 70,
-  enbadhu: 80,
-  thonnooru: 90,
-  nooru: 100,
-  noorthi: 100,
-  noothi: 100,
-  nuthi: 100,
-  irunooru: 200,
-  irunoorthi: 200,
-  irunoothi: 200,
-  munnooru: 300,
-  munnoorthi: 300,
-  munnoothi: 300,
-  naanooru: 400,
-  naanoorthi: 400,
-  naanoothi: 400,
-  ainooru: 500,
-  ainoorthi: 500,
-  ainoothi: 500,
-  aranooru: 600,
-  arunooru: 600,
-  ezhunooru: 700,
-  ennooru: 800,
-  thollaayiram: 900,
-  aayiram: 1000,
-  ayiram: 1000,
-  aayirathi: 1000,
-  // Tamil script
-  ஒரு: 1,
-  ஒன்று: 1,
-  ஒண்ணு: 1,
-  ரெண்டு: 2,
-  இரண்டு: 2,
-  மூணு: 3,
-  மூன்று: 3,
-  நாலு: 4,
-  நான்கு: 4,
-  அஞ்சு: 5,
-  ஐந்து: 5,
-  ஆறு: 6,
-  ஏழு: 7,
-  எட்டு: 8,
-  ஒன்பது: 9,
-  பத்து: 10,
-  இருபது: 20,
-  முப்பது: 30,
-  நாப்பது: 40,
-  அம்பது: 50,
-  ஐம்பது: 50,
-  அறுபது: 60,
-  எழுபது: 70,
-  எண்பது: 80,
-  தொண்ணூறு: 90,
-  நூறு: 100,
-  நூத்தி: 100,
-  இருநூறு: 200,
-  இருநூத்தி: 200,
-  முன்னூறு: 300,
-  நாநூறு: 400,
-  நானூறு: 400,
-  ஐநூறு: 500,
-  அறுநூறு: 600,
-  எழுநூறு: 700,
-  எண்ணூறு: 800,
-  தொள்ளாயிரம்: 900,
-  ஆயிரம்: 1000,
-  // English words
-  one: 1,
-  two: 2,
-  three: 3,
-  four: 4,
-  five: 5,
-  six: 6,
-  seven: 7,
-  eight: 8,
-  nine: 9,
-  ten: 10,
-  twenty: 20,
-  thirty: 30,
-  forty: 40,
-  fifty: 50,
-  sixty: 60,
-  seventy: 70,
-  eighty: 80,
-  ninety: 90,
-  hundred: 100,
-  thousand: 1000,
-};
-
-const UNIT_MAP: Record<string, string> = {
-  kg: 'kg',
-  kilo: 'kg',
-  kilos: 'kg',
-  kilogram: 'kg',
-  kilograms: 'kg',
-  கிலோ: 'kg',
-  g: 'g',
-  gm: 'g',
-  gms: 'g',
-  gram: 'g',
-  grams: 'g',
-  கிராம்: 'g',
-  l: 'litre',
-  ltr: 'litre',
-  liter: 'litre',
-  liters: 'litre',
-  litre: 'litre',
-  litres: 'litre',
-  லிட்டர்: 'litre',
-  ml: 'ml',
-  packet: 'packet',
-  packets: 'packet',
-  pkt: 'packet',
-  pkts: 'packet',
-  pack: 'packet',
-  பாக்கெட்: 'packet',
-  piece: 'piece',
-  pieces: 'piece',
-  pcs: 'piece',
-  bag: 'bag',
-  bags: 'bag',
-  bottle: 'bottle',
-  bottles: 'bottle',
-  dozen: 'dozen',
-};
-
-const ITEM_ALIASES: Array<[string, string]> = [
-  ['ponni arisi', 'rice'],
-  ['ponni rice', 'rice'],
-  ['பொன்னி அரிசி', 'rice'],
-  ['arisi', 'rice'],
-  ['ponni', 'rice'],
-  ['அரிசி', 'rice'],
-  ['rice', 'rice'],
-  ['chawal', 'rice'],
-  ['paal', 'milk'],
-  ['பால்', 'milk'],
-  ['milk', 'milk'],
-  ['doodh', 'milk'],
-  ['sakkarai', 'sugar'],
-  ['sarkarai', 'sugar'],
-  ['சர்க்கரை', 'sugar'],
-  ['சக்கரை', 'sugar'],
-  ['sugar', 'sugar'],
-  ['cheeni', 'sugar'],
-  ['cooking oil', 'cooking oil'],
-  ['sunflower oil', 'cooking oil'],
-  ['nallennai', 'cooking oil'],
-  ['நல்லெண்ணெய்', 'cooking oil'],
-  ['எண்ணெய்', 'cooking oil'],
-  ['ennai', 'cooking oil'],
-  ['oil', 'cooking oil'],
-  ['tel', 'cooking oil'],
-  ['thuvaram paruppu', 'toor dal'],
-  ['துவரம் பருப்பு', 'toor dal'],
-  ['toor dal', 'toor dal'],
-  ['paruppu', 'toor dal'],
-  ['பருப்பு', 'toor dal'],
-  ['dal', 'toor dal'],
-  ['dhal', 'toor dal'],
-  ['uppu', 'salt'],
-  ['உப்பு', 'salt'],
-  ['salt', 'salt'],
-  ['namak', 'salt'],
-  ['godhumai maavu', 'wheat flour'],
-  ['கோதுமை மாவு', 'wheat flour'],
-  ['atta', 'wheat flour'],
-  ['aata', 'wheat flour'],
-  ['wheat flour', 'wheat flour'],
-  ['maida', 'maida'],
-  ['மைதா', 'maida'],
-  ['rava', 'rava'],
-  ['sooji', 'rava'],
-  ['ரவை', 'rava'],
-  ['puli', 'tamarind'],
-  ['புளி', 'tamarind'],
-  ['tamarind', 'tamarind'],
-  ['vengayam', 'onion'],
-  ['வெங்காயம்', 'onion'],
-  ['onion', 'onion'],
-  ['thakkali', 'tomato'],
-  ['தக்காளி', 'tomato'],
-  ['tomato', 'tomato'],
-  ['muttai', 'egg'],
-  ['முட்டை', 'egg'],
-  ['egg', 'egg'],
-  ['coffee', 'coffee'],
-  ['காபி', 'coffee'],
-  ['tea', 'tea'],
-  ['டீ', 'tea'],
-  ['biscuit', 'biscuit'],
-  ['biscuits', 'biscuit'],
-  ['பிஸ்கட்', 'biscuit'],
-  ['soap', 'soap'],
-  ['சோப்பு', 'soap'],
-];
 
 const AREA_KEYWORDS = [
   { regex: /\bkumaran(\s+road)?\b|குமரன்/i, area: 'Kumaran Road' },
@@ -252,7 +16,7 @@ const AREA_KEYWORDS = [
   { regex: /\bgandhi(\s+nagar)?\b|காந்தி/i, area: 'Gandhi Nagar' },
 ];
 
-const NON_NAME_WORDS = new Set([
+const EXTRA_NON_NAME_WORDS = [
   'general',
   'ledger',
   'sale',
@@ -309,16 +73,20 @@ const NON_NAME_WORDS = new Set([
   'pannu',
   'podu',
   'eludhu',
+  'eludhiko',
   'anuppu',
   'thandhaanga',
   'thandhar',
   'kuduthaanga',
   'kuduthanga',
   'koduthaanga',
+  'kattitaanga',
+  'vandhuchu',
   'rupees',
   'rupay',
   'rooba',
   'ruba',
+  'ruva',
   'rs',
   'inr',
   'evlo',
@@ -340,10 +108,79 @@ const NON_NAME_WORDS = new Set([
   'apram',
   'appuram',
   'then',
-  ...Object.keys(NUMBER_WORD_VALUES),
-  ...Object.keys(UNIT_MAP),
-  ...ITEM_ALIASES.flatMap(([alias]) => alias.split(/\s+/)),
-]);
+  'கடன்',
+  'பாக்கி',
+  'எழுதிக்கோ',
+  'எழுது',
+  'போடு',
+  'கணக்கில்',
+  'கணக்கு',
+  'குடுத்தாங்க',
+  'கொடுத்தாங்க',
+  'தந்தாங்க',
+  'வந்துச்சு',
+  'கட்டிட்டாங்க',
+  'கேஷ்',
+  'ரொக்கம்',
+  'யுபிஐ',
+  'ஜிபே',
+  'ரூபா',
+  'ரூவா',
+  'ரூபாய்',
+  'ரூ',
+  'எவ்வளவு',
+  'ரத்து',
+  'விற்பனை',
+  'பண்ணு',
+  'அனுப்பு',
+  'வாட்ஸ்அப்',
+  'ரிமைண்டர்',
+  'கடைசி',
+  'பதிவை',
+];
+
+function getLexiconLookups() {
+  const lex = loadTamilLexicon();
+  const numberValues: Record<string, number> = { ...lex.numbers };
+  const unitMap: Record<string, string> = {};
+  for (const [k, v] of Object.entries(lex.units)) {
+    unitMap[k] = v;
+    unitMap[normalizeAscii(k)] = v;
+  }
+
+  // Sort item aliases longest-first so multi-word aliases like "பொன்னி அரிசி" match before "அரிசி"
+  const itemAliases: Array<{ alias: string; normAlias: string; canonical: string; defaultUnit: string }> = [];
+  for (const item of lex.items) {
+    for (const syn of item.synonyms) {
+      itemAliases.push({
+        alias: syn,
+        normAlias: normalizeAscii(syn),
+        canonical: item.canonical,
+        defaultUnit: item.defaultUnit || 'unit',
+      });
+    }
+  }
+  itemAliases.sort((a, b) => b.alias.length - a.alias.length);
+
+  // Sort fractions longest-first so "ஒன்றரை" matches before "அரை"
+  const fractions = Object.entries(lex.fractions).sort((a, b) => b[0].length - a[0].length);
+
+  const fillerSet = new Set<string>(
+    lex.fillers.flatMap((f) => [f.replace(/\.+$/g, '').trim(), normalizeAscii(f.replace(/\.+$/g, '').trim())])
+  );
+
+  const nonNameWords = new Set<string>([
+    ...EXTRA_NON_NAME_WORDS.map(normalizeAscii),
+    ...Object.keys(numberValues).map(normalizeAscii),
+    ...Object.keys(lex.fractions).map(normalizeAscii),
+    ...Object.keys(unitMap).map(normalizeAscii),
+    ...lex.money_words.map(normalizeAscii),
+    ...Array.from(fillerSet),
+    ...itemAliases.flatMap((it) => it.normAlias.split(/\s+/)),
+  ]);
+
+  return { lex, numberValues, unitMap, itemAliases, fractions, fillerSet, nonNameWords };
+}
 
 export function normalizeAscii(input: string): string {
   return input
@@ -361,17 +198,47 @@ export function stripCustomerSuffixes(token: string): string {
 }
 
 /**
- * Replaces spoken Tamil/Tanglish/English number phrases with numeric literals
+ * Strips Tamil/Tanglish filler utterances ("ஆ...", "ம்ம்", "இன்னும்") while preserving commas
+ * and meaningful tokens so downstream parsing stays clean.
+ */
+export function stripFillers(input: string): string {
+  const { fillerSet } = getLexiconLookups();
+  // Replace elongated hesitation sounds like "ஆ...", "ம்ம்..."
+  const cleanedPunct = input.replace(/\.{2,}|…/g, ' ');
+  const tokens = cleanedPunct.trim().split(/\s+/);
+  const kept: string[] = [];
+
+  for (const tok of tokens) {
+    const core = tok.replace(/^[,;!?]+|[,;!?]+$/g, '');
+    const coreNorm = normalizeAscii(core);
+    if (!core) continue;
+    // Keep standalone "சரி" / "அப்புறம்" if it is the ONLY token (e.g. confirmation reply)
+    if (tokens.length > 1 && (fillerSet.has(core) || fillerSet.has(coreNorm))) {
+      // Preserve trailing comma if attached to a stripped filler
+      if (tok.endsWith(',') && kept.length > 0 && !kept[kept.length - 1].endsWith(',')) {
+        kept[kept.length - 1] = `${kept[kept.length - 1]},`;
+      }
+      continue;
+    }
+    kept.push(tok);
+  }
+  return kept.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Replaces spoken Tamil/Kongu/Tanglish/English number phrases & fractions with numeric literals
  * while preserving surrounding tokens.
- * Examples:
- * - "nooru muppadhu" -> "130"
- * - "irunooru" -> "200"
- * - "oru aayiram" -> "1000"
- * - "arai kilo" -> "0.5 kilo"
  */
 export function convertSpokenNumbersToDigits(input: string): string {
-  let text = input.replace(/(?<=\d),(?=\d{3}(?!\d))/g, '');
-  for (const [pattern, val] of FRACTION_WORDS) {
+  const { numberValues, fractions } = getLexiconLookups();
+  let text = stripFillers(input).replace(/(?<=\d),(?=\d{3}(?!\d))/g, '');
+
+  for (const [word, val] of fractions) {
+    const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const isAscii = /^[a-zA-Z]+$/.test(word);
+    const pattern = isAscii
+      ? new RegExp(`\\b${escaped}\\b`, 'gi')
+      : new RegExp(`(?:^|(?<=[\\s,;]))${escaped}(?=$|[\\s,;.,!?])`, 'g');
     text = text.replace(pattern, ` ${val} `);
   }
 
@@ -380,9 +247,10 @@ export function convertSpokenNumbersToDigits(input: string): string {
   let i = 0;
 
   const lookupNum = (rawTok: string): number | undefined => {
-    const cleaned = rawTok.replace(/^[₹.,]+|[.,!?]+$/g, '');
+    const cleaned = rawTok.replace(/^[₹.,;]+|[.,;!?]+$/g, '');
+    if (!cleaned) return undefined;
     const lower = normalizeAscii(cleaned);
-    return NUMBER_WORD_VALUES[cleaned] ?? NUMBER_WORD_VALUES[lower];
+    return numberValues[cleaned] ?? numberValues[lower];
   };
 
   while (i < tokens.length) {
@@ -408,44 +276,56 @@ export function convertSpokenNumbersToDigits(input: string): string {
       } else if (val === 100) {
         current = (current === 0 ? 1 : current) * 100;
       } else if (val > 100 && val < 1000) {
-        // e.g. irunooru (200), ainooru (500)
         current += val;
       } else {
-        // 1..90
         current += val;
+      }
+
+      // Stop combining if this token ended with a comma/semicolon separating list items
+      if (/[,;]$/.test(tokens[j])) {
+        j++;
+        break;
       }
       j++;
     }
 
     const combined = total + current;
-    out.push(String(combined));
+    const trailingPunct = tokens[j - 1].match(/[,;]$/)?.[0] ?? '';
+    out.push(`${combined}${trailingPunct}`);
     i = j;
   }
 
   return out.join(' ').replace(/\s+/g, ' ').trim();
 }
 
+const ACTION_VERB_CUE =
+  /\b(podu|eludhiko|eludhu|add|sale|credit|paid|repay|repayment|thandhaanga|kuduthaanga|koduthaanga|kattitaanga|vandhuchu|balance|baakki|reminder|whatsapp|undo|cancel|cash|upi|gpay|ledger|account)\b|போடு|எழுதிக்கோ|எழுது|விற்பனை|கடன்|கொடுத்தாங்க|குடுத்தாங்க|தந்தாங்க|கட்டிட்டாங்க|வந்துச்சு|பாக்கி|ரத்து|கேஷ்|ரொக்கம்|யுபிஐ|கணக்கில்/i;
+
 export function splitMultiCommands(rawText: string): string[] {
-  // Remove thousand-separator commas inside numbers like "1,380" BEFORE splitting on comma
+  // Remove thousand-separator commas inside numbers like "1,380" BEFORE splitting
   const protectedText = rawText.replace(/(?<=\d),(?=\d{3}(?!\d))/g, '');
 
-  const primaryParts = protectedText
+  const candidateParts = protectedText
     .split(/[,;]+|\b(?:apram|appuram|and then|then)\b|அப்புறம்|மேலும்/gi)
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const verbCue =
-    /\b(podu|add|sale|credit|paid|repay|repayment|thandhaanga|kuduthaanga|koduthaanga|balance|baakki|reminder|whatsapp|undo|cancel|cash|upi|gpay|ledger|account)\b|போடு|விற்பனை|கடன்|கொடுத்தாங்க|தந்தாங்க|பாக்கி|ரத்து/i;
+  // Only split on commas/conjunctions if multiple clauses carry distinct ledger action cues.
+  // A multi-item grocery list like "அஞ்சு கிலோ பருப்பு, பத்து கிலோ அரிசி, மூணு கிலோ வெங்காயம், ஒன்றரை கிலோ தக்காளி"
+  // must stay ONE single bill command with 4 items!
+  const actionPartsCount = candidateParts.filter((p) => ACTION_VERB_CUE.test(p)).length;
+  const primaryParts =
+    candidateParts.length > 1 && actionPartsCount >= 2 ? candidateParts : [protectedText.trim()];
 
   const finalClauses: string[] = [];
   for (const part of primaryParts) {
     const sub = part.split(/\s+(?:and|மற்றும்)\s+/i);
-    if (sub.length > 1 && sub.every((s) => verbCue.test(s))) {
+    if (sub.length > 1 && sub.every((s) => ACTION_VERB_CUE.test(s))) {
       for (const s of sub) {
         if (s.trim()) finalClauses.push(s.trim());
       }
-    } else {
-      finalClauses.push(part);
+    } else if (part.trim()) {
+      finalClauses.push(part.trim());
     }
   }
 
@@ -466,104 +346,139 @@ function extractItemsAndAmount(normalizedClause: string): {
   items: LedgerItem[];
   amount_inr: number | null;
 } {
+  const { unitMap, itemAliases } = getLexiconLookups();
+  const rawTokens = normalizedClause.split(/\s+/).filter(Boolean);
+  const cleanTokens = rawTokens.map((t) => t.replace(/^[,;!?]+|[,;!?]+$/g, ''));
+  const normTokens = cleanTokens.map((t) => normalizeAscii(t));
+
   const items: LedgerItem[] = [];
-  // Track character spans consumed as item quantities so we don't confuse "500 g" or "2 kg" with INR amount
   const qtyNumberIndices = new Set<number>();
-  const words = normalizedClause.split(/\s+/);
+  const consumedItemTokenIndices = new Set<number>();
 
-  // Find explicit item matches
-  const lowerClause = normalizeAscii(normalizedClause);
-  const foundItemNames = new Set<string>();
+  const lookupUnit = (idx: number): string | undefined => {
+    if (idx < 0 || idx >= cleanTokens.length) return undefined;
+    return unitMap[cleanTokens[idx]] ?? unitMap[normTokens[idx]];
+  };
 
-  for (const [alias, canonical] of ITEM_ALIASES) {
-    const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const regex = new RegExp(`(?:^|\\s)${escaped}(?:$|\\s|[,.!?])`, 'i');
-    if (regex.test(lowerClause) || normalizedClause.includes(alias)) {
-      if (!foundItemNames.has(canonical)) {
-        foundItemNames.add(canonical);
-        // Look for qty + unit right before or right after the alias
-        let qty = 1;
-        let unit = 'unit';
-        const tokens = normalizedClause.split(/\s+/);
-        for (let idx = 0; idx < tokens.length; idx++) {
-          const tokNorm = normalizeAscii(tokens[idx].replace(/[.,!?]+$/g, ''));
-          if (tokNorm === alias || tokens[idx].includes(alias)) {
-            // Check previous 2 tokens: "<num> <unit> <item>" or "<num> <item>"
-            if (idx >= 3 && normalizeAscii(tokens[idx - 1]) === 'of') {
-              const maybeNum = Number(tokens[idx - 3].replace(/[^0-9.]/g, ''));
-              const maybeUnit = UNIT_MAP[normalizeAscii(tokens[idx - 2])] || UNIT_MAP[tokens[idx - 2]];
-              if (Number.isFinite(maybeNum) && maybeNum > 0 && maybeUnit) {
-                qty = maybeNum;
-                unit = maybeUnit;
-                qtyNumberIndices.add(idx - 3);
-                break;
-              }
-            }
-            if (idx >= 2) {
-              const maybeNum = Number(tokens[idx - 2].replace(/[^0-9.]/g, ''));
-              const maybeUnit = UNIT_MAP[normalizeAscii(tokens[idx - 1])] || UNIT_MAP[tokens[idx - 1]];
-              if (Number.isFinite(maybeNum) && maybeNum > 0 && maybeUnit) {
-                qty = maybeNum;
-                unit = maybeUnit;
-                qtyNumberIndices.add(idx - 2);
-                break;
-              }
-            }
-            if (idx >= 1) {
-              // e.g. "0.5kg rice" or "2 kg" or "2 packet"
-              const glued = tokens[idx - 1].match(/^(\d+(?:\.\d+)?)([a-zA-Z]+)$/);
-              if (glued && UNIT_MAP[glued[2].toLowerCase()]) {
-                qty = Number(glued[1]);
-                unit = UNIT_MAP[glued[2].toLowerCase()];
-                qtyNumberIndices.add(idx - 1);
-                break;
-              }
-              const maybeNum = Number(tokens[idx - 1].replace(/[^0-9.]/g, ''));
-              if (
-                Number.isFinite(maybeNum) &&
-                maybeNum > 0 &&
-                maybeNum <= 20 &&
-                !/rs|₹|rupee|rooba|ruba/i.test(tokens[idx - 1])
-              ) {
-                // Only treat small number immediately before item as qty if there is another number for amount
-                const allNums = normalizedClause.match(/\b\d+(?:\.\d+)?\b/g) || [];
-                if (allNums.length > 1) {
-                  qty = maybeNum;
-                  qtyNumberIndices.add(idx - 1);
-                  break;
-                }
-              }
-            }
-            // Check next 2 tokens: "<item> <num> <unit>"
-            if (idx + 2 < tokens.length) {
-              const maybeNum = Number(tokens[idx + 1].replace(/[^0-9.]/g, ''));
-              const maybeUnit = UNIT_MAP[normalizeAscii(tokens[idx + 2])] || UNIT_MAP[tokens[idx + 2]];
-              if (Number.isFinite(maybeNum) && maybeNum > 0 && maybeUnit) {
-                qty = maybeNum;
-                unit = maybeUnit;
-                qtyNumberIndices.add(idx + 1);
-                break;
-              }
-            }
+  const parseNumToken = (idx: number): number | null => {
+    if (idx < 0 || idx >= cleanTokens.length) return null;
+    const tok = cleanTokens[idx];
+    if (/^#\d+$/.test(tok)) return null;
+    if (/^(?:rs\.?|inr|₹)/i.test(tok)) return null;
+    const match = tok.match(/^(\d+(?:\.\d+)?)$/);
+    if (!match) return null;
+    const n = Number(match[1]);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+
+  // Scan tokens left-to-right so item order matches the shopkeeper's spoken order
+  for (let idx = 0; idx < cleanTokens.length; idx++) {
+    if (consumedItemTokenIndices.has(idx)) continue;
+
+    let matchedEntry: { canonical: string; defaultUnit: string; span: number } | null = null;
+
+    for (const entry of itemAliases) {
+      const aliasParts = entry.alias.split(/\s+/);
+      const span = aliasParts.length;
+      if (idx + span > cleanTokens.length) continue;
+
+      const sliceClean = cleanTokens.slice(idx, idx + span).join(' ');
+      const sliceNorm = normTokens.slice(idx, idx + span).join(' ');
+
+      if (sliceClean === entry.alias || sliceNorm === entry.normAlias) {
+        matchedEntry = { canonical: entry.canonical, defaultUnit: entry.defaultUnit, span };
+        break;
+      }
+    }
+
+    if (!matchedEntry) continue;
+
+    for (let k = idx; k < idx + matchedEntry.span; k++) {
+      consumedItemTokenIndices.add(k);
+    }
+
+    let qty = 1;
+    let unit = matchedEntry.defaultUnit;
+    let foundQty = false;
+
+    // Pattern 1: "<num> <unit> of <item>" (e.g. "2 packets of milk")
+    if (idx >= 3 && normTokens[idx - 1] === 'of') {
+      const num = parseNumToken(idx - 3);
+      const u = lookupUnit(idx - 2);
+      if (num !== null && u) {
+        qty = num;
+        unit = u;
+        qtyNumberIndices.add(idx - 3);
+        foundQty = true;
+      }
+    }
+
+    // Pattern 2: "<num> <unit> <item>" (e.g. "5 கிலோ பருப்பு", "1.5 கிலோ தக்காளி", "500 g paruppu")
+    if (!foundQty && idx >= 2) {
+      const num = parseNumToken(idx - 2);
+      const u = lookupUnit(idx - 1);
+      if (num !== null && u) {
+        qty = num;
+        unit = u;
+        qtyNumberIndices.add(idx - 2);
+        foundQty = true;
+      }
+    }
+
+    // Pattern 3: "<num><unit> <item>" (e.g. "0.5kg rice") or "<num> <item>" (e.g. "4 சோப்பு")
+    if (!foundQty && idx >= 1) {
+      const glued = cleanTokens[idx - 1].match(/^(\d+(?:\.\d+)?)([a-zA-Z]+)$/);
+      if (glued && unitMap[glued[2].toLowerCase()]) {
+        qty = Number(glued[1]);
+        unit = unitMap[glued[2].toLowerCase()];
+        qtyNumberIndices.add(idx - 1);
+        foundQty = true;
+      } else {
+        const num = parseNumToken(idx - 1);
+        const prevWordIsMoney =
+          idx >= 2 && /^(?:rs\.?|inr|rupees?|rupay|rooba|ruba|ruva|ரூபாய்|ரூபா|ரூவா|ரூ)$/i.test(cleanTokens[idx - 2]);
+        const nextIsMoney =
+          idx + matchedEntry.span < cleanTokens.length &&
+          /^(?:rs\.?|inr|rupees?|rupay|rooba|ruba|ruva|ரூபாய்|ரூபா|ரூவா|ரூ)$/i.test(
+            cleanTokens[idx + matchedEntry.span]
+          );
+        if (num !== null && num <= 25 && !prevWordIsMoney && !nextIsMoney) {
+          // Treat small number directly before item as quantity if either there's another number OR unit is countable (soap/egg/etc.)
+          const allNums = normalizedClause.match(/\b\d+(?:\.\d+)?\b/g) || [];
+          if (allNums.length > 1 || !/\b(rupees?|rooba|rs|₹)\b|ரூபா|ரூவா|ரூபாய்/i.test(normalizedClause)) {
+            qty = num;
+            qtyNumberIndices.add(idx - 1);
+            foundQty = true;
           }
         }
-        items.push({ item: canonical, qty, unit });
       }
     }
+
+    // Pattern 4: "<item> <num> <unit>" (e.g. "பருப்பு 5 கிலோ")
+    const afterIdx = idx + matchedEntry.span;
+    if (!foundQty && afterIdx + 1 < cleanTokens.length) {
+      const num = parseNumToken(afterIdx);
+      const u = lookupUnit(afterIdx + 1);
+      if (num !== null && u) {
+        qty = num;
+        unit = u;
+        qtyNumberIndices.add(afterIdx);
+        foundQty = true;
+      }
+    }
+
+    items.push({ item: matchedEntry.canonical, qty, unit });
   }
 
-  // Also mark any "<number> <unit>" pair anywhere as quantity, not INR amount
-  for (let i = 0; i < words.length; i++) {
-    const cleanTok = words[i].replace(/^[₹]+|[.,!?]+$/g, '');
+  // Mark any "<number> <unit>" pair anywhere as quantity, not INR amount
+  for (let i = 0; i < cleanTokens.length; i++) {
+    const cleanTok = cleanTokens[i].replace(/^[₹]+|[.,!?]+$/g, '');
     const gluedUnit = cleanTok.match(/^(\d+(?:\.\d+)?)([a-zA-Z]+)$/);
-    if (gluedUnit && UNIT_MAP[gluedUnit[2].toLowerCase()]) {
+    if (gluedUnit && unitMap[gluedUnit[2].toLowerCase()]) {
       qtyNumberIndices.add(i);
     }
-    if (/^\d+(?:\.\d+)?$/.test(cleanTok) && i + 1 < words.length) {
-      const nextNorm = normalizeAscii(words[i + 1].replace(/[.,!?]+$/g, ''));
-      if (UNIT_MAP[nextNorm] || UNIT_MAP[words[i + 1]]) {
-        qtyNumberIndices.add(i);
-      }
+    if (/^\d+(?:\.\d+)?$/.test(cleanTok) && lookupUnit(i + 1)) {
+      qtyNumberIndices.add(i);
     }
   }
 
@@ -571,23 +486,21 @@ function extractItemsAndAmount(normalizedClause: string): {
   let amount_inr: number | null = null;
   const currencyCandidates: number[] = [];
   const otherCandidates: number[] = [];
+  const moneyRegex = /^(?:rs\.?|inr|rupees?|rupay|rooba|ruba|ruva|ரூபாய்|ரூபா|ரூவா|ரூ)$/i;
 
-  for (let i = 0; i < words.length; i++) {
+  for (let i = 0; i < cleanTokens.length; i++) {
     if (qtyNumberIndices.has(i)) continue;
-    const raw = words[i];
-    // Skip #12 id references
+    const raw = cleanTokens[i];
     if (/^#\d+$/.test(raw)) continue;
     const match = raw.match(/^(?:rs\.?|inr|₹)?(\d+(?:\.\d+)?)(?:\/-)?$/i);
     if (!match) continue;
     const num = Math.round(Number(match[1]));
     if (!Number.isFinite(num) || num <= 0) continue;
 
-    const prev = i > 0 ? normalizeAscii(words[i - 1]) : '';
-    const next = i + 1 < words.length ? normalizeAscii(words[i + 1]) : '';
+    const prev = i > 0 ? cleanTokens[i - 1] : '';
+    const next = i + 1 < cleanTokens.length ? cleanTokens[i + 1] : '';
     const hasCurrencyCue =
-      /^(?:rs\.?|inr|₹)/i.test(raw) ||
-      /^(?:rs\.?|inr|rupees?|rupay|rooba|ruba|ரூபாய்|ரூ)$/i.test(prev) ||
-      /^(?:rs\.?|inr|rupees?|rupay|rooba|ruba|ரூபாய்|ரூ)$/i.test(next);
+      /^(?:rs\.?|inr|₹)/i.test(raw) || moneyRegex.test(prev) || moneyRegex.test(next);
 
     if (hasCurrencyCue) {
       currencyCandidates.push(num);
@@ -615,23 +528,35 @@ function extractAreaHint(clause: string): string | null {
 }
 
 function extractPotentialCustomerName(clause: string): string | null {
+  const { nonNameWords, lex } = getLexiconLookups();
+
   // Check explicit #id first
   const hashMatch = clause.match(/#(\d+)/);
   if (hashMatch) {
     return `#${hashMatch[1]}`;
   }
 
-  // Look for Tamil-script or Latin name tokens after stripping suffixes
+  // Check Tamil-script customer aliases from lexicon first (e.g. முருகன், செல்வி, கார்த்திக், அன்வர்)
+  for (const [canonical, aliases] of Object.entries(lex.customer_aliases)) {
+    for (const alias of aliases) {
+      if (/[\u0B80-\u0BFF]/.test(alias) && clause.includes(alias)) {
+        return canonical;
+      }
+    }
+  }
+
+  // Fallback: look for Tamil-script or Latin name tokens after stripping suffixes
   const tokens = clause.split(/\s+/);
   for (const tok of tokens) {
-    const cleaned = tok.replace(/^[₹.,!?]+|[.,!?]+$/g, '');
-    if (!cleaned || /^\d+$/.test(cleaned)) continue;
+    const cleaned = tok.replace(/^[₹.,;!?]+|[.,;!?]+$/g, '');
+    if (!cleaned || /^\d+(?:\.\d+)?$/.test(cleaned)) continue;
     const stripped = stripCustomerSuffixes(cleaned);
     if (!stripped) continue;
     const norm = normalizeAscii(stripped);
-    if (NON_NAME_WORDS.has(norm)) continue;
-    if (/^(kumaran|avinashi|bazaar|temple|gandhi|road|street|nagar)$/i.test(norm)) continue;
-    // Return first plausible customer token (DB resolver will confirm against customers table)
+    if (nonNameWords.has(norm) || nonNameWords.has(stripped)) continue;
+    if (/^(kumaran|avinashi|bazaar|temple|gandhi|road|street|nagar|குமரன்|அவிநாசி|பஜார்|கோவில்|காந்தி)$/i.test(norm)) {
+      continue;
+    }
     if (stripped.length >= 3) {
       return stripped;
     }
@@ -652,21 +577,22 @@ export function parseSingleClauseWithRules(rawClause: string): ParsedActionDraft
   const hasReminder =
     /\b(reminder|whatsapp|remind)\b|ரிமைண்டர்|வாட்ஸ்அப்|நினைவூட்டல்/i.test(normalizedClause);
   const hasBalance =
-    /\b(balance|baakki|baki|paaki|evlo|evalo|dues?|how\s+much)\b|பாக்கி|எவ்வளவு|பேலன்ஸ்/i.test(
+    /\b(balance|baakki|baki|paaki|evlo|evalo|dues?|how\s+much)\b|எவ்வளவு\s*பாக்கி|பாக்கி\s*எவ்வளவு|எவ்வளவு|பேலன்ஸ்/i.test(
       normalizedClause
     );
   const hasRepayment =
-    /\b(thandhaanga|thandhar|thandha|kuduthaanga|kuduthanga|koduthaanga|kuduthaar|paid|repay|repayment|settled|settle|received|vanginen)\b|கொடுத்தாங்க|தந்தாங்க|குடுத்தாங்க|திருப்பி|கொடுத்தார்|தந்தார்/i.test(
+    /\b(thandhaanga|thandhar|thandha|kuduthaanga|kuduthanga|koduthaanga|kuduthaar|kattitaanga|kattitanga|vandhuchu|vanthuchu|paid|repay|repayment|settled|settle|received|vanginen)\b|கொடுத்தாங்க|குடுத்தாங்க|தந்தாங்க|திருப்பி|கொடுத்தார்|தந்தார்|வந்துச்சு|கட்டிட்டாங்க/i.test(
       normalizedClause
     );
   const hasGeneralSaleCue =
-    /\b(general\s*ledger|general|ledger|cash\s*sale|upi\s*sale|sale|sold|sell|bill)\b|விற்பனை/i.test(
+    /\b(general\s*ledger|general|ledger|cash\s*sale|upi\s*sale|sale|sold|sell|bill)\b|விற்பனை|பில்/i.test(
       normalizedClause
     );
   const hasCreditCue =
-    /\b(credit|udhar|udhaar|kadan|khata|account[-\s]*la|accountla|podu|eludhu)\b|கடன்|கணக்கில்|கணக்கு|போடு|எழுது|உதார்/i.test(
+    /\b(credit|udhar|udhaar|kadan|khata|account[-\s]*la|accountla|podu|eludhu|eludhiko)\b|கடன்|எழுதிக்கோ|கணக்கில்|கணக்கு|போடு|எழுது|உதார்/i.test(
       normalizedClause
     );
+  const hasBaakkiOnly = /பாக்கி/.test(normalizedClause) && !hasBalance;
 
   let intent: ParsedIntent;
   let customer_name: string | null = null;
@@ -684,26 +610,29 @@ export function parseSingleClauseWithRules(rawClause: string): ParsedActionDraft
     intent = 'balance_query';
     customer_name = extractPotentialCustomerName(rawClause);
     confidence = customer_name ? 0.92 : 0.72;
-  } else if (hasGeneralSaleCue || ((payment_mode === 'cash' || payment_mode === 'upi') && !hasRepayment && !hasCreditCue)) {
+  } else if (
+    hasGeneralSaleCue ||
+    ((payment_mode === 'cash' || payment_mode === 'upi') && !hasRepayment && !hasCreditCue)
+  ) {
     intent = 'general_sale';
-    confidence = amount_inr ? 0.92 : 0.74;
+    confidence = amount_inr || items.length > 0 ? 0.92 : 0.74;
   } else if (hasRepayment) {
     intent = 'khata_repayment';
     customer_name = extractPotentialCustomerName(rawClause);
     confidence = amount_inr && customer_name ? 0.92 : 0.74;
-  } else if (hasCreditCue) {
+  } else if (hasCreditCue || hasBaakkiOnly) {
     intent = 'khata_credit';
     customer_name = extractPotentialCustomerName(rawClause);
-    confidence = amount_inr && customer_name ? 0.92 : 0.74;
-  } else if (items.length > 0 && amount_inr && !extractPotentialCustomerName(rawClause)) {
-    // e.g. "milk 45" -> general sale missing cash/upi
+    confidence = (amount_inr || items.length > 0) && customer_name ? 0.92 : 0.76;
+  } else if (items.length > 0 && !extractPotentialCustomerName(rawClause)) {
+    // e.g. "அஞ்சு கிலோ பருப்பு, ஆ... பத்து கிலோ அரிசி, மூணு கிலோ வெங்காயம், ஒன்றரை கிலோ தக்காளி"
     intent = 'general_sale';
-    confidence = 0.75;
+    confidence = amount_inr ? 0.9 : 0.86;
   } else {
     customer_name = extractPotentialCustomerName(rawClause);
     intent = 'khata_credit';
     ambiguous_khata_type = Boolean(customer_name);
-    confidence = customer_name && amount_inr ? 0.78 : 0.45;
+    confidence = customer_name && (amount_inr || items.length > 0) ? 0.82 : 0.45;
   }
 
   return {
@@ -801,7 +730,7 @@ export async function extractActions(
     return {
       actions: parseWithRules(trimmed),
       parser_mode: 'rules',
-      notice: 'Voice AI key not set - using built-in parser',
+      notice: 'Key not set - using built-in Tamil lexicon parser',
     };
   }
 
@@ -809,14 +738,7 @@ export async function extractActions(
     config.geminiModel || 'gemini-2.5-flash'
   )}:generateContent?key=${encodeURIComponent(config.geminiApiKey)}`;
 
-  const systemPrompt = [
-    'You extract structured grocery shop ledger actions from Tamil, Tanglish, Hinglish, or English speech/text.',
-    'Do NOT perform any math or totals beyond extracting numbers stated by the user.',
-    'Intents: general_sale (shop counter cash/UPI sale), khata_credit (customer credit), khata_repayment (customer paying back dues), balance_query, whatsapp_reminder, undo.',
-    'A single utterance may contain multiple independent actions (e.g. a khata credit AND a general sale). Return all actions in order.',
-    'Normalize common grocery items to English (arisi->rice, paal->milk, sakkarai->sugar, ennai->cooking oil, paruppu->toor dal, uppu->salt).',
-    'Never invent missing amounts or payment modes; leave them null.',
-  ].join(' ');
+  const skillContext = loadTamilSkillPrompt();
 
   try {
     const res = await fetchImpl(endpoint, {
@@ -827,7 +749,7 @@ export async function extractActions(
         contents: [
           {
             role: 'user',
-            parts: [{ text: `${systemPrompt}\n\nUtterance: ${trimmed}` }],
+            parts: [{ text: `${skillContext}\n\nUtterance: ${trimmed}` }],
           },
         ],
         generationConfig: {

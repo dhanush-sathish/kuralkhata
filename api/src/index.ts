@@ -1,13 +1,14 @@
 import { createApp } from './app.js';
 import { loadConfig } from './config.js';
 import { runMigrations } from './db/migrate.js';
-import { createPool, waitForDatabase } from './db/pool.js';
+import { resolveDatabasePool } from './db/pool.js';
 import { seedDemoDataOnce } from './db/seed.js';
 import { configureLedgerService } from './services/ledger.js';
 
 async function bootstrap() {
   const config = loadConfig();
-  const pool = createPool(config);
+  console.log(`[startup] Initializing database (${config.dbProvider})...`);
+  const { pool, usingMemory } = await resolveDatabasePool(config);
   let ready = false;
 
   configureLedgerService({
@@ -16,11 +17,10 @@ async function bootstrap() {
     timezone: config.shopTimezone,
   });
 
-  console.log(`[startup] Connecting to PostgreSQL (${config.dbProvider})...`);
-  await waitForDatabase(pool);
-
-  console.log('[startup] Running SQL migrations...');
-  await runMigrations(pool);
+  if (!usingMemory) {
+    console.log('[startup] Running SQL migrations...');
+    await runMigrations(pool);
+  }
 
   if (config.seedDemoData) {
     console.log('[startup] Checking initial demo seed...');

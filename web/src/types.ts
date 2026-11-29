@@ -107,10 +107,19 @@ export interface ResolvedAction {
   };
 }
 
+export interface PendingDraftPreview {
+  intent?: ParsedIntent;
+  customer_name?: string | null;
+  customer_area_hint?: string | null;
+  items?: LedgerItem[];
+  amount_inr?: number | null;
+  payment_mode?: PaymentMode | null;
+}
+
 export interface PendingClarification {
   action_index: number;
   reason: string;
-  draft: unknown;
+  draft: PendingDraftPreview;
   remaining_drafts: unknown[];
   resolved_actions: ResolvedAction[];
   candidates?: CustomerCandidate[];
@@ -155,4 +164,54 @@ export interface WhatsAppReminderResponse {
   whatsapp_url: string | null;
   message_ta: string;
   message_en: string;
+}
+
+export interface LexiconItemEntry {
+  canonical: string;
+  tamil: string;
+  defaultUnit: string;
+  defaultPriceInr: number;
+  synonyms: string[];
+}
+
+export interface TamilShopLexicon {
+  version: string;
+  region: string;
+  numbers: Record<string, number>;
+  fractions: Record<string, number>;
+  units: Record<string, string>;
+  items: LexiconItemEntry[];
+  money_words: string[];
+  intents: {
+    credit: string[];
+    repayment: string[];
+    cash: string[];
+    upi: string[];
+    balance_query: string[];
+    whatsapp_reminder: string[];
+    undo: string[];
+  };
+  fillers: string[];
+  customer_aliases: Record<string, string[]>;
+}
+
+export type PriceListMap = Record<string, { unitPrice: number; unit: string; tamil: string }>;
+
+export interface LiveBillRow {
+  id: string;
+  item: string;
+  tamilLabel: string;
+  qty: number;
+  unit: string;
+  unitPrice: number;
+  lineTotal: number;
+}
+
+export type ConversationState = 'idle' | 'listening' | 'thinking' | 'speaking';
+
+export interface TapeWordToken {
+  id: string;
+  text: string;
+  isFinal: boolean;
+  detached?: boolean;
 }

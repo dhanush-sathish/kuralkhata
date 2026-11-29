@@ -1,4 +1,4 @@
-import { AlertTriangle, Check, MapPin, RotateCcw, ShieldCheck, X } from 'lucide-react';
+import { Check, RotateCcw, X } from 'lucide-react';
 import type { ResolvedAction } from '../types';
 
 interface ConfirmSheetProps {
@@ -14,40 +14,6 @@ function formatInr(amount: number | null | undefined): string {
   return new Intl.NumberFormat('en-IN', { maximumFractionDigits: 0 }).format(amount);
 }
 
-function getActionBadge(action: ResolvedAction): {
-  label: string;
-  classes: string;
-} {
-  if (action.intent === 'khata_credit') {
-    return {
-      label: 'UDHAAR +₹',
-      classes: 'bg-[#FEF3C7] text-[#B45309] border border-amber-300',
-    };
-  }
-  if (action.intent === 'khata_repayment') {
-    return {
-      label: 'REPAYMENT -₹',
-      classes: 'bg-[#D1FAE5] text-[#047857] border border-emerald-300',
-    };
-  }
-  if (action.intent === 'undo') {
-    return {
-      label: 'UNDO REVERSAL',
-      classes: 'bg-[#FEE2E2] text-[#DC2626] border border-red-300',
-    };
-  }
-  if (action.payment_mode === 'upi') {
-    return {
-      label: 'UPI SALE',
-      classes: 'bg-teal-50 text-[#0F766E] border border-teal-200',
-    };
-  }
-  return {
-    label: 'CASH SALE',
-    classes: 'bg-[#D1FAE5] text-[#047857] border border-emerald-300',
-  };
-}
-
 export function ConfirmSheet({
   actions,
   submitting,
@@ -58,108 +24,63 @@ export function ConfirmSheet({
   if (actions.length === 0) return null;
 
   const totalDisplay = actions.reduce((sum, a) => sum + (a.amount_inr || 0), 0);
-  const anyLowConf = actions.some((a) => a.low_confidence);
   const isUndo = actions.length === 1 && actions[0].intent === 'undo';
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/55 backdrop-blur-[2px] sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#1C1917]/60 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="confirm-sheet-title"
     >
-      <div className="w-full max-w-lg rounded-t-3xl sm:rounded-3xl bg-white border border-slate-200 shadow-2xl overflow-hidden safe-bottom">
-        {/* Receipt Top Accent */}
-        <div className="bg-slate-50 border-b border-slate-200 px-5 pt-3 pb-3.5">
-          <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-slate-300 sm:hidden" />
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#0F766E] text-white">
-                {isUndo ? <RotateCcw className="h-4 w-4" /> : <ShieldCheck className="h-4 w-4" />}
-              </span>
-              <span
-                id="confirm-sheet-title"
-                className="text-xs font-bold uppercase tracking-wider text-slate-700"
-              >
-                {isUndo ? 'Confirm Undo • ரத்து செய்யவா?' : 'Verify Entry • உறுதிப்படுத்தவும்'}
-              </span>
-            </div>
-
-            {anyLowConf && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-[#FEF3C7] border border-amber-300 px-2.5 py-0.5 text-xs font-bold text-[#B45309]">
-                <AlertTriangle className="h-3.5 w-3.5" />
-                Check amount
-              </span>
-            )}
-          </div>
+      <div className="w-full max-w-lg rounded-t-2xl sm:rounded-2xl bg-[#FFFDF5] border-2 border-[#C7B797] overflow-hidden safe-bottom">
+        <div className="bg-[#F7EED8] border-b border-[#DFD3B8] px-5 py-3.5">
+          <h2 id="confirm-sheet-title" className="text-[20px] font-extrabold text-[#1C1917]">
+            {isUndo ? 'ரத்து செய்யவா?' : 'உறுதிப்படுத்தவும்'}
+          </h2>
+          <p className="text-[13px] font-semibold text-[#574C3F]">
+            {isUndo
+              ? 'Confirm Undo · say "சரி / ஆமா" or tap Confirm'
+              : 'Verify entry · say "சரி / ஆமா / சேர்த்துக்கோ" or tap Confirm'}
+          </p>
         </div>
 
         <div className="p-5 space-y-4">
           {!isUndo && totalDisplay > 0 && (
-            <div
-              className={`rounded-2xl p-4 text-center border ${
-                anyLowConf
-                  ? 'bg-[#FEF3C7]/60 border-amber-300'
-                  : 'bg-[#F8FAFC] border-slate-200'
-              }`}
-            >
-              <div className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
-                {actions.length > 1 ? 'Combined Receipt Amount' : 'Exact Transaction Amount'}
+            <div className="rounded-xl border border-[#DFD3B8] bg-[#FAF5E6] p-4 text-center">
+              <div className="text-[13px] font-bold text-[#574C3F]">
+                மொத்த தொகை · Total Amount
               </div>
-              <div className="font-mono tabular-nums text-4xl font-bold tracking-tight text-slate-900">
+              <div className="font-slab tabular-nums text-[40px] font-bold text-[#1C1917] leading-tight">
                 ₹{formatInr(totalDisplay)}
               </div>
             </div>
           )}
 
-          {/* Receipt-style preview rows */}
-          <div className="space-y-2.5 max-h-48 overflow-y-auto">
-            {actions.map((action) => {
-              const badge = getActionBadge(action);
-              return (
-                <div
-                  key={action.idempotency_key}
-                  className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-sm"
-                >
-                  <div className="flex items-center justify-between gap-2 mb-1.5">
-                    <span className={`rounded-full px-2.5 py-0.5 text-xs font-bold ${badge.classes}`}>
-                      {badge.label}
-                    </span>
-                    {typeof action.amount_inr === 'number' && action.amount_inr > 0 && (
-                      <span className="font-mono tabular-nums text-base font-bold text-slate-900">
-                        ₹{formatInr(action.amount_inr)}
-                      </span>
-                    )}
+          <div className="space-y-2.5 max-h-52 overflow-y-auto">
+            {actions.map((action) => (
+              <div
+                key={action.idempotency_key}
+                className="rounded-xl border border-[#DFD3B8] bg-[#FAF5E6] p-3.5 space-y-1"
+              >
+                {action.customer_name && (
+                  <div className="text-[17px] font-extrabold text-[#1C1917]">
+                    {action.customer_name_ta || action.customer_name} ({action.customer_name}
+                    {action.customer_area ? ` · ${action.customer_area}` : ''})
                   </div>
-
-                  {action.customer_name && (
-                    <div className="flex flex-wrap items-center gap-1.5 mb-1">
-                      <span className="text-sm font-bold text-slate-900">
-                        {action.customer_name}
-                        {action.customer_name_ta ? ` (${action.customer_name_ta})` : ''}
-                      </span>
-                      {action.customer_area && (
-                        <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600">
-                          <MapPin className="h-3 w-3 text-slate-500" />
-                          {action.customer_area}
-                        </span>
-                      )}
-                    </div>
-                  )}
-
-                  <p className="text-sm font-semibold text-slate-800">{action.summary_en}</p>
-                  <p className="text-xs font-medium text-slate-600 mt-0.5">{action.summary_ta}</p>
-                </div>
-              );
-            })}
+                )}
+                <p className="text-[17px] font-bold text-[#1C1917]">{action.summary_ta}</p>
+                <p className="text-[13px] font-medium text-[#574C3F]">{action.summary_en}</p>
+              </div>
+            ))}
           </div>
 
           {errorMessage && (
             <div
               role="alert"
-              className="rounded-xl border border-red-300 bg-[#FEE2E2] px-3.5 py-2.5 text-sm font-semibold text-[#DC2626]"
+              className="rounded-xl border border-[#FCA5A5] bg-[#FEE2E2] px-3.5 py-2.5 text-[15px] font-bold text-[#991B1B]"
             >
-              Save failed: {errorMessage}. Tap Retry — no duplicate entry will be created.
+              {errorMessage}
             </div>
           )}
 
@@ -168,35 +89,31 @@ export function ConfirmSheet({
               type="button"
               onClick={onCancel}
               disabled={submitting}
-              className="min-h-[52px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-3 text-base font-bold text-slate-700 hover:bg-slate-50 active:bg-slate-100 disabled:opacity-50"
+              className="min-h-[56px] inline-flex items-center justify-center gap-2 rounded-xl border border-[#C7B797] bg-[#FAF5E6] px-4 py-3 text-[17px] font-extrabold text-[#1C1917] disabled:opacity-50"
             >
-              <X className="h-4 w-4" />
-              Cancel
+              <X className="h-5 w-5" />
+              <span>வேண்டாம் · No</span>
             </button>
             <button
               type="button"
               onClick={onConfirm}
               disabled={submitting}
               data-testid="confirm-save-btn"
-              className={`min-h-[52px] inline-flex items-center justify-center gap-2 rounded-xl px-4 py-3 text-base font-bold text-white shadow-sm transition active:scale-[0.99] disabled:opacity-60 ${
-                errorMessage
-                  ? 'bg-[#B45309] hover:bg-amber-800'
-                  : isUndo
-                    ? 'bg-[#DC2626] hover:bg-red-700'
-                    : 'bg-[#0F766E] hover:bg-[#115E59]'
+              className={`min-h-[56px] inline-flex items-center justify-center gap-2 rounded-xl px-4 py-3 text-[17px] font-extrabold text-white disabled:opacity-60 ${
+                isUndo ? 'bg-[#B91C1C]' : 'bg-[#15803D]'
               }`}
             >
               {submitting ? (
-                'Saving...'
+                <span>சேமிக்கிறது...</span>
               ) : errorMessage ? (
                 <>
-                  <RotateCcw className="h-4 w-4" />
-                  Retry
+                  <RotateCcw className="h-5 w-5" />
+                  <span>Retry</span>
                 </>
               ) : (
                 <>
-                  <Check className="h-4 w-4" />
-                  Confirm • ஆமா
+                  <Check className="h-5 w-5" />
+                  <span>சரி · Save</span>
                 </>
               )}
             </button>

@@ -3,8 +3,15 @@
   "version": "1.0.0",
   "private": true,
   "description": "KuralKhata voice-first digital ledger for Tamil Nadu maligai kadais",
+  "workspaces": [
+    "api",
+    "web"
+  ],
   "scripts": {
-    "test:e2e": "npm --prefix e2e test",
-    "build": "npm --prefix api run build && npm --prefix web run build"
+    "dev": "npm run build -w kuralkhata-web && npm run dev -w kuralkhata-api",
+    "build": "npm run build -w kuralkhata-api && npm run build -w kuralkhata-web",
+    "start": "node api/dist/index.js",
+    "lint": "npm run typecheck -w kuralkhata-api && npm run typecheck -w kuralkhata-web",
+    "test:e2e": "npm --prefix e2e test"
   }
 }

@@ -156,6 +156,7 @@ export interface LedgerWriteOptions {
   notes?: string;
   payment_mode?: 'cash' | 'upi';
   shop_name?: string;
+  items?: LedgerItem[];
 }
 
 export async function log_general_ledger(
@@ -184,9 +185,11 @@ export async function log_general_ledger(
 
   const pool = resolvePool(options.pool);
   const idempotencyKey = (options.idempotency_key || crypto.randomUUID()).trim();
-  const itemsJson = JSON.stringify([
-    { item: itemClean, qty: validQty, unit: validUnit, amount_inr: validAmount },
-  ]);
+  const normalizedItems =
+    options.items && options.items.length > 0
+      ? normalizeItemsList(options.items, validAmount)
+      : [{ item: itemClean, qty: validQty, unit: validUnit, amount_inr: validAmount }];
+  const itemsJson = JSON.stringify(normalizedItems);
 
   const client = await pool.connect();
   try {

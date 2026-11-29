@@ -1,5 +1,6 @@
 import pg from 'pg';
 import type { AppConfig } from '../config.js';
+import { createMemoryPool } from './memoryPool.js';
 
 const { Pool } = pg;
 
@@ -14,7 +15,7 @@ export function createPool(config: AppConfig): pg.Pool {
     ssl: useTls ? { rejectUnauthorized: false } : undefined,
     max: 15,
     idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 5_000,
+    connectionTimeoutMillis: 2_000,
   });
 }
 
@@ -43,4 +44,26 @@ export async function waitForDatabase(
       lastError instanceof Error ? lastError.message : String(lastError)
     }`
   );
+}
+
+export async function resolveDatabasePool(config: AppConfig): Promise<{
+  pool: pg.Pool;
+  usingMemory: boolean;
+}> {
+  if (!process.env.DATABASE_URL?.trim()) {
+    console.warn('[db] DATABASE_URL not configured — using in-memory database (data resets on restart)');
+    return { pool: createMemoryPool(), usingMemory: true };
+  }
+
+  const pgPool = createPool(config);
+  try {
+    await pgPool.query('SELECT 1');
+    return { pool: pgPool, usingMemory: false };
+  } catch (err) {
+    console.warn(
+      `[db] PostgreSQL unavailable (${err instanceof Error ? err.message : String(err)}) — falling back to in-memory database`
+    );
+    await pgPool.end().catch(() => {});
+    return { pool: createMemoryPool(), usingMemory: true };
+  }
 }

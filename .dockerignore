@@ -1,0 +1,10 @@
+node_modules
+**/node_modules
+api/dist
+web/dist
+e2e
+.git
+.env
+*.log
+.DS_Store
+bun.lock
