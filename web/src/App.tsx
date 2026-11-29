@@ -23,7 +23,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { FormEvent, useCallback, useEffect, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api/client';
 import { ClarificationCard } from './components/ClarificationCard';
 import { ConfirmSheet } from './components/ConfirmSheet';
@@ -162,6 +162,16 @@ export function App() {
     canUndoLatest?: boolean;
   } | null>(null);
   const [resettingDemo, setResettingDemo] = useState(false);
+  const preferEnglishReplyRef = useRef(false);
+  const speechLangRef = useRef<SpeechLang>('ta-IN');
+
+  const speakBilingual = useCallback((taText: string, enText: string) => {
+    if (speechLangRef.current === 'en-IN' || preferEnglishReplyRef.current) {
+      speakReply(enText, 'en-IN');
+    } else {
+      speakReply(taText, speechLangRef.current);
+    }
+  }, []);
 
   const loadAll = useCallback(async () => {
     try {
@@ -210,7 +220,7 @@ export function App() {
           en: res.message_en,
           canUndoLatest: !wasUndo,
         });
-        speakReply(res.message_ta);
+        speakBilingual(res.message_ta, res.message_en);
         await loadAll();
       } catch (err) {
         setConfirmError(err instanceof Error ? err.message : 'Network error');
@@ -218,13 +228,23 @@ export function App() {
         setSubmittingConfirm(false);
       }
     },
-    [loadAll]
+    [loadAll, speakBilingual]
   );
 
   const submitCommandText = useCallback(
     async (rawText: string, sttConfidence?: number) => {
       const trimmed = rawText.trim();
       if (!trimmed) return;
+
+      const looksEnglish =
+        !/[\u0B80-\u0BFF]/.test(trimmed) &&
+        !/\b(podu|pannu|baakki|evlo|thandhaanga|kuduthaanga|nooru|irunooru|aayiram|arisi|paal|sakkarai|ennai|paruppu|arai|oda|udaiya|rooba)\b/i.test(
+          trimmed
+        ) &&
+        /\b(add|credit|sold|sale|paid|repay|check|balance|send|reminder|cash|upi|rupees|for|of)\b/i.test(
+          trimmed
+        );
+      preferEnglishReplyRef.current = looksEnglish;
 
       if (confirmActions.length > 0) {
         const norm = trimmed.toLowerCase();
@@ -260,13 +280,13 @@ export function App() {
             ta: parsed.message_ta,
             en: parsed.message_en,
           });
-          speakReply(parsed.message_ta);
+          speakBilingual(parsed.message_ta, parsed.message_en);
           return;
         }
 
         if (parsed.status === 'needs_clarification' && parsed.pending) {
           setPendingClarification(parsed.pending);
-          speakReply(parsed.pending.question_ta);
+          speakBilingual(parsed.pending.question_ta, parsed.pending.question_en);
           return;
         }
 
@@ -283,14 +303,14 @@ export function App() {
             en: parsed.message_en,
             whatsappUrl: waUrl,
           });
-          speakReply(parsed.message_ta);
+          speakBilingual(parsed.message_ta, parsed.message_en);
           return;
         }
 
         if (parsed.status === 'ready' && parsed.actions.length > 0) {
           setConfirmError(null);
           setConfirmActions(parsed.actions);
-          speakReply(parsed.message_ta);
+          speakBilingual(parsed.message_ta, parsed.message_en);
         }
       } catch (err) {
         setStatusBanner({
@@ -302,13 +322,14 @@ export function App() {
         setParsing(false);
       }
     },
-    [confirmActions, executeConfirmedActions, pendingClarification]
+    [confirmActions, executeConfirmedActions, pendingClarification, speakBilingual]
   );
 
   const speech = useSpeechInput((transcript, confidence) => {
     setInputText(transcript);
     void submitCommandText(transcript, confidence);
   });
+  speechLangRef.current = speech.lang;
 
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -680,9 +701,9 @@ export function App() {
                         <IndianRupee className="h-5 w-5 shrink-0 text-[#0F766E] mt-0.5" />
                       )}
                       <div className="min-w-0">
-                        <p className="text-sm font-bold">{statusBanner.ta}</p>
+                        <p className="text-sm font-bold text-slate-900">{statusBanner.en}</p>
                         <p className="text-xs font-medium text-slate-700 mt-0.5">
-                          {statusBanner.en}
+                          {statusBanner.ta}
                         </p>
                       </div>
                     </div>

@@ -70,6 +70,25 @@ test('Item aliases, fractions, units, and customer suffixes parse accurately', (
   assert.equal(undo[0].intent, 'undo');
 });
 
+test('Natural English commands parse accurately', () => {
+  const enCredit = parseWithRules('Add 450 rupees credit for Murugan Kumaran');
+  assert.equal(enCredit[0].intent, 'khata_credit');
+  assert.equal(enCredit[0].customer_name?.toLowerCase(), 'murugan');
+  assert.equal(enCredit[0].customer_area_hint, 'Kumaran Road');
+  assert.equal(enCredit[0].amount_inr, 450);
+
+  const enSale = parseWithRules('Sold 2 packets of milk for 90 rupees cash');
+  assert.equal(enSale[0].intent, 'general_sale');
+  assert.equal(enSale[0].amount_inr, 90);
+  assert.equal(enSale[0].payment_mode, 'cash');
+  assert.equal(enSale[0].items[0]?.item, 'milk');
+  assert.equal(enSale[0].items[0]?.qty, 2);
+
+  const enBalance = parseWithRules('Check Selvi balance');
+  assert.equal(enBalance[0].intent, 'balance_query');
+  assert.equal(enBalance[0].customer_name?.toLowerCase(), 'selvi');
+});
+
 test('500 g quantity is not confused with amount_inr', () => {
   const actions = parseWithRules('500 g paruppu 90 rupees upi sale');
   assert.equal(actions[0].intent, 'general_sale');

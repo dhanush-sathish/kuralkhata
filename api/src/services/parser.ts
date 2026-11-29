@@ -288,6 +288,24 @@ const NON_NAME_WORDS = new Set([
   'cancel',
   'revert',
   'add',
+  'check',
+  'send',
+  'show',
+  'tell',
+  'give',
+  'get',
+  'log',
+  'record',
+  'sold',
+  'sell',
+  'bought',
+  'please',
+  'what',
+  'is',
+  'my',
+  'of',
+  'a',
+  'an',
   'pannu',
   'podu',
   'eludhu',
@@ -471,6 +489,16 @@ function extractItemsAndAmount(normalizedClause: string): {
           const tokNorm = normalizeAscii(tokens[idx].replace(/[.,!?]+$/g, ''));
           if (tokNorm === alias || tokens[idx].includes(alias)) {
             // Check previous 2 tokens: "<num> <unit> <item>" or "<num> <item>"
+            if (idx >= 3 && normalizeAscii(tokens[idx - 1]) === 'of') {
+              const maybeNum = Number(tokens[idx - 3].replace(/[^0-9.]/g, ''));
+              const maybeUnit = UNIT_MAP[normalizeAscii(tokens[idx - 2])] || UNIT_MAP[tokens[idx - 2]];
+              if (Number.isFinite(maybeNum) && maybeNum > 0 && maybeUnit) {
+                qty = maybeNum;
+                unit = maybeUnit;
+                qtyNumberIndices.add(idx - 3);
+                break;
+              }
+            }
             if (idx >= 2) {
               const maybeNum = Number(tokens[idx - 2].replace(/[^0-9.]/g, ''));
               const maybeUnit = UNIT_MAP[normalizeAscii(tokens[idx - 1])] || UNIT_MAP[tokens[idx - 1]];
@@ -632,7 +660,7 @@ export function parseSingleClauseWithRules(rawClause: string): ParsedActionDraft
       normalizedClause
     );
   const hasGeneralSaleCue =
-    /\b(general\s*ledger|general|ledger|cash\s*sale|upi\s*sale|sale)\b|விற்பனை/i.test(
+    /\b(general\s*ledger|general|ledger|cash\s*sale|upi\s*sale|sale|sold|sell|bill)\b|விற்பனை/i.test(
       normalizedClause
     );
   const hasCreditCue =
