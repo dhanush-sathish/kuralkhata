@@ -602,7 +602,7 @@ export async function undo_entry(
       };
     }
 
-    let targetRow: Record<string, unknown> | null = null;
+    let targetRow: Record<string, unknown>;
     if (entry_id !== undefined) {
       if (!Number.isInteger(entry_id) || entry_id <= 0) {
         throw new AppError('Valid entry_id is required to undo.');

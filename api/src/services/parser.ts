@@ -10,7 +10,11 @@ import type {
   VoiceParsedCancellation,
   VoiceParsedItem,
 } from '../types.js';
-import { generateStrictVoiceParseJson } from './gemini.js';
+import {
+  GEMINI_TIMEOUT_MS,
+  buildThinkingConfig,
+  generateStrictVoiceParseJson,
+} from './gemini.js';
 import { ALLOWED_UNITS, normalizeUnit } from './ledger.js';
 import { loadTamilLexicon, loadTamilSkillPrompt } from './skillLoader.js';
 
@@ -22,7 +26,7 @@ export interface ParseExtractionResult {
   notice: string | null;
 }
 
-export const BASIC_MODE_NOTICE = 'AI parsing off, using basic mode';
+export const BASIC_MODE_NOTICE = 'Basic mode (no internet or key)';
 
 const AREA_KEYWORDS = [
   { regex: /\bkumaran(\s+road)?\b|குமரன்/i, area: 'Kumaran Road' },
@@ -1093,9 +1097,9 @@ export async function parseVoiceTranscriptStrict(
   notice: string | null;
 }> {
   const trimmed = text.trim();
-  const fallback = parseStrictVoiceWithRules(trimmed);
 
   if (!trimmed || !config.geminiApiKey) {
+    const fallback = parseStrictVoiceWithRules(trimmed);
     return {
       strict: fallback.strict,
       parser_mode: 'rules',
@@ -1104,44 +1108,70 @@ export async function parseVoiceTranscriptStrict(
   }
 
   const systemInstruction = loadTamilSkillPrompt();
+  const model = config.geminiModel || 'gemini-2.5-flash';
 
   try {
     let rawJsonText = '';
     if (fetchImpl) {
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-        config.geminiModel || 'gemini-2.5-flash'
+        model
       )}:generateContent?key=${encodeURIComponent(config.geminiApiKey)}`;
-      const res = await fetchImpl(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(12_000),
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemInstruction }] },
-          contents: [{ role: 'user', parts: [{ text: trimmed }] }],
-          generationConfig: { responseMimeType: 'application/json' },
-        }),
+      const controller = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          controller.abort(new Error(`Gemini timeout after ${GEMINI_TIMEOUT_MS}ms`));
+          reject(new Error(`Gemini timeout after ${GEMINI_TIMEOUT_MS}ms`));
+        }, GEMINI_TIMEOUT_MS);
       });
-      if (!res.ok) {
-        return {
-          strict: fallback.strict,
-          parser_mode: 'rules',
-          notice: BASIC_MODE_NOTICE,
-        };
+
+      try {
+        const res = await Promise.race([
+          fetchImpl(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: systemInstruction }] },
+              contents: [{ role: 'user', parts: [{ text: trimmed }] }],
+              generationConfig: {
+                responseMimeType: 'application/json',
+                thinkingConfig: buildThinkingConfig(model),
+              },
+            }),
+          }),
+          timeoutPromise,
+        ]);
+        if (!res.ok) {
+          const fallback = parseStrictVoiceWithRules(trimmed);
+          return {
+            strict: fallback.strict,
+            parser_mode: 'rules',
+            notice: BASIC_MODE_NOTICE,
+          };
+        }
+        const data = (await Promise.race([
+          res.json() as Promise<{
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+          }>,
+          timeoutPromise,
+        ]));
+        rawJsonText = (data?.candidates?.[0]?.content?.parts?.[0]?.text ?? '').trim();
+      } finally {
+        if (timer) clearTimeout(timer);
       }
-      const data = (await res.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      };
-      rawJsonText = (data?.candidates?.[0]?.content?.parts?.[0]?.text ?? '').trim();
     } else {
       rawJsonText = await generateStrictVoiceParseJson({
         apiKey: config.geminiApiKey,
-        model: config.geminiModel || 'gemini-2.5-flash',
+        model,
         systemInstruction,
         transcript: trimmed,
+        timeoutMs: GEMINI_TIMEOUT_MS,
       });
     }
 
     if (!rawJsonText) {
+      const fallback = parseStrictVoiceWithRules(trimmed);
       return {
         strict: fallback.strict,
         parser_mode: 'rules',
@@ -1152,6 +1182,7 @@ export async function parseVoiceTranscriptStrict(
     const parsedRaw = JSON.parse(rawJsonText);
     const validated = validateStrictVoiceParseOutput(parsedRaw);
     if (!validated) {
+      const fallback = parseStrictVoiceWithRules(trimmed);
       return {
         strict: fallback.strict,
         parser_mode: 'rules',
@@ -1165,6 +1196,7 @@ export async function parseVoiceTranscriptStrict(
       notice: null,
     };
   } catch {
+    const fallback = parseStrictVoiceWithRules(trimmed);
     return {
       strict: fallback.strict,
       parser_mode: 'rules',
@@ -1188,32 +1220,26 @@ export async function extractActions(
     };
   }
 
-  const ruleFallback = parseStrictVoiceWithRules(trimmed);
-
-  // Preserve deterministic multi-action splitting and explicit undo/whatsapp commands
-  const clauses = splitMultiCommands(trimmed);
-  const isCompoundOrSpecial =
-    clauses.length > 1 ||
-    /\b(undo|revert|whatsapp|reminder)\b|கடைசி\s*பதிவை\s*ரத்து|வாட்ஸ்அப்|ரிமைண்டர்/i.test(trimmed);
-
-  if (!config.geminiApiKey || isCompoundOrSpecial) {
+  if (!config.geminiApiKey) {
+    const ruleFallback = parseStrictVoiceWithRules(trimmed);
     return {
       actions: ruleFallback.drafts,
       cancellations: ruleFallback.strict.cancellations,
       strict: ruleFallback.strict,
       parser_mode: 'rules',
-      notice: config.geminiApiKey ? null : BASIC_MODE_NOTICE,
+      notice: BASIC_MODE_NOTICE,
     };
   }
 
   const geminiResult = await parseVoiceTranscriptStrict(trimmed, config, fetchImpl);
   if (geminiResult.parser_mode === 'rules') {
+    const ruleFallback = parseStrictVoiceWithRules(trimmed);
     return {
       actions: ruleFallback.drafts,
       cancellations: ruleFallback.strict.cancellations,
       strict: ruleFallback.strict,
       parser_mode: 'rules',
-      notice: geminiResult.notice,
+      notice: geminiResult.notice ?? BASIC_MODE_NOTICE,
     };
   }
 

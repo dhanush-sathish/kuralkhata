@@ -43,14 +43,71 @@ export interface LedgerEntryRecord {
   created_at: string;
 }
 
+export interface SalesHourBucket {
+  bucket_key: string;
+  date_ist: string;
+  hour_ist: number;
+  is_today: boolean;
+  label_ta: string;
+  label_en: string;
+  bill_count: number;
+  all_inr: number;
+  cash_inr: number;
+  upi_inr: number;
+}
+
 export interface DashboardSummary {
   today_total_sales_inr: number;
   today_cash_inr: number;
   today_upi_inr: number;
   today_credit_given_inr: number;
   today_repayments_inr: number;
+  today_repayments_cash_inr: number;
+  today_repayments_upi_inr: number;
+  today_cash_in_hand_inr: number;
   total_pending_credit_inr: number;
+  total_outstanding_inr: number;
+  date_ist: string;
   timezone: string;
+  sales_hour_totals: SalesHourBucket[];
+}
+
+export interface ConsistencyReport {
+  ok: boolean;
+  date_ist: string;
+  timezone: string;
+  summary: DashboardSummary;
+  invariants: {
+    customer_balances_match_outstanding: {
+      pass: boolean;
+      sum_customer_balances_inr: number;
+      total_outstanding_inr: number;
+    };
+    outstanding_matches_credit_minus_repayments: {
+      pass: boolean;
+      all_time_credit_inr: number;
+      all_time_repayments_inr: number;
+      computed_outstanding_inr: number;
+      total_outstanding_inr: number;
+    };
+    today_sales_matches_cash_upi_credit: {
+      pass: boolean;
+      today_total_sales_inr: number;
+      cash_plus_upi_plus_credit_inr: number;
+    };
+    no_duplicate_transactions: {
+      pass: boolean;
+      duplicate_ids: number;
+      duplicate_idempotency_keys: number;
+      double_reversals: number;
+      reversed_entries_in_effective: number;
+    };
+    valid_integer_non_negative_amounts: {
+      pass: boolean;
+      invalid_entry_count: number;
+      negative_balance_customers: number;
+    };
+  };
 }
 
 export type ParsedIntent =

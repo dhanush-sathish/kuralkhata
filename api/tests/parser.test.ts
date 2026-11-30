@@ -120,7 +120,7 @@ test('Gemini failure or missing key falls back silently to rule-based parser', a
     failingFetch
   );
   assert.equal(httpFail.parser_mode, 'rules');
-  assert.match(httpFail.notice || '', /AI parsing off, using basic mode/i);
+  assert.equal(httpFail.notice, 'Basic mode (no internet or key)');
   assert.equal(httpFail.actions[0].amount_inr, 150);
 
   const badJsonFetch = (async () =>
@@ -197,7 +197,7 @@ test('Strict voice parser validates model output and ignores invalid units or qu
     geminiModel: 'gemini-2.5-flash',
   });
   assert.equal(noKeyStrict.parser_mode, 'rules');
-  assert.equal(noKeyStrict.notice, 'AI parsing off, using basic mode');
+  assert.equal(noKeyStrict.notice, 'Basic mode (no internet or key)');
   assert.equal(noKeyStrict.strict.intent, 'sale');
   assert.deepEqual(
     noKeyStrict.strict.items.map((i) => [i.canonical_item, i.quantity, i.unit]),
@@ -258,4 +258,68 @@ test('Price list multiplication: "10 kg rice, 1 kg dal, 1 kg tomato" computes li
   assert.deepEqual(linePrices, [650, 160, 40]);
   const total = linePrices.reduce((sum, p) => sum + p, 0);
   assert.equal(total, 850);
+});
+
+test('Gemini runs first when key is valid, and lexicon backup runs when no key is set', async () => {
+  let calledUrl = '';
+  let sentThinkingBudget: number | undefined;
+  const geminiFetch = (async (url: string | URL, init?: RequestInit) => {
+    calledUrl = String(url);
+    const body = JSON.parse(String(init?.body ?? '{}')) as {
+      generationConfig?: { thinkingConfig?: { thinkingBudget?: number } };
+    };
+    sentThinkingBudget = body.generationConfig?.thinkingConfig?.thinkingBudget;
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    customer_name: 'Selvi',
+                    items: [
+                      { canonical_item: 'wheat flour', spoken_alias: 'atta', quantity: 3, unit: 'kg' },
+                      { canonical_item: 'sugar', spoken_alias: 'cheeni', quantity: 2, unit: 'kg' },
+                    ],
+                    cancellations: [],
+                    payment_type: 'credit',
+                    intent: 'sale',
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200 }
+    );
+  }) as unknown as typeof fetch;
+
+  // Even for multi-item speech, Gemini MUST run first when key is set
+  const withKey = await extractActions(
+    '3 kg atta, 2 kg cheeni, Selvi credit',
+    { geminiApiKey: 'valid-test-key', geminiModel: 'gemini-2.5-flash' },
+    geminiFetch
+  );
+  assert.match(calledUrl, /gemini-2\.5-flash:generateContent/);
+  assert.equal(sentThinkingBudget, 0);
+  assert.equal(withKey.parser_mode, 'gemini');
+  assert.equal(withKey.notice, null);
+  assert.equal(withKey.actions[0].intent, 'khata_credit');
+  assert.equal(withKey.actions[0].customer_name, 'Selvi');
+  assert.deepEqual(withKey.actions[0].items, [
+    { item: 'wheat flour', qty: 3, unit: 'kg' },
+    { item: 'sugar', qty: 2, unit: 'kg' },
+  ]);
+
+  // With no key, lexicon backup is used cleanly without crashing
+  const withoutKey = await extractActions('3 kg atta, 2 kg cheeni, Selvi credit', {
+    geminiApiKey: '',
+    geminiModel: 'gemini-2.5-flash',
+  });
+  assert.equal(withoutKey.parser_mode, 'rules');
+  assert.equal(withoutKey.notice, 'Basic mode (no internet or key)');
+  assert.equal(withoutKey.actions[0].items[0]?.item, 'wheat flour');
+  assert.equal(withoutKey.actions[0].items[1]?.item, 'sugar');
 });

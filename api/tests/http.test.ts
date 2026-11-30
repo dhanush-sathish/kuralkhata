@@ -72,7 +72,7 @@ test('POST /api/voice-parse returns strict JSON contract and falls back with bas
 
   assert.equal(res.status, 200);
   assert.equal(res.body.parser_mode, 'rules');
-  assert.equal(res.body.notice, 'AI parsing off, using basic mode');
+  assert.equal(res.body.notice, 'Basic mode (no internet or key)');
   assert.equal(res.body.intent, 'sale');
   assert.equal(res.body.items.length, 2);
   assert.equal(res.body.items[0].canonical_item, 'wheat flour');

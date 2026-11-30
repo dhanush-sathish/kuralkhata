@@ -261,7 +261,7 @@ export function App() {
       setCustomers(custData.customers);
       setEntries(entryData.entries);
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Unable to reach API');
+      setLoadError(err instanceof Error ? err.message : 'Unable to connect to shop ledger');
     } finally {
       setLoadingData(false);
     }
@@ -1115,13 +1115,13 @@ export function App() {
                 </div>
               )}
 
-              {/* Quiet fallback note when Gemini is off or fails — never an error */}
+              {/* Small quiet note when using basic mode; hidden when Gemini works */}
               {showBasicModeNote && (
                 <p
                   data-testid="home-key-status"
                   className="px-1 text-[13px] font-semibold text-[#574C3F]"
                 >
-                  {basicModeNotice || 'AI parsing off, using basic mode'}
+                  {basicModeNotice || 'Basic mode (no internet or key)'}
                 </p>
               )}
             </div>

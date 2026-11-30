@@ -4,6 +4,7 @@ import type { AppConfig } from '../config.js';
 import { resetDemoData } from '../db/seed.js';
 import {
   AppError,
+  checkLedgerConsistency,
   generate_whatsapp_reminder,
   get_customer_history,
   get_dashboard_summary,
@@ -93,6 +94,15 @@ export function createApiRouter(deps: RouterDeps): express.Router {
     try {
       const summary = await get_dashboard_summary({ pool, timezone: config.shopTimezone });
       res.json(summary);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/debug/consistency', async (_req, res, next) => {
+    try {
+      const report = await checkLedgerConsistency({ pool, timezone: config.shopTimezone });
+      res.json(report);
     } catch (err) {
       next(err);
     }

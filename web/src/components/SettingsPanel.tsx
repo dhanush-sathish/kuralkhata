@@ -69,12 +69,12 @@ export function SettingsPanel({
       setSkillPromptText(res.content);
       setSkillPromptMsg({
         tone: 'ok',
-        text: res.saved ? 'SKILL.md updated for Gemini parsing.' : 'Updated in memory for this session.',
+        text: res.saved ? 'Voice rules saved.' : 'Updated for this session.',
       });
     } catch (err) {
       setSkillPromptMsg({
         tone: 'err',
-        text: err instanceof Error ? err.message : 'Failed to save SKILL.md',
+        text: err instanceof Error ? err.message : 'Could not save voice rules',
       });
     } finally {
       setSavingSkillPrompt(false);
@@ -134,16 +134,16 @@ export function SettingsPanel({
       if (!parsed || !Array.isArray(parsed.items) || !parsed.numbers || !parsed.fractions) {
         setLexiconMsg({
           tone: 'err',
-          text: 'Invalid lexicon JSON: must include items, numbers, and fractions.',
+          text: 'Word list must include items, numbers, and fractions.',
         });
         return;
       }
       onLexiconChange(parsed);
-      setLexiconMsg({ tone: 'ok', text: 'சொல் பட்டியல் சேமிக்கப்பட்டது · Lexicon saved.' });
+      setLexiconMsg({ tone: 'ok', text: 'சொல் பட்டியல் சேமிக்கப்பட்டது · Word list saved.' });
     } catch (err) {
       setLexiconMsg({
         tone: 'err',
-        text: err instanceof Error ? err.message : 'Invalid JSON syntax',
+        text: err instanceof Error ? err.message : 'Invalid word list format',
       });
     }
   };
@@ -157,7 +157,7 @@ export function SettingsPanel({
     a.download = 'kuralkhata-lexicon-pricelist.json';
     a.click();
     URL.revokeObjectURL(url);
-    setLexiconMsg({ tone: 'ok', text: 'Exported lexicon & price list JSON.' });
+    setLexiconMsg({ tone: 'ok', text: 'Exported word list & price list.' });
   };
 
   const handleImportFile = (e: ChangeEvent<HTMLInputElement>) => {
@@ -173,16 +173,16 @@ export function SettingsPanel({
           if (parsed.priceList && typeof parsed.priceList === 'object') {
             onPriceListChange(parsed.priceList as PriceListMap);
           }
-          setLexiconMsg({ tone: 'ok', text: 'Imported lexicon & price list successfully.' });
+          setLexiconMsg({ tone: 'ok', text: 'Imported word list & price list successfully.' });
         } else if (Array.isArray(parsed.items) && parsed.numbers) {
           onLexiconChange(parsed as TamilShopLexicon);
           setLexiconJsonText(JSON.stringify(parsed, null, 2));
-          setLexiconMsg({ tone: 'ok', text: 'Imported lexicon.json successfully.' });
+          setLexiconMsg({ tone: 'ok', text: 'Imported word list successfully.' });
         } else {
-          setLexiconMsg({ tone: 'err', text: 'File is not a valid KuralKhata lexicon JSON.' });
+          setLexiconMsg({ tone: 'err', text: 'File is not a valid KuralKhata word list.' });
         }
       } catch {
-        setLexiconMsg({ tone: 'err', text: 'Could not read JSON file.' });
+        setLexiconMsg({ tone: 'err', text: 'Could not read imported file.' });
       }
     };
     reader.readAsText(file);
@@ -209,31 +209,31 @@ export function SettingsPanel({
         </div>
       </div>
 
-      {/* 1. Optional AI Parser Status (Key not set label) */}
+      {/* 1. Voice Mode Status */}
       <div className="khata-card rounded-2xl p-4 space-y-2">
         <div className="flex items-baseline justify-between gap-2">
           <div>
             <h3 className="text-[18px] font-extrabold text-[#1C1917]">
-              குரல் பகுப்பாய்வு · Voice Parsing
+              குரல் பகுப்பாய்வு · Voice Understanding
             </h3>
             <p className="text-[13px] font-medium text-[#574C3F]">
-              Optional Gemini enhancement (works fully offline with Tamil rules)
+              Smart voice understanding with offline Tamil backup
             </p>
           </div>
-          <span
-            data-testid="key-not-set-label"
-            className={`shrink-0 text-[15px] font-extrabold ${
-              meta?.gemini_configured ? 'text-[#15803D]' : 'text-[#B91C1C]'
-            }`}
-          >
-            {meta?.gemini_configured ? 'Active' : 'Key not set'}
-          </span>
+          {!meta?.gemini_configured && (
+            <span
+              data-testid="key-not-set-label"
+              className="shrink-0 text-[15px] font-extrabold text-[#B91C1C]"
+            >
+              Basic mode
+            </span>
+          )}
         </div>
-        <p className="text-[14px] text-[#574C3F]">
-          {meta?.gemini_configured
-            ? `Using ${meta.gemini_model || 'gemini-2.5-flash'} with skills/tamil-shop-speech/SKILL.md.`
-            : 'AI parsing off, using basic mode — GEMINI_API_KEY is not set; using built-in Tamil lexicon rule parser.'}
-        </p>
+        {!meta?.gemini_configured && (
+          <p className="text-[14px] text-[#574C3F]">
+            Basic mode (no internet or key)
+          </p>
+        )}
       </div>
 
       {/* 2. Language & Voice Replies */}
@@ -429,7 +429,7 @@ export function SettingsPanel({
         </div>
 
         <label htmlFor="lexicon-editor" className="sr-only">
-          Lexicon JSON editor
+          Word list editor
         </label>
         <textarea
           id="lexicon-editor"
@@ -454,7 +454,7 @@ export function SettingsPanel({
             type="button"
             onClick={() => {
               onResetLexicon();
-              setLexiconMsg({ tone: 'ok', text: 'Default lexicon restored.' });
+              setLexiconMsg({ tone: 'ok', text: 'Default word list restored.' });
             }}
             className="min-h-[56px] inline-flex items-center justify-center gap-2 rounded-xl border border-[#C7B797] bg-[#FAF5E6] font-bold text-[15px] text-[#1C1917]"
           >
@@ -467,31 +467,31 @@ export function SettingsPanel({
             className="min-h-[56px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#15803D] text-white font-extrabold text-[16px]"
           >
             <Check className="h-5 w-5" />
-            <span>சேமி · Save JSON</span>
+            <span>சேமி · Save Words</span>
           </button>
         </div>
       </div>
 
-      {/* 4b. Editable SKILL.md System Instruction for Gemini 2.5 Flash */}
+      {/* 4b. Editable Voice Rules Prompt */}
       <div className="khata-card rounded-2xl p-4 space-y-3">
         <div>
           <h3 className="text-[19px] font-extrabold text-[#1C1917]">
-            AI பயிற்சி விதிகள் · SKILL.md Prompt
+            குரல் விதிகள் · Voice Rules
           </h3>
           <p className="text-[13px] font-medium text-[#574C3F]">
-            Editable slang, fillers, item synonyms, and cancel phrases loaded into Gemini 2.5 Flash
+            Editable slang, fillers, item synonyms, and cancel words
           </p>
         </div>
 
         <label htmlFor="skill-prompt-editor" className="sr-only">
-          SKILL.md prompt editor
+          Voice rules editor
         </label>
         <textarea
           id="skill-prompt-editor"
           rows={7}
           value={skillPromptText}
           onChange={(e) => setSkillPromptText(e.target.value)}
-          placeholder="Loading skills/tamil-shop-speech/SKILL.md..."
+          placeholder="Loading voice rules..."
           className="w-full rounded-xl border border-[#C7B797] bg-white p-3 font-mono text-[12px] leading-relaxed text-[#1C1917]"
         />
 
@@ -512,7 +512,7 @@ export function SettingsPanel({
           className="w-full min-h-[56px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#1C1917] text-[#FAF5E6] font-extrabold text-[16px] disabled:opacity-45"
         >
           <Check className="h-5 w-5" />
-          <span>{savingSkillPrompt ? 'Saving...' : 'சேமி · Save SKILL.md'}</span>
+          <span>{savingSkillPrompt ? 'Saving...' : 'சேமி · Save Rules'}</span>
         </button>
       </div>
 

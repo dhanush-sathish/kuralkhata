@@ -239,7 +239,7 @@ export function useLiveVoiceConversation({
         'மைக் HTTPS அல்லது localhost-இல் மட்டுமே வேலை செய்யும். கீழே தட்டச்சு செய்யலாம். (Mic needs HTTPS/localhost; typed input works below.)';
     } else if (!hasApi) {
       disabledReason =
-        'இந்த உலாவியில் குரல் உள்ளீடு இல்லை. கீழே தட்டச்சு செய்யலாம். (Speech API unavailable here; typed input works below.)';
+        'இந்த உலாவியில் குரல் உள்ளீடு இல்லை. கீழே தட்டச்சு செய்யலாம். (Voice input unavailable here; typed input works below.)';
     }
   }
 
