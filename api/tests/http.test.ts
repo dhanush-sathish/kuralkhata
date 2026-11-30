@@ -312,3 +312,35 @@ test('GET /api/skill/prompt exposes editable SKILL.md', async () => {
   assert.match(res.body.content, /ஒன்றரை/);
   assert.match(res.body.content, /வேண்டாம்/);
 });
+
+test('GET /api/health reports Gemini key and probe status and /api/transcribe handles no-key safely', async () => {
+  const health = await apiJson<{
+    status: string;
+    db: string;
+    gemini_key_set: boolean;
+    gemini_model: string;
+    gemini_ok: boolean;
+    gemini_status: string;
+  }>('/api/health');
+  assert.equal(health.status, 200);
+  assert.equal(health.body.status, 'ok');
+  assert.equal(health.body.db, 'connected');
+  assert.equal(health.body.gemini_key_set, false);
+  assert.ok(health.body.gemini_model.length > 0);
+  assert.equal(health.body.gemini_ok, false);
+  assert.equal(health.body.gemini_status, 'key_not_set');
+
+  const tr = await apiJson<{
+    ok: boolean;
+    transcript: string | null;
+    model: string;
+    notice: string;
+  }>('/api/transcribe', {
+    method: 'POST',
+    body: JSON.stringify({ audio_base64: 'ZmFrZWF1ZGlv', audio_mime_type: 'audio/webm' }),
+  });
+  assert.equal(tr.status, 503);
+  assert.equal(tr.body.ok, false);
+  assert.equal(tr.body.model, 'gemini-3.5-transcribe');
+  assert.equal(tr.body.notice, 'Basic mode');
+});

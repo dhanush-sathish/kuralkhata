@@ -1,3 +1,5 @@
+export const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
+
 export interface AppConfig {
   port: number;
   dbProvider: 'local' | 'supabase';
@@ -22,7 +24,7 @@ export function loadConfig(): AppConfig {
       process.env.DATABASE_URL || 'postgres://kuralkhata:kuralkhata@db:5432/kuralkhata',
     adminDatabaseUrl: process.env.ADMIN_DATABASE_URL,
     geminiApiKey: (process.env.GEMINI_API_KEY || '').trim(),
-    geminiModel: (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim(),
+    geminiModel: (process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim(),
     shopName: (process.env.SHOP_NAME || 'Sri Murugan Maligai').trim(),
     shopTimezone: (process.env.SHOP_TIMEZONE || 'Asia/Kolkata').trim(),
     seedDemoData: (process.env.SEED_DEMO_DATA || 'true').trim().toLowerCase() !== 'false',

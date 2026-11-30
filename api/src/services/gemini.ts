@@ -1,8 +1,10 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { DEFAULT_GEMINI_MODEL } from '../config.js';
 import type { ShopParseContext } from '../types.js';
 
 const clientCache = new Map<string, GoogleGenAI>();
 export const GEMINI_TIMEOUT_MS = 5_000;
+export const GEMINI_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
 
 export function getGeminiClient(apiKey: string): GoogleGenAI {
   const cached = clientCache.get(apiKey);
@@ -32,6 +34,7 @@ export function buildThinkingConfig(model: string) {
 export const VOICE_PARSE_RESPONSE_SCHEMA = {
   type: Type.OBJECT,
   properties: {
+    transcript: { type: Type.STRING, nullable: true },
     customer_name: { type: Type.STRING, nullable: true },
     is_new_customer: { type: Type.BOOLEAN },
     items: {
@@ -72,6 +75,7 @@ export const VOICE_PARSE_RESPONSE_SCHEMA = {
     confidence: { type: Type.NUMBER },
   },
   required: [
+    'transcript',
     'customer_name',
     'is_new_customer',
     'items',
@@ -102,10 +106,62 @@ export function buildContextualPromptText(
   }
   if (transcript.trim()) {
     parts.push(`Browser speech text: ${transcript.trim()}`);
+    parts.push(
+      'Return the cleaned speech transcript in "transcript" and extract the ledger JSON, fixing misheard words using the Shop Price List and customer names.'
+    );
   } else {
-    parts.push('Listen to the attached audio recording and extract the ledger JSON.');
+    parts.push(
+      'Listen to the attached audio recording, transcribe what was said into "transcript", and extract the ledger JSON.'
+    );
   }
   return parts.join('\n');
+}
+
+export async function transcribeAudioWithGemini(params: {
+  apiKey: string;
+  audioBase64: string;
+  audioMimeType: string;
+  timeoutMs?: number;
+}): Promise<string> {
+  const ai = getGeminiClient(params.apiKey);
+  const timeoutMs = params.timeoutMs ?? GEMINI_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort(new Error(`Gemini transcribe timeout after ${timeoutMs}ms`));
+      reject(new Error(`Gemini transcribe timeout after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+
+  try {
+    const response = await Promise.race([
+      ai.models.generateContent({
+        model: GEMINI_TRANSCRIBE_MODEL,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: params.audioMimeType,
+                data: params.audioBase64,
+              },
+            },
+            {
+              text: 'Transcribe this Tamil, Tanglish, Hindi, or English grocery shop audio accurately.',
+            },
+          ],
+        },
+        config: {
+          abortSignal: controller.signal,
+        },
+      }),
+      timeoutPromise,
+    ]);
+    return (response.text ?? '').trim();
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export async function generateStrictVoiceParseJson(params: {
@@ -119,7 +175,7 @@ export async function generateStrictVoiceParseJson(params: {
   timeoutMs?: number;
 }): Promise<string> {
   const ai = getGeminiClient(params.apiKey);
-  const model = params.model || 'gemini-2.5-flash';
+  const model = params.model || DEFAULT_GEMINI_MODEL;
   const timeoutMs = params.timeoutMs ?? GEMINI_TIMEOUT_MS;
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -162,6 +218,72 @@ export async function generateStrictVoiceParseJson(params: {
       timeoutPromise,
     ]);
     return (response.text ?? '').trim();
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function probeGeminiHealth(params: {
+  apiKey: string;
+  model: string;
+  timeoutMs?: number;
+}): Promise<{
+  key_set: boolean;
+  ok: boolean;
+  status: 'ok' | 'key_not_set' | 'timeout' | 'error';
+  error: string | null;
+}> {
+  if (!params.apiKey) {
+    return {
+      key_set: false,
+      ok: false,
+      status: 'key_not_set',
+      error: null,
+    };
+  }
+
+  const ai = getGeminiClient(params.apiKey);
+  const model = params.model || DEFAULT_GEMINI_MODEL;
+  const timeoutMs = params.timeoutMs ?? 2_000;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort(new Error(`Gemini health check timeout after ${timeoutMs}ms`));
+      reject(new Error(`Gemini health check timeout after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+
+  try {
+    const response = await Promise.race([
+      ai.models.generateContent({
+        model,
+        contents: 'Reply with OK',
+        config: {
+          thinkingConfig: buildThinkingConfig(model),
+          abortSignal: controller.signal,
+        },
+      }),
+      timeoutPromise,
+    ]);
+    const txt = (response.text ?? '').trim();
+    return {
+      key_set: true,
+      ok: Boolean(txt),
+      status: txt ? 'ok' : 'error',
+      error: txt ? null : 'Empty response from Gemini',
+    };
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const safeMsg = rawMsg.replaceAll(params.apiKey, '[REDACTED]');
+    const isTimeout = /timeout|abort/i.test(safeMsg);
+    return {
+      key_set: true,
+      ok: false,
+      status: isTimeout ? 'timeout' : 'error',
+      error: safeMsg,
+    };
   } finally {
     if (timer) clearTimeout(timer);
   }

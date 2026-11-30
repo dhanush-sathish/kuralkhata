@@ -17,6 +17,11 @@ import {
   undo_entry,
 } from '../services/ledger.js';
 import {
+  GEMINI_TRANSCRIBE_MODEL,
+  probeGeminiHealth,
+  transcribeAudioWithGemini,
+} from '../services/gemini.js';
+import {
   BASIC_MODE_NOTICE,
   extractActions,
   type ParseExtractionResult,
@@ -98,7 +103,20 @@ export function createApiRouter(deps: RouterDeps): express.Router {
     }
     try {
       await pool.query('SELECT 1');
-      res.json({ status: 'ok', db: 'connected', provider: config.dbProvider });
+      const geminiProbe = await probeGeminiHealth({
+        apiKey: config.geminiApiKey,
+        model: config.geminiModel,
+      });
+      res.json({
+        status: 'ok',
+        db: 'connected',
+        provider: config.dbProvider,
+        gemini_key_set: geminiProbe.key_set,
+        gemini_model: config.geminiModel,
+        gemini_ok: geminiProbe.ok,
+        gemini_status: geminiProbe.status,
+        gemini_error: geminiProbe.error,
+      });
     } catch (err) {
       res.status(503).json({
         status: 'error',
@@ -296,6 +314,45 @@ export function createApiRouter(deps: RouterDeps): express.Router {
     }
   });
 
+  router.post('/transcribe', async (req, res, next) => {
+    try {
+      const { audio_base64, audio_mime_type } = req.body ?? {};
+      const audioBase64 =
+        typeof audio_base64 === 'string' && audio_base64.trim() ? audio_base64.trim() : '';
+      const audioMimeType =
+        typeof audio_mime_type === 'string' && audio_mime_type.trim()
+          ? audio_mime_type.trim()
+          : '';
+
+      if (!audioBase64 || !audioMimeType) {
+        throw new AppError('audio_base64 and audio_mime_type are required for /api/transcribe');
+      }
+      if (!config.geminiApiKey) {
+        res.status(503).json({
+          ok: false,
+          transcript: null,
+          model: GEMINI_TRANSCRIBE_MODEL,
+          notice: BASIC_MODE_NOTICE,
+          error: 'GEMINI_API_KEY is not set',
+        });
+        return;
+      }
+
+      const transcript = await transcribeAudioWithGemini({
+        apiKey: config.geminiApiKey,
+        audioBase64,
+        audioMimeType,
+      });
+      res.json({
+        ok: true,
+        transcript,
+        model: GEMINI_TRANSCRIBE_MODEL,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.post('/voice-parse', async (req, res, next) => {
     try {
       const { text, audio_base64, audio_mime_type, price_items } = req.body ?? {};
@@ -317,6 +374,7 @@ export function createApiRouter(deps: RouterDeps): express.Router {
         shopContext,
       });
       res.json({
+        transcript: result.strict.transcript ?? (textStr.trim() || null),
         customer_name: result.strict.customer_name,
         is_new_customer: result.strict.is_new_customer,
         items: result.strict.items,
@@ -374,6 +432,9 @@ export function createApiRouter(deps: RouterDeps): express.Router {
         });
       }
 
+      const resolvedTranscript =
+        extraction.strict?.transcript ?? (textForExtract.trim() || null);
+
       const resolved = await resolveActions({
         pool,
         shopName: config.shopName,
@@ -382,11 +443,15 @@ export function createApiRouter(deps: RouterDeps): express.Router {
         sttConfidence: typeof stt_confidence === 'number' ? stt_confidence : undefined,
         pendingContext: effectivePending,
         rawText: textForExtract,
+        transcript: resolvedTranscript,
         parserMode: extraction.parser_mode,
         notice: extraction.notice,
       });
 
-      res.json(resolved);
+      res.json({
+        ...resolved,
+        transcript: resolved.transcript ?? resolvedTranscript,
+      });
     } catch (err) {
       next(err);
     }

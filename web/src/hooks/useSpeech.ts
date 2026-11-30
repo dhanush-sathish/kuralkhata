@@ -234,6 +234,8 @@ export function useLiveVoiceConversation({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaChunksRef = useRef<Blob[]>([]);
   const mediaMimeTypeRef = useRef<string>('audio/webm');
+  const segmentStartedAtRef = useRef<number>(0);
+  const submittedSegmentRef = useRef<boolean>(false);
   const rafRef = useRef<number | null>(null);
   const analyserActiveRef = useRef(false);
 
@@ -257,15 +259,19 @@ export function useLiveVoiceConversation({
   }, []);
 
   const hasApi = Boolean(getSpeechRecognitionCtor());
+  const hasMediaRecorder =
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.mediaDevices?.getUserMedia) &&
+    typeof MediaRecorder !== 'undefined';
   const secureOk = isSecureVoiceContext();
-  const micSupported = hasApi && secureOk;
+  const micSupported = (hasApi || hasMediaRecorder) && secureOk;
 
   let disabledReason: string | null = null;
   if (typeof window !== 'undefined') {
     if (!secureOk) {
       disabledReason =
         'மைக் HTTPS அல்லது localhost-இல் மட்டுமே வேலை செய்யும். கீழே தட்டச்சு செய்யலாம். (Mic needs HTTPS/localhost; typed input works below.)';
-    } else if (!hasApi) {
+    } else if (!hasApi && !hasMediaRecorder) {
       disabledReason =
         'இந்த உலாவியில் குரல் உள்ளீடு இல்லை. கீழே தட்டச்சு செய்யலாம். (Voice input unavailable here; typed input works below.)';
     }
@@ -336,6 +342,8 @@ export function useLiveVoiceConversation({
         : new MediaRecorder(audioStreamRef.current);
       mediaMimeTypeRef.current = recorder.mimeType || mimeType || 'audio/webm';
       mediaChunksRef.current = [];
+      segmentStartedAtRef.current = Date.now();
+      submittedSegmentRef.current = false;
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) {
           mediaChunksRef.current.push(ev.data);
@@ -346,6 +354,7 @@ export function useLiveVoiceConversation({
     } catch {
       mediaRecorderRef.current = null;
       mediaChunksRef.current = [];
+      segmentStartedAtRef.current = 0;
     }
   }, [stopRecorderSilently]);
 
@@ -554,6 +563,7 @@ export function useLiveVoiceConversation({
           finalBufferRef.current = '';
           interimBufferRef.current = '';
           setInterimText('');
+          submittedSegmentRef.current = true;
           try {
             rec.stop();
           } catch {
@@ -644,9 +654,55 @@ export function useLiveVoiceConversation({
     setConversationActive(true);
     setTapeWords([]);
     setSpeechError(null);
-    startRecognitionCycle();
+    updateState('listening');
+    if (hasApi) {
+      startRecognitionCycle();
+    } else {
+      startRecorderSegment();
+    }
     void tryStartAudioAnalyser();
-  }, [disabledReason, micSupported, startRecognitionCycle, tryStartAudioAnalyser]);
+  }, [
+    disabledReason,
+    hasApi,
+    micSupported,
+    startRecognitionCycle,
+    startRecorderSegment,
+    tryStartAudioAnalyser,
+    updateState,
+  ]);
+
+  const endConversationWithAudio = useCallback(async (): Promise<{
+    text: string;
+    audio?: AudioCapturePayload;
+  } | null> => {
+    activeRef.current = false;
+    setConversationActive(false);
+    stopSpeaking();
+    stopRecognitionOnly();
+
+    const bufferedText = `${finalBufferRef.current} ${interimBufferRef.current}`.trim();
+    finalBufferRef.current = '';
+    interimBufferRef.current = '';
+    setInterimText('');
+
+    const hadUncommittedSegment =
+      !submittedSegmentRef.current &&
+      (Boolean(bufferedText) ||
+        (segmentStartedAtRef.current > 0 && Date.now() - segmentStartedAtRef.current >= 250));
+
+    let audio: AudioCapturePayload | undefined;
+    if (hadUncommittedSegment) {
+      submittedSegmentRef.current = true;
+      audio = await harvestRecordedAudio();
+    }
+
+    stopAudioAnalyser();
+    setTapeWords([]);
+    updateState('idle');
+
+    if (!bufferedText && !audio) return null;
+    return { text: bufferedText, audio };
+  }, [harvestRecordedAudio, stopAudioAnalyser, stopRecognitionOnly, updateState]);
 
   const endConversation = useCallback(() => {
     activeRef.current = false;
@@ -668,8 +724,13 @@ export function useLiveVoiceConversation({
       startConversation();
       return;
     }
-    startRecognitionCycle();
-  }, [startConversation, startRecognitionCycle]);
+    if (hasApi) {
+      startRecognitionCycle();
+    } else {
+      updateState('listening');
+      startRecorderSegment();
+    }
+  }, [hasApi, startConversation, startRecognitionCycle, startRecorderSegment, updateState]);
 
   /** Pauses listening to avoid echo, speaks short Tamil reply, then resumes listening automatically. */
   const speakAndResume = useCallback(
@@ -680,12 +741,17 @@ export function useLiveVoiceConversation({
       await speakReplyAsync(textToSpeak, langRef.current, voiceEnabledRef.current);
 
       if (activeRef.current && stateRef.current === 'speaking') {
-        startRecognitionCycle();
+        if (hasApi) {
+          startRecognitionCycle();
+        } else {
+          updateState('listening');
+          startRecorderSegment();
+        }
       } else if (!activeRef.current) {
         updateState('idle');
       }
     },
-    [startRecognitionCycle, stopRecognitionOnly, updateState]
+    [hasApi, startRecognitionCycle, startRecorderSegment, stopRecognitionOnly, updateState]
   );
 
   /** Discard current utterance from the X button on the dark pill. */
@@ -697,11 +763,16 @@ export function useLiveVoiceConversation({
     stopRecorderSilently();
     stopSpeaking();
     if (activeRef.current) {
-      startRecognitionCycle();
+      if (hasApi) {
+        startRecognitionCycle();
+      } else {
+        updateState('listening');
+        startRecorderSegment();
+      }
     } else {
       updateState('idle');
     }
-  }, [startRecognitionCycle, stopRecorderSilently, updateState]);
+  }, [hasApi, startRecognitionCycle, startRecorderSegment, stopRecorderSilently, updateState]);
 
   /** Commit current interim utterance immediately from the tick button on the dark pill. */
   const flushCurrentUtterance = useCallback((): string | null => {
@@ -720,13 +791,17 @@ export function useLiveVoiceConversation({
     audio?: AudioCapturePayload;
   } | null> => {
     const text = `${finalBufferRef.current} ${interimBufferRef.current}`.trim();
-    if (!text) return null;
     stopRecognitionOnly();
     finalBufferRef.current = '';
     interimBufferRef.current = '';
     setInterimText('');
     updateState('thinking');
+    submittedSegmentRef.current = true;
     const audio = await harvestRecordedAudio();
+    if (!text && !audio) {
+      updateState(activeRef.current ? 'listening' : 'idle');
+      return null;
+    }
     return { text, audio };
   }, [harvestRecordedAudio, stopRecognitionOnly, updateState]);
 
@@ -794,6 +869,7 @@ export function useLiveVoiceConversation({
     hasTamilVoice,
     startConversation,
     endConversation,
+    endConversationWithAudio,
     interruptAndListen,
     speakAndResume,
     discardUtterance,

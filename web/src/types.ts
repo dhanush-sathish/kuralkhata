@@ -150,6 +150,7 @@ export interface AudioCapturePayload {
 }
 
 export interface StrictVoiceParseResponse {
+  transcript?: string | null;
   customer_name: string | null;
   is_new_customer: boolean;
   items: VoiceParsedItem[];
@@ -166,6 +167,7 @@ export interface ParseResponse {
   status: 'needs_repeat' | 'needs_clarification' | 'ready' | 'completed_readonly';
   parser_mode: 'gemini' | 'rules';
   notice: string | null;
+  transcript?: string | null;
   message_ta: string;
   message_en: string;
   actions: ResolvedAction[];

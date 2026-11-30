@@ -635,6 +635,18 @@ export function App() {
           setBasicModeNotice(null);
         }
 
+        const returnedTranscript = result.transcript?.trim() || '';
+        if (returnedTranscript && !trimmed) {
+          const tokens = returnedTranscript.split(/\s+/).filter(Boolean).slice(-12);
+          voice.setTapeWords(
+            tokens.map((word, idx) => ({
+              id: `gem-${Date.now()}-${idx}-${word}`,
+              text: word,
+              isFinal: true,
+            }))
+          );
+        }
+
         // Apply any mid-sentence / follow-up cancellations to existing live bill rows
         const updatedExistingRows =
           result.cancellations && result.cancellations.length > 0
@@ -858,6 +870,15 @@ export function App() {
     setPendingClarification(null);
     setConfirmActions([]);
     showAssistantReply({ ta: 'நீக்கப்பட்டது.', en: 'Discarded.' }, 3000);
+  };
+
+  const handleEndConversation = () => {
+    void (async () => {
+      const captured = await voice.endConversationWithAudio();
+      if (captured && (captured.text || captured.audio)) {
+        await submitCommandText(captured.text, 0.9, captured.audio);
+      }
+    })();
   };
 
   const handlePillConfirmNow = () => {
@@ -1121,7 +1142,7 @@ export function App() {
                 speechError={voice.speechError}
                 hasDraftToSave={liveBillRows.length > 0 || confirmActions.length > 0}
                 onStartConversation={voice.startConversation}
-                onEndConversation={voice.endConversation}
+                onEndConversation={handleEndConversation}
                 onInterruptAndListen={voice.interruptAndListen}
                 onCancelUtterance={handlePillCancel}
                 onConfirmNow={handlePillConfirmNow}

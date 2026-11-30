@@ -52,6 +52,14 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ content }),
     }),
+  transcribeAudio: (audioBase64: string, audioMimeType: string) =>
+    requestJson<{ ok: boolean; transcript: string | null; model: string }>('/api/transcribe', {
+      method: 'POST',
+      body: JSON.stringify({
+        audio_base64: audioBase64,
+        audio_mime_type: audioMimeType,
+      }),
+    }),
   voiceParse: (
     text: string,
     opts?: {

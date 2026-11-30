@@ -209,6 +209,7 @@ export type VoiceParsePaymentType = 'cash' | 'upi' | 'credit' | null;
 export type VoiceParseIntent = 'sale' | 'khata_payment' | 'balance_query' | 'add_customer';
 
 export interface StrictVoiceParseJson {
+  transcript?: string | null;
   customer_name: string | null;
   is_new_customer: boolean;
   items: VoiceParsedItem[];

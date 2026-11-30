@@ -20,6 +20,7 @@ export interface ParseResolveResponse {
   status: 'needs_repeat' | 'needs_clarification' | 'ready' | 'completed_readonly';
   parser_mode: 'gemini' | 'rules';
   notice: string | null;
+  transcript?: string | null;
   message_ta: string;
   message_en: string;
   actions: ResolvedAction[];
@@ -229,6 +230,7 @@ export async function resolveActions(params: {
   sttConfidence?: number;
   pendingContext?: PendingClarification | null;
   rawText: string;
+  transcript?: string | null;
   parserMode: 'gemini' | 'rules';
   notice: string | null;
 }): Promise<ParseResolveResponse> {
@@ -238,6 +240,7 @@ export async function resolveActions(params: {
     sttConfidence,
     pendingContext,
     rawText,
+    transcript = null,
     parserMode,
     notice,
     cancellations = [],
@@ -842,6 +845,7 @@ export async function resolveActions(params: {
       status: 'completed_readonly',
       parser_mode: parserMode,
       notice,
+      transcript,
       message_ta: resolved.map((r) => r.summary_ta).join(' '),
       message_en: resolved.map((r) => r.summary_en).join(' '),
       actions: resolved,
@@ -854,6 +858,7 @@ export async function resolveActions(params: {
     status: 'ready',
     parser_mode: parserMode,
     notice,
+    transcript,
     message_ta: resolved.map((r) => r.summary_ta).join(' + ') + '. சரியா?',
     message_en: resolved.map((r) => r.summary_en).join(' + ') + '. Correct?',
     actions: resolved,

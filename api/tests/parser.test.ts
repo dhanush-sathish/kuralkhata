@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { DEFAULT_GEMINI_MODEL } from '../src/config.js';
 import {
   convertSpokenNumbersToDigits,
   extractActions,
@@ -464,4 +465,68 @@ test('No-key backup parses new customer creation and cancellation removal accura
   assert.equal(cancelRes.strict.cancellations.length, 1);
   assert.equal(cancelRes.strict.cancellations[0].canonical_item, 'rice');
   assert.deepEqual(cancelRes.drafts[0].items, [{ item: 'toor dal', qty: 1, unit: 'kg' }]);
+});
+
+test('Default GEMINI_MODEL returns transcript + strict JSON with minimal thinking and falls back on 404 model error', async () => {
+  let calledUrl = '';
+  let capturedThinkingLevel: string | undefined;
+  const geminiFetch = (async (url: string | URL, init?: RequestInit) => {
+    calledUrl = String(url);
+    const body = JSON.parse(String(init?.body ?? '{}')) as {
+      generationConfig?: { thinkingConfig?: { thinkingLevel?: string } };
+    };
+    capturedThinkingLevel = body.generationConfig?.thinkingConfig?.thinkingLevel;
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    transcript: '1 kilo toor dal',
+                    customer_name: null,
+                    is_new_customer: false,
+                    items: [{ canonical_item: 'toor dal', spoken_alias: 'perppu', quantity: 1, unit: 'kg' }],
+                    cancellations: [],
+                    payment_type: 'cash',
+                    intent: 'sale',
+                    clarification_question: null,
+                    confidence: 0.96,
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200 }
+    );
+  }) as unknown as typeof fetch;
+
+  const okRes = await extractActions(
+    '',
+    { geminiApiKey: 'valid-test-key', geminiModel: DEFAULT_GEMINI_MODEL },
+    geminiFetch,
+    { audioBase64: 'ZmFrZWF1ZGlv', audioMimeType: 'audio/webm' }
+  );
+  assert.match(calledUrl, new RegExp(`${DEFAULT_GEMINI_MODEL}:generateContent`));
+  assert.equal(capturedThinkingLevel, 'LOW');
+  assert.equal(okRes.parser_mode, 'gemini');
+  assert.equal(okRes.notice, null);
+  assert.equal(okRes.strict?.transcript, '1 kilo toor dal');
+  assert.deepEqual(okRes.actions[0].items, [{ item: 'toor dal', qty: 1, unit: 'kg' }]);
+
+  const notFoundFetch = (async () =>
+    new Response(JSON.stringify({ error: { code: 404, message: 'Model not found' } }), {
+      status: 404,
+    })) as unknown as typeof fetch;
+  const fallbackRes = await extractActions(
+    '1 kilo perppu',
+    { geminiApiKey: 'valid-test-key', geminiModel: 'unavailable-model' },
+    notFoundFetch
+  );
+  assert.equal(fallbackRes.parser_mode, 'rules');
+  assert.equal(fallbackRes.notice, 'Basic mode');
+  assert.deepEqual(fallbackRes.actions[0].items, [{ item: 'toor dal', qty: 1, unit: 'kg' }]);
 });

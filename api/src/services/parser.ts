@@ -1,4 +1,4 @@
-import type { AppConfig } from '../config.js';
+import { type AppConfig, DEFAULT_GEMINI_MODEL } from '../config.js';
 import type {
   LedgerItem,
   ParsedActionDraft,
@@ -17,6 +17,7 @@ import {
   buildContextualPromptText,
   buildThinkingConfig,
   generateStrictVoiceParseJson,
+  transcribeAudioWithGemini,
 } from './gemini.js';
 import { ALLOWED_UNITS, normalizeUnit } from './ledger.js';
 import { loadTamilLexicon, loadTamilSkillPrompt } from './skillLoader.js';
@@ -492,7 +493,11 @@ export function validateStrictVoiceParseOutput(
     }
   }
 
+  const transcript =
+    typeof obj.transcript === 'string' && obj.transcript.trim() ? obj.transcript.trim() : null;
+
   return {
+    transcript,
     customer_name,
     is_new_customer,
     items,
@@ -1182,6 +1187,7 @@ export function parseStrictVoiceWithRules(
   if (clauses.length === 0) {
     return {
       strict: {
+        transcript: rawText.trim() || null,
         customer_name: null,
         is_new_customer: false,
         items: [],
@@ -1219,6 +1225,7 @@ export function parseStrictVoiceWithRules(
 
   return {
     strict: {
+      transcript: rawText.trim() || null,
       customer_name: primary.customer_name ?? null,
       is_new_customer: Boolean(primary.is_new_customer),
       items: allStrictItems,
@@ -1237,6 +1244,7 @@ function strictVoiceJsonToDraft(
   rawText: string,
   shopContext?: ShopParseContext
 ): ParsedActionDraft {
+  const effectiveRaw = rawText.trim() || strict.transcript?.trim() || '';
   const netItems = applyCancellationsToItems(
     strict.items.map((it) => ({
       item: it.canonical_item,
@@ -1247,7 +1255,7 @@ function strictVoiceJsonToDraft(
   );
 
   // Extract explicit currency-marked amount (e.g. "200 ரூபா") if spoken
-  const normalized = convertSpokenNumbersToDigits(rawText);
+  const normalized = convertSpokenNumbersToDigits(effectiveRaw);
   let explicitAmount: number | null = null;
   if (normalized) {
     if (EXPLICIT_CURRENCY_REGEX.test(normalized)) {
@@ -1276,7 +1284,7 @@ function strictVoiceJsonToDraft(
     intent = 'general_sale';
   }
 
-  const areaHint = extractAreaHint(`${rawText} ${strict.customer_name || ''}`);
+  const areaHint = extractAreaHint(`${effectiveRaw} ${strict.customer_name || ''}`);
 
   return {
     intent,
@@ -1298,7 +1306,7 @@ function strictVoiceJsonToDraft(
           : null,
     clarification_question: strict.clarification_question ?? null,
     confidence: typeof strict.confidence === 'number' ? strict.confidence : 0.92,
-    raw_clause: rawText,
+    raw_clause: effectiveRaw,
   };
 }
 
@@ -1325,7 +1333,17 @@ export async function parseVoiceTranscriptStrict(
   }
 
   const systemInstruction = loadTamilSkillPrompt();
-  const model = config.geminiModel || 'gemini-2.5-flash';
+  const model = config.geminiModel || DEFAULT_GEMINI_MODEL;
+
+  const transcribePromise =
+    !fetchImpl && hasAudio && extras?.audioBase64 && extras?.audioMimeType
+      ? transcribeAudioWithGemini({
+          apiKey: config.geminiApiKey,
+          audioBase64: extras.audioBase64,
+          audioMimeType: extras.audioMimeType,
+          timeoutMs: GEMINI_TIMEOUT_MS,
+        }).catch(() => '')
+      : null;
 
   try {
     let rawJsonText = '';
@@ -1420,6 +1438,16 @@ export async function parseVoiceTranscriptStrict(
         parser_mode: 'rules',
         notice: BASIC_MODE_NOTICE,
       };
+    }
+
+    if (!validated.transcript && transcribePromise) {
+      const sttText = await transcribePromise;
+      if (sttText) {
+        validated.transcript = sttText;
+      }
+    }
+    if (!validated.transcript && trimmed) {
+      validated.transcript = trimmed;
     }
 
     return {
