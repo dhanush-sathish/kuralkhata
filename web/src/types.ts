@@ -15,6 +15,7 @@ export interface ApiMeta {
   db_provider: 'local' | 'supabase';
   gemini_configured: boolean;
   gemini_model: string | null;
+  gemini_live_model?: string | null;
   seed_demo_data: boolean;
   enable_demo_reset: boolean;
 }

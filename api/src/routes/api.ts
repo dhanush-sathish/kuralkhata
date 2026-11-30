@@ -113,6 +113,7 @@ export function createApiRouter(deps: RouterDeps): express.Router {
         provider: config.dbProvider,
         gemini_key_set: geminiProbe.key_set,
         gemini_model: config.geminiModel,
+        gemini_live_model: config.geminiLiveModel,
         gemini_ok: geminiProbe.ok,
         gemini_status: geminiProbe.status,
         gemini_error: geminiProbe.error,
@@ -133,6 +134,7 @@ export function createApiRouter(deps: RouterDeps): express.Router {
       db_provider: config.dbProvider,
       gemini_configured: Boolean(config.geminiApiKey),
       gemini_model: config.geminiApiKey ? config.geminiModel : null,
+      gemini_live_model: config.geminiApiKey ? config.geminiLiveModel : null,
       seed_demo_data: config.seedDemoData,
       enable_demo_reset: config.enableDemoReset,
     });

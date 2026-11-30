@@ -28,6 +28,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgres://kuralkhata:kuralkhata@db:5432/kuralkhata}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-}
+      GEMINI_LIVE_MODEL: ${GEMINI_LIVE_MODEL:-}
       SHOP_NAME: ${SHOP_NAME:-Sri Murugan Maligai}
       SHOP_TIMEZONE: ${SHOP_TIMEZONE:-Asia/Kolkata}
       SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}

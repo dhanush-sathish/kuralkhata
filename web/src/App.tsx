@@ -34,6 +34,12 @@ import {
   SETTINGS_STORAGE_KEY,
 } from './data/defaultLexicon';
 import { type SpeechLang, useLiveVoiceConversation } from './hooks/useSpeech';
+import {
+  LIVE_UNAVAILABLE_MESSAGE,
+  type LivePriceItemSetup,
+  type LiveTalkActionPayload,
+  useLiveTalk,
+} from './hooks/useLiveTalk';
 import type {
   ApiMeta,
   AudioCapturePayload,
@@ -185,6 +191,10 @@ export function App() {
   const [inputText, setInputText] = useState('');
   const [parsing, setParsing] = useState(false);
 
+  // Optional Gemini Live mode toggle (OFF by default; tap-to-record stays default)
+  const [liveTalkEnabled, setLiveTalkEnabled] = useState(false);
+  const [liveTalkNotice, setLiveTalkNotice] = useState<string | null>(null);
+
   // Assistant short spoken/displayed reply (<15 words)
   const [assistantReply, setAssistantReply] = useState<{
     ta: string;
@@ -207,6 +217,25 @@ export function App() {
   const [confirmActions, setConfirmActions] = useState<ResolvedAction[]>([]);
   const [submittingConfirm, setSubmittingConfirm] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
+
+  // Refs synced to latest state for real-time Live Talk callbacks
+  const customersRef = useRef(customers);
+  const lexiconRef = useRef(lexicon);
+  const priceListRef = useRef(priceList);
+  const liveBillRowsRef = useRef(liveBillRows);
+  const liveBillPaymentModeRef = useRef(liveBillPaymentMode);
+  const liveBillCustomerIdRef = useRef(liveBillCustomerId);
+  const liveBillNewCustomerNameRef = useRef(liveBillNewCustomerName);
+  const confirmActionsRef = useRef(confirmActions);
+
+  customersRef.current = customers;
+  lexiconRef.current = lexicon;
+  priceListRef.current = priceList;
+  liveBillRowsRef.current = liveBillRows;
+  liveBillPaymentModeRef.current = liveBillPaymentMode;
+  liveBillCustomerIdRef.current = liveBillCustomerId;
+  liveBillNewCustomerNameRef.current = liveBillNewCustomerName;
+  confirmActionsRef.current = confirmActions;
 
   // Saved green toast
   const [savedToast, setSavedToast] = useState<{
@@ -344,12 +373,112 @@ export function App() {
     },
   });
 
+  const liveTalkActiveRef = useRef(false);
+  const handleLiveActionRef = useRef<(payload: LiveTalkActionPayload) => void>(() => {});
+  const executeConfirmedRef = useRef<(actionsToSave: ResolvedAction[]) => Promise<void>>(async () => {});
+
+  const handleLiveUnavailable = useCallback((message: string) => {
+    setLiveTalkEnabled(false);
+    setLiveTalkNotice(message || LIVE_UNAVAILABLE_MESSAGE);
+  }, []);
+
+  const liveTalk = useLiveTalk({
+    lang,
+    onAction: (payload) => handleLiveActionRef.current(payload),
+    onUnavailable: handleLiveUnavailable,
+  });
+
+  liveTalkActiveRef.current = liveTalk.conversationActive;
+
+  useEffect(() => {
+    if (liveTalk.conversationActive) {
+      liveTalk.sendUiState(confirmActions.length > 0);
+    }
+  }, [confirmActions.length, liveTalk]);
+
   const deliverShortReply = useCallback(
     async (ta: string, en: string, whatsappUrl?: string | null, autoDismissMs?: number) => {
       showAssistantReply({ ta, en, whatsappUrl: whatsappUrl ?? null }, autoDismissMs);
-      await voice.speakAndResume(ta, en);
+      if (!liveTalkActiveRef.current) {
+        await voice.speakAndResume(ta, en);
+      }
     },
     [showAssistantReply, voice]
+  );
+
+  const buildBillConfirmAction = useCallback(
+    (
+      rowsToSave: LiveBillRow[],
+      mode: PaymentMode,
+      customerId: number | null,
+      newCustName: string | null
+    ): ResolvedAction | null => {
+      if (rowsToSave.length === 0) return null;
+      const totalAmount = rowsToSave.reduce((sum, r) => sum + r.lineTotal, 0);
+      const ledgerItems: LedgerItem[] = rowsToSave.map((r) => ({
+        item: r.item,
+        qty: r.qty,
+        unit: r.unit,
+        amount_inr: r.lineTotal,
+      }));
+      const customer = customerId ? customersRef.current.find((c) => c.id === customerId) : null;
+
+      if (mode === 'credit' && customer) {
+        return {
+          action_index: 0,
+          intent: 'khata_credit',
+          idempotency_key: generateKey(),
+          customer_id: customer.id,
+          customer_name: customer.name,
+          customer_name_ta: customer.name_ta,
+          customer_area: customer.area,
+          items: ledgerItems,
+          amount_inr: totalAmount,
+          payment_mode: 'credit',
+          confidence: 1,
+          low_confidence: false,
+          requires_confirmation: true,
+          summary_en: `${customer.name} Rs ${formatInr(totalAmount)} credit`,
+          summary_ta: `${customer.name_ta} ₹${formatInr(totalAmount)} கடன்`,
+        };
+      }
+
+      if (mode === 'credit' && newCustName) {
+        return {
+          action_index: 0,
+          intent: 'khata_credit',
+          idempotency_key: generateKey(),
+          customer_id: null,
+          customer_name: newCustName,
+          customer_name_ta: newCustName,
+          customer_area: 'Local',
+          is_new_customer: true,
+          items: ledgerItems,
+          amount_inr: totalAmount,
+          payment_mode: 'credit',
+          confidence: 1,
+          low_confidence: false,
+          requires_confirmation: true,
+          summary_en: `New customer ${newCustName} Rs ${formatInr(totalAmount)} credit`,
+          summary_ta: `புதிய வாடிக்கையாளர் ${newCustName} ₹${formatInr(totalAmount)} கடன்`,
+        };
+      }
+
+      return {
+        action_index: 0,
+        intent: 'general_sale',
+        idempotency_key: generateKey(),
+        items: ledgerItems,
+        amount_inr: totalAmount,
+        payment_mode: mode === 'upi' ? 'upi' : 'cash',
+        confidence: 1,
+        low_confidence: false,
+        requires_confirmation: true,
+        summary_en: `Bill Rs ${formatInr(totalAmount)} (${mode.toUpperCase()})`,
+        summary_ta: `பில் ₹${formatInr(totalAmount)}`,
+      };
+    },
+    []
   );
 
   const saveLiveBill = useCallback(
@@ -366,67 +495,10 @@ export function App() {
         return;
       }
 
-      const totalAmount = rowsToSave.reduce((sum, r) => sum + r.lineTotal, 0);
-      const ledgerItems: LedgerItem[] = rowsToSave.map((r) => ({
-        item: r.item,
-        qty: r.qty,
-        unit: r.unit,
-        amount_inr: r.lineTotal,
-      }));
-
+      const action = buildBillConfirmAction(rowsToSave, mode, customerId, newCustName);
+      if (!action) return;
+      const totalAmount = action.amount_inr || 0;
       const customer = customerId ? customers.find((c) => c.id === customerId) : null;
-
-      const action: ResolvedAction =
-        mode === 'credit' && customer
-          ? {
-              action_index: 0,
-              intent: 'khata_credit',
-              idempotency_key: generateKey(),
-              customer_id: customer.id,
-              customer_name: customer.name,
-              customer_name_ta: customer.name_ta,
-              customer_area: customer.area,
-              items: ledgerItems,
-              amount_inr: totalAmount,
-              payment_mode: 'credit',
-              confidence: 1,
-              low_confidence: false,
-              requires_confirmation: true,
-              summary_en: `${customer.name} Rs ${formatInr(totalAmount)} credit`,
-              summary_ta: `${customer.name_ta} ₹${formatInr(totalAmount)} கடன்`,
-            }
-          : mode === 'credit' && newCustName
-            ? {
-                action_index: 0,
-                intent: 'khata_credit',
-                idempotency_key: generateKey(),
-                customer_id: null,
-                customer_name: newCustName,
-                customer_name_ta: newCustName,
-                customer_area: 'Local',
-                is_new_customer: true,
-                items: ledgerItems,
-                amount_inr: totalAmount,
-                payment_mode: 'credit',
-                confidence: 1,
-                low_confidence: false,
-                requires_confirmation: true,
-                summary_en: `New customer ${newCustName} Rs ${formatInr(totalAmount)} credit`,
-                summary_ta: `புதிய வாடிக்கையாளர் ${newCustName} ₹${formatInr(totalAmount)} கடன்`,
-              }
-            : {
-                action_index: 0,
-                intent: 'general_sale',
-                idempotency_key: generateKey(),
-                items: ledgerItems,
-                amount_inr: totalAmount,
-                payment_mode: mode === 'upi' ? 'upi' : 'cash',
-                confidence: 1,
-                low_confidence: false,
-                requires_confirmation: true,
-                summary_en: `Bill Rs ${formatInr(totalAmount)} (${mode.toUpperCase()})`,
-                summary_ta: `பில் ₹${formatInr(totalAmount)}`,
-              };
 
       setSavingBill(true);
       try {
@@ -441,6 +513,7 @@ export function App() {
         setLiveBillNewCustomerName(null);
         setPendingClarification(null);
         voice.setTapeWords([]);
+        liveTalk.setTapeWords([]);
 
         const customerDisplay = customer
           ? `${customer.name_ta} (${customer.name})`
@@ -472,6 +545,7 @@ export function App() {
       }
     },
     [
+      buildBillConfirmAction,
       customers,
       deliverShortReply,
       liveBillCustomerId,
@@ -515,6 +589,7 @@ export function App() {
         setLiveBillCustomerId(null);
         setLiveBillNewCustomerName(null);
         voice.setTapeWords([]);
+        liveTalk.setTapeWords([]);
         showSavedToast(detail, !wasUndo && firstAction.intent !== 'add_customer');
         await loadAll();
 
@@ -532,8 +607,198 @@ export function App() {
         setSubmittingConfirm(false);
       }
     },
-    [deliverShortReply, loadAll, showSavedToast, voice]
+    [deliverShortReply, liveTalk, loadAll, showSavedToast, voice]
   );
+
+  executeConfirmedRef.current = executeConfirmedActions;
+
+  handleLiveActionRef.current = (payload: LiveTalkActionPayload) => {
+    if (payload.action === 'add_items') {
+      const ledgerItems: LedgerItem[] = payload.items.map((it) => ({
+        item: it.canonical_item,
+        qty: it.quantity,
+        unit: it.unit,
+      }));
+      const addedRows = buildBillRowsFromItems(ledgerItems);
+      if (addedRows.length > 0) {
+        setLiveBillRows((prev) => [...prev, ...addedRows]);
+      }
+      if (
+        payload.payment_type === 'cash' ||
+        payload.payment_type === 'upi' ||
+        payload.payment_type === 'credit'
+      ) {
+        setLiveBillPaymentMode(payload.payment_type);
+      }
+      if (payload.customer_name) {
+        const lower = payload.customer_name.toLowerCase();
+        const matches = customersRef.current.filter(
+          (c) =>
+            c.name.toLowerCase() === lower ||
+            c.name_ta === payload.customer_name ||
+            c.aliases.some((a) => a.toLowerCase() === lower)
+        );
+        if (matches.length === 1) {
+          setLiveBillCustomerId(matches[0].id);
+          setLiveBillNewCustomerName(null);
+          setLiveBillPaymentMode('credit');
+        }
+      }
+      return;
+    }
+
+    if (payload.action === 'cancel_items') {
+      setLiveBillRows((prev) =>
+        applyCancellationsToBillRows(
+          prev,
+          payload.cancellations,
+          priceListRef.current,
+          lexiconRef.current
+        )
+      );
+      return;
+    }
+
+    if (payload.action === 'disambiguate_customer') {
+      const cands = payload.candidates;
+      if (cands.length === 0) return;
+      const streetsTa = cands.map((c) => c.area).join(' / ');
+      const streetsEn = cands.map((c) => c.area).join(' or ');
+      setPendingClarification({
+        action_index: 0,
+        reason: 'disambiguate_customer',
+        draft: {
+          intent: 'khata_credit',
+          customer_name: cands[0].name,
+          items: [],
+        },
+        remaining_drafts: [],
+        resolved_actions: [],
+        candidates: cands,
+        question_ta: `${cands[0].name_ta} பெயரில் ${cands.length} பேர் உள்ளனர் — எந்த தெரு (${streetsTa})?`,
+        question_en: `Two customers named ${cands[0].name} — which street: ${streetsEn}?`,
+        quick_replies: cands.map((c) => ({
+          label: `${c.name} — ${c.area} • Due ₹${formatInr(c.balance_inr)}`,
+          value: `#${c.id}`,
+        })),
+      });
+      return;
+    }
+
+    if (payload.action === 'select_customer') {
+      setPendingClarification(null);
+      if (payload.intent === 'balance_query') {
+        const bal = payload.balance_inr ?? payload.customer.balance_inr;
+        showAssistantReply({
+          ta:
+            payload.message_ta ||
+            `${payload.customer.name_ta} (${payload.customer.area}) பாக்கி ₹${formatInr(bal)}`,
+          en:
+            payload.message_en ||
+            `${payload.customer.name} (${payload.customer.area}) balance Rs ${formatInr(bal)}`,
+        });
+        return;
+      }
+
+      if (payload.intent === 'repayment' && payload.amount_inr && payload.amount_inr > 0) {
+        const amt = payload.amount_inr;
+        const payMode = payload.payment_mode === 'upi' ? 'upi' : 'cash';
+        setConfirmError(null);
+        setConfirmActions([
+          {
+            action_index: 0,
+            intent: 'khata_repayment',
+            idempotency_key: generateKey(),
+            customer_id: payload.customer.id,
+            customer_name: payload.customer.name,
+            customer_name_ta: payload.customer.name_ta,
+            customer_area: payload.customer.area,
+            current_balance_inr: payload.customer.balance_inr,
+            items: [{ item: 'repayment', qty: 1, unit: 'unit' }],
+            amount_inr: amt,
+            payment_mode: payMode,
+            confidence: 1,
+            low_confidence: false,
+            requires_confirmation: true,
+            summary_en: `${payload.customer.name} (${payload.customer.area}), Rs ${formatInr(amt)} repayment`,
+            summary_ta: `${payload.customer.name_ta} (${payload.customer.area}), ₹${formatInr(amt)} திருப்பிச் செலுத்தல்`,
+          },
+        ]);
+        return;
+      }
+
+      setLiveBillCustomerId(payload.customer.id);
+      setLiveBillNewCustomerName(null);
+      setLiveBillPaymentMode('credit');
+      return;
+    }
+
+    if (payload.action === 'add_customer') {
+      if (payload.standalone && liveBillRowsRef.current.length === 0) {
+        setConfirmError(null);
+        setConfirmActions([
+          {
+            action_index: 0,
+            intent: 'add_customer',
+            idempotency_key: generateKey(),
+            customer_id: null,
+            customer_name: payload.customer_name,
+            customer_name_ta: payload.customer_name,
+            customer_area: payload.area || 'Local',
+            is_new_customer: true,
+            items: [],
+            confidence: 1,
+            low_confidence: false,
+            requires_confirmation: true,
+            summary_en: `Add new customer: ${payload.customer_name}`,
+            summary_ta: `புதிய வாடிக்கையாளர் சேர்: ${payload.customer_name}`,
+          },
+        ]);
+      } else {
+        setLiveBillNewCustomerName(payload.customer_name);
+        setLiveBillCustomerId(null);
+        setLiveBillPaymentMode('credit');
+      }
+      return;
+    }
+
+    if (payload.action === 'request_save') {
+      const rows = liveBillRowsRef.current;
+      if (rows.length === 0) return;
+      const mode: PaymentMode =
+        payload.payment_type === 'cash' ||
+        payload.payment_type === 'upi' ||
+        payload.payment_type === 'credit'
+          ? payload.payment_type
+          : liveBillPaymentModeRef.current;
+      if (mode !== liveBillPaymentModeRef.current) {
+        setLiveBillPaymentMode(mode);
+      }
+      const action = buildBillConfirmAction(
+        rows,
+        mode,
+        liveBillCustomerIdRef.current,
+        liveBillNewCustomerNameRef.current
+      );
+      if (action) {
+        setConfirmError(null);
+        setConfirmActions([action]);
+      }
+      return;
+    }
+
+    if (payload.action === 'confirm_save') {
+      if (confirmActionsRef.current.length > 0) {
+        void executeConfirmedRef.current(confirmActionsRef.current);
+      }
+      return;
+    }
+
+    if (payload.action === 'cancel_save') {
+      setConfirmActions([]);
+      setConfirmError(null);
+    }
+  };
 
   const submitCommandText = useCallback(
     async (rawText: string, sttConfidence?: number, audio?: AudioCapturePayload) => {
@@ -862,8 +1127,54 @@ export function App() {
     })();
   };
 
+  const getPriceItemsSetup = useCallback((): LivePriceItemSetup[] => {
+    return Object.entries(priceList).map(([canonical, info]) => ({
+      canonical,
+      tamil: info.tamil,
+      unit: info.unit,
+      price_inr: info.unitPrice,
+    }));
+  }, [priceList]);
+
+  const handleToggleLiveTalk = () => {
+    if (liveTalkEnabled) {
+      liveTalk.endSession();
+      setLiveTalkEnabled(false);
+      setLiveTalkNotice(null);
+      return;
+    }
+    if (meta && !meta.gemini_configured) {
+      setLiveTalkEnabled(false);
+      setLiveTalkNotice(LIVE_UNAVAILABLE_MESSAGE);
+      return;
+    }
+    if (voice.conversationActive) {
+      voice.endConversation();
+    }
+    setLiveTalkNotice(null);
+    setLiveTalkEnabled(true);
+  };
+
+  const handleStartVoice = () => {
+    if (liveTalkEnabled) {
+      if (meta && !meta.gemini_configured) {
+        handleLiveUnavailable(LIVE_UNAVAILABLE_MESSAGE);
+        return;
+      }
+      setLiveTalkNotice(null);
+      void liveTalk.startSession(getPriceItemsSetup(), confirmActions.length > 0);
+      return;
+    }
+    voice.startConversation();
+  };
+
   const handlePillCancel = () => {
-    voice.discardUtterance();
+    if (liveTalkEnabled) {
+      liveTalk.endSession();
+      liveTalk.setTapeWords([]);
+    } else {
+      voice.discardUtterance();
+    }
     setLiveBillRows([]);
     setLiveBillCustomerId(null);
     setLiveBillNewCustomerName(null);
@@ -873,6 +1184,22 @@ export function App() {
   };
 
   const handleEndConversation = () => {
+    if (liveTalkEnabled) {
+      liveTalk.endSession();
+      if (liveBillRows.length > 0 && confirmActions.length === 0) {
+        const action = buildBillConfirmAction(
+          liveBillRows,
+          liveBillPaymentMode,
+          liveBillCustomerId,
+          liveBillNewCustomerName
+        );
+        if (action) {
+          setConfirmError(null);
+          setConfirmActions([action]);
+        }
+      }
+      return;
+    }
     void (async () => {
       const captured = await voice.endConversationWithAudio();
       if (captured && (captured.text || captured.audio)) {
@@ -882,6 +1209,25 @@ export function App() {
   };
 
   const handlePillConfirmNow = () => {
+    if (liveTalkEnabled) {
+      if (confirmActions.length > 0) {
+        void executeConfirmedActions(confirmActions);
+        return;
+      }
+      if (liveBillRows.length > 0) {
+        const action = buildBillConfirmAction(
+          liveBillRows,
+          liveBillPaymentMode,
+          liveBillCustomerId,
+          liveBillNewCustomerName
+        );
+        if (action) {
+          setConfirmError(null);
+          setConfirmActions([action]);
+        }
+      }
+      return;
+    }
     void (async () => {
       const flushed = await voice.flushCurrentUtteranceWithAudio();
       if (flushed) {
@@ -992,6 +1338,12 @@ export function App() {
   const showBasicModeNote =
     Boolean(basicModeNotice) || Boolean(meta && !meta.gemini_configured);
 
+  const activeVoiceConversation = liveTalkEnabled ? liveTalk.conversationActive : voice.conversationActive;
+  const activeVoiceState = liveTalkEnabled ? liveTalk.state : voice.state;
+  const activeTapeWords = liveTalkEnabled ? liveTalk.tapeWords : voice.tapeWords;
+  const activeWaveformBars = liveTalkEnabled ? liveTalk.waveformBars : voice.waveformBars;
+  const activeSpeechError = liveTalkEnabled ? liveTalk.speechError : voice.speechError;
+
   return (
     <div className="min-h-[100dvh] flex flex-col khata-paper text-[#1C1917] overflow-x-hidden">
       {/* Minimal Clean Top Bar — No badge rows, no AI labels, no marketing copy */}
@@ -1026,7 +1378,7 @@ export function App() {
       {/* Main Content */}
       <main
         className={`flex-1 mx-auto w-full max-w-5xl px-4 py-4 ${
-          voice.state === 'listening' ? 'pb-44' : 'pb-28'
+          activeVoiceState === 'listening' ? 'pb-44' : 'pb-28'
         }`}
       >
         {activeTab === 'home' && (
@@ -1126,24 +1478,85 @@ export function App() {
                 <ClarificationCard
                   pending={pendingClarification}
                   disabled={parsing}
-                  onQuickReply={(val) => void submitCommandText(val)}
+                  onQuickReply={(val) => {
+                    if (
+                      liveTalk.conversationActive &&
+                      pendingClarification.reason === 'disambiguate_customer'
+                    ) {
+                      const hashMatch = val.match(/#(\d+)/);
+                      const chosen = hashMatch
+                        ? pendingClarification.candidates?.find((c) => c.id === Number(hashMatch[1]))
+                        : undefined;
+                      if (chosen) {
+                        setLiveBillCustomerId(chosen.id);
+                        setLiveBillNewCustomerName(null);
+                        setLiveBillPaymentMode('credit');
+                        setPendingClarification(null);
+                        liveTalk.sendText(`${chosen.name} ${chosen.area}`);
+                        return;
+                      }
+                    }
+                    void submitCommandText(val);
+                  }}
                   onDismiss={() => setPendingClarification(null)}
                 />
               )}
 
+              {/* Optional Live Talk Toggle (OFF by default; tap-to-record remains default) */}
+              <div className="khata-card rounded-2xl px-4 py-3 space-y-1.5">
+                <div className="flex items-center justify-between gap-3">
+                  <span
+                    id="live-talk-label"
+                    className="text-[15px] font-extrabold text-[#1C1917] leading-snug"
+                  >
+                    பேசிக்கொண்டே இருங்கள் · Live talk
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={liveTalkEnabled}
+                    aria-labelledby="live-talk-label"
+                    data-testid="live-talk-toggle"
+                    onClick={handleToggleLiveTalk}
+                    className={`relative inline-flex h-8 w-14 shrink-0 cursor-pointer items-center rounded-full border-2 transition-colors ${
+                      liveTalkEnabled
+                        ? 'border-[#14532D] bg-[#15803D]'
+                        : 'border-[#C7B797] bg-[#EDE3CC]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-6 w-6 transform rounded-full bg-[#FFFDF5] border border-[#1C1917]/20 transition-transform ${
+                        liveTalkEnabled ? 'translate-x-6' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+                {liveTalkNotice && (
+                  <p
+                    data-testid="live-talk-notice"
+                    role="status"
+                    className="text-[13px] font-bold text-[#991B1B]"
+                  >
+                    {liveTalkNotice}
+                  </p>
+                )}
+              </div>
+
               {/* THE "BILL TAPE" VOICE VISUAL & LIVE CONVERSATION CONTROLS */}
               <BillTapeVoice
-                conversationActive={voice.conversationActive}
-                state={voice.state}
-                tapeWords={voice.tapeWords}
-                waveformBars={voice.waveformBars}
+                conversationActive={activeVoiceConversation}
+                state={activeVoiceState}
+                tapeWords={activeTapeWords}
+                waveformBars={activeWaveformBars}
                 micSupported={voice.micSupported}
                 disabledReason={voice.disabledReason}
-                speechError={voice.speechError}
+                speechError={activeSpeechError}
                 hasDraftToSave={liveBillRows.length > 0 || confirmActions.length > 0}
-                onStartConversation={voice.startConversation}
+                onStartConversation={handleStartVoice}
                 onEndConversation={handleEndConversation}
-                onInterruptAndListen={voice.interruptAndListen}
+                onInterruptAndListen={
+                  liveTalkEnabled ? liveTalk.interruptAndListen : voice.interruptAndListen
+                }
                 onCancelUtterance={handlePillCancel}
                 onConfirmNow={handlePillConfirmNow}
               />
