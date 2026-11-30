@@ -28,6 +28,7 @@ import {
   loadStoredLexicon,
   loadStoredPriceList,
   normalizeTranscriptWithLexicon,
+  resolvePriceEntry,
   saveStoredLexicon,
   saveStoredPriceList,
   SETTINGS_STORAGE_KEY,
@@ -36,7 +37,6 @@ import { type SpeechLang, useLiveVoiceConversation } from './hooks/useSpeech';
 import type {
   ApiMeta,
   CustomerWithBalance,
-  DashboardSummary,
   LedgerEntryRecord,
   LedgerItem,
   LiveBillRow,
@@ -45,6 +45,7 @@ import type {
   PriceListMap,
   ResolvedAction,
   TamilShopLexicon,
+  VoiceParsedCancellation,
 } from './types';
 
 declare global {
@@ -60,6 +61,62 @@ const DEMO_FOUR_ITEM_SENTENCE =
 
 function formatInr(amount: number): string {
   return new Intl.NumberFormat('en-IN', { maximumFractionDigits: 0 }).format(Math.round(amount));
+}
+
+function getDateKey(iso: string, timezone: string): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date(iso));
+  } catch {
+    return iso.slice(0, 10);
+  }
+}
+
+function applyCancellationsToBillRows(
+  rows: LiveBillRow[],
+  cancellations: VoiceParsedCancellation[],
+  priceList: PriceListMap,
+  lexicon: TamilShopLexicon
+): LiveBillRow[] {
+  if (!cancellations || cancellations.length === 0 || rows.length === 0) return rows;
+  const next = rows.map((r) => ({ ...r }));
+
+  for (const cancel of cancellations) {
+    const targetCanonical = resolvePriceEntry(cancel.canonical_item, priceList, lexicon).canonical.toLowerCase();
+    if (cancel.cancel_all || !cancel.quantity_to_remove) {
+      for (let i = next.length - 1; i >= 0; i--) {
+        const rowCanonical = resolvePriceEntry(next[i].item, priceList, lexicon).canonical.toLowerCase();
+        if (rowCanonical === targetCanonical || next[i].item.toLowerCase() === cancel.canonical_item.toLowerCase()) {
+          next.splice(i, 1);
+        }
+      }
+      continue;
+    }
+
+    let remaining = cancel.quantity_to_remove;
+    for (let i = next.length - 1; i >= 0 && remaining > 0; i--) {
+      const rowCanonical = resolvePriceEntry(next[i].item, priceList, lexicon).canonical.toLowerCase();
+      if (rowCanonical !== targetCanonical && next[i].item.toLowerCase() !== cancel.canonical_item.toLowerCase()) {
+        continue;
+      }
+      if (next[i].qty <= remaining + 1e-6) {
+        remaining -= next[i].qty;
+        next.splice(i, 1);
+      } else {
+        const updatedQty = Math.round((next[i].qty - remaining) * 1000) / 1000;
+        const priced = calculateRowPrice(next[i].item, updatedQty, next[i].unit, priceList, lexicon);
+        next[i].qty = updatedQty;
+        next[i].unitPrice = priced.unitPrice;
+        next[i].lineTotal = priced.lineTotal;
+        remaining = 0;
+      }
+    }
+  }
+  return next;
 }
 
 function generateKey(): string {
@@ -117,10 +174,10 @@ export function App() {
   );
 
   const [meta, setMeta] = useState<ApiMeta | null>(null);
-  const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [customers, setCustomers] = useState<CustomerWithBalance[]>([]);
   const [entries, setEntries] = useState<LedgerEntryRecord[]>([]);
   const [salesFilter, setSalesFilter] = useState<'all' | 'cash' | 'upi'>('all');
+  const [basicModeNotice, setBasicModeNotice] = useState<string | null>(null);
 
   const [loadingData, setLoadingData] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -133,6 +190,7 @@ export function App() {
     en: string;
     whatsappUrl?: string | null;
   } | null>(null);
+  const replyTimerRef = useRef<number | null>(null);
 
   // Live Bill draft built incrementally as the user speaks
   const [liveBillRows, setLiveBillRows] = useState<LiveBillRow[]>([]);
@@ -161,6 +219,26 @@ export function App() {
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('demo') === '1';
 
+  const showAssistantReply = useCallback(
+    (
+      reply: { ta: string; en: string; whatsappUrl?: string | null } | null,
+      autoDismissMs?: number
+    ) => {
+      if (replyTimerRef.current !== null) {
+        window.clearTimeout(replyTimerRef.current);
+        replyTimerRef.current = null;
+      }
+      setAssistantReply(reply);
+      if (reply && autoDismissMs && autoDismissMs > 0) {
+        replyTimerRef.current = window.setTimeout(() => {
+          setAssistantReply(null);
+          replyTimerRef.current = null;
+        }, autoDismissMs);
+      }
+    },
+    []
+  );
+
   const showSavedToast = useCallback((detail: string, canUndo = true) => {
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
@@ -174,14 +252,12 @@ export function App() {
   const loadAll = useCallback(async () => {
     try {
       setLoadError(null);
-      const [metaData, dashData, custData, entryData] = await Promise.all([
+      const [metaData, custData, entryData] = await Promise.all([
         api.getMeta(),
-        api.getDashboard(),
         api.getCustomers(),
-        api.getEntries(undefined, 80),
+        api.getEntries(undefined, 200),
       ]);
       setMeta(metaData);
-      setSummary(dashData);
       setCustomers(custData.customers);
       setEntries(entryData.entries);
     } catch (err) {
@@ -205,6 +281,10 @@ export function App() {
           // Safe fallback to bundled DEFAULT_LEXICON
         });
     }
+    return () => {
+      if (replyTimerRef.current !== null) window.clearTimeout(replyTimerRef.current);
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    };
   }, [loadAll]);
 
   const handleLangChange = (nextLang: SpeechLang) => {
@@ -227,17 +307,17 @@ export function App() {
     saveStoredLexicon(next);
   };
 
-  // Convert parsed LedgerItem[] into LiveBillRow[] using editable price list
+  // Convert parsed LedgerItem[] into LiveBillRow[] strictly using editable price list (unitPrice * qty)
   const buildBillRowsFromItems = useCallback(
-    (items: LedgerItem[], explicitAmountInr?: number | null): LiveBillRow[] => {
+    (items: LedgerItem[]): LiveBillRow[] => {
       const validItems = items.filter((it) => it.item && it.item !== 'groceries');
       if (validItems.length === 0) return [];
 
-      const computed = validItems.map((it) => {
-        const priced = calculateRowPrice(it.item, it.qty, it.unit, priceList);
+      return validItems.map((it) => {
+        const priced = calculateRowPrice(it.item, it.qty, it.unit, priceList, lexicon);
         return {
           id: generateKey(),
-          item: it.item,
+          item: resolvePriceEntry(it.item, priceList, lexicon).canonical,
           tamilLabel: getTamilItemLabel(it.item, lexicon, priceList),
           qty: it.qty,
           unit: it.unit,
@@ -245,13 +325,6 @@ export function App() {
           lineTotal: priced.lineTotal,
         };
       });
-
-      // If single item and user explicitly spoke a rupee amount, honour exact spoken rupee total
-      if (computed.length === 1 && typeof explicitAmountInr === 'number' && explicitAmountInr > 0) {
-        computed[0].lineTotal = explicitAmountInr;
-      }
-
-      return computed;
     },
     [lexicon, priceList]
   );
@@ -270,11 +343,11 @@ export function App() {
   });
 
   const deliverShortReply = useCallback(
-    async (ta: string, en: string, whatsappUrl?: string | null) => {
-      setAssistantReply({ ta, en, whatsappUrl: whatsappUrl ?? null });
+    async (ta: string, en: string, whatsappUrl?: string | null, autoDismissMs?: number) => {
+      showAssistantReply({ ta, en, whatsappUrl: whatsappUrl ?? null }, autoDismissMs);
       await voice.speakAndResume(ta, en);
     },
-    [voice]
+    [showAssistantReply, voice]
   );
 
   const saveLiveBill = useCallback(
@@ -458,7 +531,7 @@ export function App() {
           setInputText('');
           setLiveBillRows([]);
           voice.setTapeWords([]);
-          await deliverShortReply('பில் நீக்கப்பட்டது.', 'Bill discarded.');
+          await deliverShortReply('பில் நீக்கப்பட்டது.', 'Bill discarded.', null, 3000);
           return;
         }
         if (/^(கேஷ்|ரொக்கம்|cash|rokkam)$/i.test(lower)) {
@@ -473,18 +546,21 @@ export function App() {
           await saveLiveBill(liveBillRows, 'upi', null);
           return;
         }
-        // Check if user said a customer's name for credit (e.g. "முருகன் கடன்" or "செல்வி")
-        const matchedCust = customers.find(
+        // Check if user said a single unambiguous customer's name for credit
+        const matchingCustomers = customers.filter(
           (c) =>
             trimmed.includes(c.name_ta) ||
             lower.includes(c.name.toLowerCase()) ||
             c.aliases.some((a) => lower.includes(a.toLowerCase()))
         );
-        if (matchedCust && (/கடன்|பாக்கி|credit|khata/i.test(trimmed) || liveBillPaymentMode === 'credit')) {
+        if (
+          matchingCustomers.length === 1 &&
+          (/கடன்|பாக்கி|credit|khata/i.test(trimmed) || liveBillPaymentMode === 'credit')
+        ) {
           setInputText('');
           setLiveBillPaymentMode('credit');
-          setLiveBillCustomerId(matchedCust.id);
-          await saveLiveBill(liveBillRows, 'credit', matchedCust.id);
+          setLiveBillCustomerId(matchingCustomers[0].id);
+          await saveLiveBill(liveBillRows, 'credit', matchingCustomers[0].id);
           return;
         }
       }
@@ -502,7 +578,56 @@ export function App() {
         );
         setInputText('');
 
-        // Check if parsed output contains multi-item groceries (even when amount/payment is pending!)
+        if (parsed.notice) {
+          setBasicModeNotice(parsed.notice);
+        } else if (parsed.parser_mode === 'gemini') {
+          setBasicModeNotice(null);
+        }
+
+        // Apply any mid-sentence / follow-up cancellations to existing live bill rows
+        const updatedExistingRows =
+          parsed.cancellations && parsed.cancellations.length > 0
+            ? applyCancellationsToBillRows(liveBillRows, parsed.cancellations, priceList, lexicon)
+            : liveBillRows;
+        if (parsed.cancellations && parsed.cancellations.length > 0) {
+          setLiveBillRows(updatedExistingRows);
+        }
+
+        // Handle customer disambiguation completion when Live Bill already holds the ordered items
+        if (
+          pendingClarification?.reason === 'disambiguate_customer' &&
+          updatedExistingRows.length > 0 &&
+          ((parsed.status === 'ready' && parsed.actions[0]?.customer_id) ||
+            (parsed.status === 'needs_clarification' && parsed.pending?.reason === 'missing_amount'))
+        ) {
+          const hashMatch = trimmed.match(/#(\d+)/);
+          const candidateByHash = hashMatch
+            ? pendingClarification.candidates?.find((c) => c.id === Number(hashMatch[1]))
+            : undefined;
+          const candidateByArea = pendingClarification.candidates?.find((c) =>
+            c.area.toLowerCase().includes(trimmed.toLowerCase())
+          );
+          const chosenCust =
+            candidateByHash ||
+            candidateByArea ||
+            (parsed.actions[0]?.customer_id
+              ? pendingClarification.candidates?.find((c) => c.id === parsed.actions[0].customer_id)
+              : undefined);
+
+          if (chosenCust) {
+            setLiveBillCustomerId(chosenCust.id);
+            setLiveBillPaymentMode('credit');
+            setPendingClarification(null);
+            const runningTotal = updatedExistingRows.reduce((s, r) => s + r.lineTotal, 0);
+            await deliverShortReply(
+              `${chosenCust.name_ta} (${chosenCust.area}) — ₹${formatInr(runningTotal)} கடன். சேமிக்கவா?`,
+              `${chosenCust.name} (${chosenCust.area}) — Rs ${formatInr(runningTotal)} credit. Save?`
+            );
+            return;
+          }
+        }
+
+        // Check if parsed output contains grocery items (even when amount/payment/customer is pending)
         const draftItems: LedgerItem[] =
           parsed.pending?.draft?.items && parsed.pending.draft.items.length > 0
             ? parsed.pending.draft.items
@@ -512,19 +637,18 @@ export function App() {
 
         const realGroceryItems = draftItems.filter((it) => it.item !== 'groceries');
 
-        // Build / append to Live Bill when item list is understood (e.g. the 4-item Tamil sentence!)
+        // Build / append to Live Bill when item list is understood (price = Price List unitPrice * qty)
         if (
+          !pendingClarification &&
           realGroceryItems.length > 0 &&
           (parsed.status === 'needs_clarification' ||
             (parsed.status === 'ready' && parsed.actions.length === 1 && parsed.actions[0].intent === 'general_sale'))
         ) {
-          const explicitAmt =
-            parsed.actions[0]?.amount_inr ?? parsed.pending?.draft?.amount_inr ?? null;
-          const newRows = buildBillRowsFromItems(realGroceryItems, explicitAmt);
+          const newRows = buildBillRowsFromItems(realGroceryItems);
 
           if (newRows.length > 0) {
             voice.markTapeDetached();
-            const mergedRows = [...liveBillRows, ...newRows];
+            const mergedRows = [...updatedExistingRows, ...newRows];
             setLiveBillRows(mergedRows);
 
             const modeFromParse =
@@ -536,10 +660,21 @@ export function App() {
               setLiveBillCustomerId(parsed.actions[0].customer_id);
             }
 
+            // Preserve customer disambiguation / missing customer clarification card even when items exist
+            if (
+              parsed.status === 'needs_clarification' &&
+              parsed.pending &&
+              (parsed.pending.reason === 'disambiguate_customer' ||
+                parsed.pending.reason === 'missing_customer')
+            ) {
+              setPendingClarification(parsed.pending);
+              await deliverShortReply(parsed.pending.question_ta, parsed.pending.question_en);
+              return;
+            }
+
             setPendingClarification(null);
             const runningTotal = mergedRows.reduce((s, r) => s + r.lineTotal, 0);
 
-            // Short Tamil reply under 15 words asking ONE follow-up
             const replyTa = modeFromParse
               ? `${mergedRows.length} பொருட்கள், ₹${formatInr(runningTotal)}. சேமிக்கவா?`
               : `${mergedRows.length} பொருட்கள், மொத்தம் ₹${formatInr(runningTotal)}. கேஷா, கடனா?`;
@@ -571,7 +706,8 @@ export function App() {
             (a) => a.intent === 'whatsapp_reminder' && a.read_only_result
           );
           const waUrl = reminderAction?.read_only_result?.whatsapp_url ?? null;
-          await deliverShortReply(parsed.message_ta, parsed.message_en, waUrl);
+          const isPureCancel = Boolean(parsed.cancellations && parsed.cancellations.length > 0 && parsed.actions.length === 0);
+          await deliverShortReply(parsed.message_ta, parsed.message_en, waUrl, isPureCancel ? 3000 : undefined);
           return;
         }
 
@@ -600,6 +736,7 @@ export function App() {
       liveBillPaymentMode,
       liveBillRows,
       pendingClarification,
+      priceList,
       saveLiveBill,
       voice,
     ]
@@ -635,7 +772,7 @@ export function App() {
     setLiveBillRows([]);
     setPendingClarification(null);
     setConfirmActions([]);
-    setAssistantReply({ ta: 'நீக்கப்பட்டது.', en: 'Discarded.' });
+    showAssistantReply({ ta: 'நீக்கப்பட்டது.', en: 'Discarded.' }, 3000);
   };
 
   const handlePillConfirmNow = () => {
@@ -661,7 +798,7 @@ export function App() {
         const nextTotal =
           patch.lineTotal !== undefined
             ? patch.lineTotal
-            : calculateRowPrice(row.item, nextQty, row.unit, priceList).lineTotal;
+            : calculateRowPrice(row.item, nextQty, row.unit, priceList, lexicon).lineTotal;
         return { ...row, qty: nextQty, lineTotal: nextTotal };
       })
     );
@@ -719,6 +856,34 @@ export function App() {
 
   const timezone = meta?.timezone || 'Asia/Kolkata';
 
+  // Compute Home totals directly from the same entries & customers rendered in Sales and Khata tabs
+  const todayKey = getDateKey(new Date().toISOString(), timezone);
+  const todaySalesInr = entries.reduce((sum, e) => {
+    if (
+      e.ledger === 'general' &&
+      e.entry_type === 'sale' &&
+      !e.is_reversed &&
+      getDateKey(e.created_at, timezone) === todayKey
+    ) {
+      return sum + e.amount_inr;
+    }
+    return sum;
+  }, 0);
+  const todayCreditGivenInr = entries.reduce((sum, e) => {
+    if (
+      e.ledger === 'khata' &&
+      e.entry_type === 'credit' &&
+      !e.is_reversed &&
+      getDateKey(e.created_at, timezone) === todayKey
+    ) {
+      return sum + e.amount_inr;
+    }
+    return sum;
+  }, 0);
+  const totalDuesInr = customers.reduce((sum, c) => sum + c.balance_inr, 0);
+  const showBasicModeNote =
+    Boolean(basicModeNotice) || Boolean(meta && !meta.gemini_configured);
+
   return (
     <div className="min-h-[100dvh] flex flex-col khata-paper text-[#1C1917] overflow-x-hidden">
       {/* Minimal Clean Top Bar — No badge rows, no AI labels, no marketing copy */}
@@ -751,41 +916,55 @@ export function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 mx-auto w-full max-w-5xl px-4 py-4 pb-28">
+      <main
+        className={`flex-1 mx-auto w-full max-w-5xl px-4 py-4 ${
+          voice.state === 'listening' ? 'pb-44' : 'pb-28'
+        }`}
+      >
         {activeTab === 'home' && (
           <div className="space-y-4 lg:grid lg:grid-cols-12 lg:gap-6 lg:space-y-0 lg:items-start">
             {/* Primary Column: Today's Khata Totals + Live Voice Conversation + Bill Tape + Typed Backup */}
             <div className="space-y-4 lg:col-span-7">
-              {/* Today's Total Sales & Total Credit Given */}
+              {/* Today's Sales (from Sales tab) & Credit Given (from Khata tab) + Separate Total Dues Line */}
               <section
                 aria-label="Today's Totals"
                 data-testid="summary-grid"
-                className="khata-card rounded-2xl grid grid-cols-2 divide-x divide-[#DFD3B8]"
+                className="khata-card rounded-2xl overflow-hidden"
               >
-                <div className="p-3.5 sm:p-4">
-                  <div className="text-[14px] font-extrabold text-[#1C1917]">இன்றைய விற்பனை</div>
-                  <div className="text-[11px] font-semibold text-[#574C3F]">Today&apos;s Sales</div>
-                  <div
-                    data-testid="card-total-sales"
-                    className="mt-1 font-slab tabular-nums text-[28px] sm:text-[32px] font-bold text-[#15803D] leading-none"
-                  >
-                    {loadingData ? '—' : `₹${formatInr(summary?.today_total_sales_inr ?? 0)}`}
+                <div className="grid grid-cols-2 divide-x divide-[#DFD3B8]">
+                  <div className="p-3.5 sm:p-4">
+                    <div className="text-[14px] font-extrabold text-[#1C1917]">இன்றைய விற்பனை</div>
+                    <div className="text-[11px] font-semibold text-[#574C3F]">Today&apos;s Sales</div>
+                    <div
+                      data-testid="card-total-sales"
+                      className="mt-1 font-slab tabular-nums text-[28px] sm:text-[32px] font-bold text-[#15803D] leading-none"
+                    >
+                      {loadingData ? '—' : `₹${formatInr(todaySalesInr)}`}
+                    </div>
+                  </div>
+
+                  <div className="p-3.5 sm:p-4">
+                    <div className="text-[14px] font-extrabold text-[#1C1917]">இன்றைய கடன்</div>
+                    <div className="text-[11px] font-semibold text-[#574C3F]">Credit Given</div>
+                    <div
+                      data-testid="card-credit-given"
+                      className="mt-1 font-slab tabular-nums text-[28px] sm:text-[32px] font-bold text-[#B91C1C] leading-none"
+                    >
+                      {loadingData ? '—' : `₹${formatInr(todayCreditGivenInr)}`}
+                    </div>
                   </div>
                 </div>
 
-                <div className="p-3.5 sm:p-4">
-                  <div className="text-[14px] font-extrabold text-[#1C1917]">இன்றைய கடன்</div>
-                  <div className="text-[11px] font-semibold text-[#574C3F]">
-                    Credit Given · மொத்த பாக்கி{' '}
-                    <span data-testid="card-pending-credit" className="font-slab font-bold text-[#B91C1C]">
-                      ₹{formatInr(summary?.total_pending_credit_inr ?? 0)}
-                    </span>
+                {/* Separate Total Dues Line */}
+                <div className="border-t border-[#DFD3B8] bg-[#FAF5E6] px-3.5 sm:px-4 py-2.5 flex items-baseline justify-between gap-2">
+                  <div className="text-[13px] font-extrabold text-[#574C3F]">
+                    மொத்த பாக்கி · Total dues
                   </div>
                   <div
-                    data-testid="card-credit-given"
-                    className="mt-1 font-slab tabular-nums text-[28px] sm:text-[32px] font-bold text-[#B91C1C] leading-none"
+                    data-testid="card-pending-credit"
+                    className="font-slab tabular-nums text-[22px] font-bold text-[#B91C1C]"
                   >
-                    {loadingData ? '—' : `₹${formatInr(summary?.today_credit_given_inr ?? 0)}`}
+                    {loadingData ? '—' : `₹${formatInr(totalDuesInr)}`}
                   </div>
                 </div>
               </section>
@@ -936,13 +1115,13 @@ export function App() {
                 </div>
               )}
 
-              {/* Quiet unboxed fallback notice when optional Gemini key is not set */}
-              {meta && !meta.gemini_configured && (
+              {/* Quiet fallback note when Gemini is off or fails — never an error */}
+              {showBasicModeNote && (
                 <p
                   data-testid="home-key-status"
                   className="px-1 text-[13px] font-semibold text-[#574C3F]"
                 >
-                  Key not set · உள்ளமைந்த தமிழ் பகுப்பாய்வி செயல்படுகிறது (Built-in Tamil parser)
+                  {basicModeNotice || 'AI parsing off, using basic mode'}
                 </p>
               )}
             </div>

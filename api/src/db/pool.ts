@@ -56,14 +56,21 @@ export async function resolveDatabasePool(config: AppConfig): Promise<{
   }
 
   const pgPool = createPool(config);
-  try {
-    await pgPool.query('SELECT 1');
-    return { pool: pgPool, usingMemory: false };
-  } catch (err) {
-    console.warn(
-      `[db] PostgreSQL unavailable (${err instanceof Error ? err.message : String(err)}) — falling back to in-memory database`
-    );
-    await pgPool.end().catch(() => {});
-    return { pool: createMemoryPool(), usingMemory: true };
+  let lastErr: unknown = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await pgPool.query('SELECT 1');
+      return { pool: pgPool, usingMemory: false };
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 3) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+    }
   }
+  console.warn(
+    `[db] PostgreSQL unavailable (${lastErr instanceof Error ? lastErr.message : String(lastErr)}) — falling back to in-memory database`
+  );
+  await pgPool.end().catch(() => {});
+  return { pool: createMemoryPool(), usingMemory: true };
 }

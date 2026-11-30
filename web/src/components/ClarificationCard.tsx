@@ -49,6 +49,7 @@ export function ClarificationCard({
                 key={cand.id}
                 type="button"
                 disabled={disabled}
+                data-testid={`clarify-candidate-${cand.id}`}
                 onClick={() => onQuickReply(`#${cand.id}`)}
                 className="w-full min-h-[60px] flex items-center justify-between gap-3 rounded-xl border border-[#C7B797] bg-[#FFFDF5] px-4 py-2.5 text-left active:bg-[#F7EED8]"
               >
@@ -56,8 +57,11 @@ export function ClarificationCard({
                   <div className="text-[18px] font-extrabold text-[#1C1917]">
                     {cand.name_ta} ({cand.name})
                   </div>
-                  <div className="text-[13px] font-semibold text-[#574C3F] truncate">
-                    {cand.area} · {cand.last_purchase || 'No recent entry'}
+                  <div className="text-[14px] font-extrabold text-[#B45309] truncate">
+                    தெரு · {cand.area}
+                  </div>
+                  <div className="text-[12px] font-semibold text-[#574C3F] truncate">
+                    {cand.last_purchase || 'No recent entry'}
                   </div>
                 </div>
                 <div className="shrink-0 text-right">

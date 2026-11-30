@@ -129,3 +129,27 @@ export interface PendingClarification {
   question_ta: string;
   quick_replies: QuickReplyOption[];
 }
+
+export interface VoiceParsedItem {
+  canonical_item: string;
+  spoken_alias: string;
+  quantity: number;
+  unit: string;
+}
+
+export interface VoiceParsedCancellation {
+  canonical_item: string;
+  cancel_all: boolean;
+  quantity_to_remove: number | null;
+}
+
+export type VoiceParsePaymentType = 'cash' | 'upi' | 'credit' | null;
+export type VoiceParseIntent = 'sale' | 'khata_payment' | 'balance_query';
+
+export interface StrictVoiceParseJson {
+  customer_name: string | null;
+  items: VoiceParsedItem[];
+  cancellations: VoiceParsedCancellation[];
+  payment_type: VoiceParsePaymentType;
+  intent: VoiceParseIntent;
+}

@@ -77,7 +77,8 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
   const anwarId = anwar.rows[0].id;
   const mAvinashiId = muruganAvinashi.rows[0].id;
 
-  // Separate parameterized inserts to keep day offsets clean and unambiguous
+  // Separate parameterized inserts with deterministic IST calendar times
+  // so Postgres and the in-memory DB produce identical timestamps & totals on every run
   const insertTimed = async (
     ledger: 'general' | 'khata',
     customerId: number | null,
@@ -87,53 +88,35 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     paymentMode: 'cash' | 'upi' | 'credit',
     idempotencyKey: string,
     notes: string,
-    timing: { type: 'days_ago'; days: number; hour: number } | { type: 'today'; minsAgo: number }
+    timing:
+      | { type: 'days_ago'; days: number; hour: number; minute?: number }
+      | { type: 'today_ist'; hour: number; minute: number }
   ) => {
-    if (timing.type === 'days_ago') {
-      await client.query(
-        `INSERT INTO ledger_entries
-          (ledger, customer_id, entry_type, items, amount_inr, payment_mode, idempotency_key, notes, created_at)
-         VALUES
-          ($1, $2, $3, $4::jsonb, $5, $6, $7, $8,
-           (date_trunc('day', NOW() AT TIME ZONE $9) - make_interval(days => $10) + make_interval(hours => $11)) AT TIME ZONE $9)`,
-        [
-          ledger,
-          customerId,
-          entryType,
-          JSON.stringify(items),
-          amount,
-          paymentMode,
-          idempotencyKey,
-          notes,
-          timezone,
-          timing.days,
-          timing.hour,
-        ]
-      );
-    } else {
-      await client.query(
-        `INSERT INTO ledger_entries
-          (ledger, customer_id, entry_type, items, amount_inr, payment_mode, idempotency_key, notes, created_at)
-         VALUES
-          ($1, $2, $3, $4::jsonb, $5, $6, $7, $8,
-           GREATEST(
-             (date_trunc('day', NOW() AT TIME ZONE $9) AT TIME ZONE $9) + interval '1 second',
-             NOW() - make_interval(mins => $10)
-           ))`,
-        [
-          ledger,
-          customerId,
-          entryType,
-          JSON.stringify(items),
-          amount,
-          paymentMode,
-          idempotencyKey,
-          notes,
-          timezone,
-          timing.minsAgo,
-        ]
-      );
-    }
+    const daysAgo = timing.type === 'days_ago' ? timing.days : 0;
+    const hour = timing.hour;
+    const minute = timing.minute ?? 0;
+
+    await client.query(
+      `INSERT INTO ledger_entries
+        (ledger, customer_id, entry_type, items, amount_inr, payment_mode, idempotency_key, notes, created_at)
+       VALUES
+        ($1, $2, $3, $4::jsonb, $5, $6, $7, $8,
+         (date_trunc('day', NOW() AT TIME ZONE $9) - make_interval(days => $10) + make_interval(hours => $11, mins => $12)) AT TIME ZONE $9)`,
+      [
+        ledger,
+        customerId,
+        entryType,
+        JSON.stringify(items),
+        amount,
+        paymentMode,
+        idempotencyKey,
+        notes,
+        timezone,
+        daysAgo,
+        hour,
+        minute,
+      ]
+    );
   };
 
   // Murugan (Kumaran Road): 970 + 380 - 100 = 1250 INR exact opening balance
@@ -149,7 +132,7 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     'credit',
     'seed-mk-credit-1',
     'Opening groceries',
-    { type: 'days_ago', days: 3, hour: 10 }
+    { type: 'days_ago', days: 3, hour: 10, minute: 0 }
   );
   await insertTimed(
     'khata',
@@ -160,7 +143,7 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     'credit',
     'seed-mk-credit-2',
     'Cooking oil & staples',
-    { type: 'days_ago', days: 2, hour: 16 }
+    { type: 'days_ago', days: 2, hour: 16, minute: 0 }
   );
   await insertTimed(
     'khata',
@@ -171,7 +154,7 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     'cash',
     'seed-mk-repay-1',
     'Partial cash payment',
-    { type: 'days_ago', days: 1, hour: 18 }
+    { type: 'days_ago', days: 1, hour: 18, minute: 0 }
   );
 
   // Selvi: 240 past + 240 today = 480 due
@@ -187,7 +170,7 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     'credit',
     'seed-selvi-credit-1',
     'Weekly staples',
-    { type: 'days_ago', days: 2, hour: 11 }
+    { type: 'days_ago', days: 2, hour: 11, minute: 0 }
   );
   await insertTimed(
     'khata',
@@ -198,10 +181,10 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     'credit',
     'seed-selvi-credit-today',
     'Morning rice credit',
-    { type: 'today', minsAgo: 45 }
+    { type: 'today_ist', hour: 8, minute: 30 }
   );
 
-  // Karthik: 500 past credit - 500 today repayment = 0 due
+  // Karthik: 500 past credit - 500 today UPI repayment = 0 due
   await insertTimed(
     'khata',
     karthikId,
@@ -214,7 +197,7 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     'credit',
     'seed-karthik-credit-1',
     'Dal and salt credit',
-    { type: 'days_ago', days: 3, hour: 15 }
+    { type: 'days_ago', days: 3, hour: 15, minute: 0 }
   );
   await insertTimed(
     'khata',
@@ -225,10 +208,10 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     'upi',
     'seed-karthik-repay-today',
     'Settled balance in full',
-    { type: 'today', minsAgo: 35 }
+    { type: 'today_ist', hour: 9, minute: 15 }
   );
 
-  // Anwar: 700 past credit - 200 today repayment = 500 due
+  // Anwar: 700 past credit - 200 today cash repayment = 500 due
   await insertTimed(
     'khata',
     anwarId,
@@ -241,7 +224,7 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     'credit',
     'seed-anwar-credit-1',
     'Tea shop supplies',
-    { type: 'days_ago', days: 2, hour: 14 }
+    { type: 'days_ago', days: 2, hour: 14, minute: 0 }
   );
   await insertTimed(
     'khata',
@@ -252,7 +235,7 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     'cash',
     'seed-anwar-repay-today',
     'Morning partial payment',
-    { type: 'today', minsAgo: 25 }
+    { type: 'today_ist', hour: 9, minute: 45 }
   );
 
   // Murugan (Avinashi Road): 210 due
@@ -268,10 +251,10 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     'credit',
     'seed-ma-credit-1',
     'Sugar & dal credit',
-    { type: 'days_ago', days: 1, hour: 12 }
+    { type: 'days_ago', days: 1, hour: 12, minute: 0 }
   );
 
-  // Today's General Sales (cash + upi)
+  // Today's General Sales (cash = 90 + 96 + 25 = 211; upi = 325 + 185 = 510)
   await insertTimed(
     'general',
     null,
@@ -281,7 +264,7 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     'cash',
     'seed-sale-milk-today',
     'Counter cash sale',
-    { type: 'today', minsAgo: 55 }
+    { type: 'today_ist', hour: 8, minute: 15 }
   );
   await insertTimed(
     'general',
@@ -292,7 +275,7 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     'cash',
     'seed-sale-sugar-today',
     'Counter cash sale',
-    { type: 'today', minsAgo: 40 }
+    { type: 'today_ist', hour: 8, minute: 45 }
   );
   await insertTimed(
     'general',
@@ -303,7 +286,7 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     'upi',
     'seed-sale-rice-today',
     'GPay UPI sale',
-    { type: 'today', minsAgo: 20 }
+    { type: 'today_ist', hour: 9, minute: 30 }
   );
   await insertTimed(
     'general',
@@ -314,7 +297,7 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     'upi',
     'seed-sale-oil-today',
     'UPI counter sale',
-    { type: 'today', minsAgo: 10 }
+    { type: 'today_ist', hour: 10, minute: 10 }
   );
   await insertTimed(
     'general',
@@ -325,7 +308,7 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     'cash',
     'seed-sale-salt-today',
     'Counter cash sale',
-    { type: 'today', minsAgo: 5 }
+    { type: 'today_ist', hour: 10, minute: 25 }
   );
 }
 

@@ -14,9 +14,18 @@ import {
   query_customer_balance,
   undo_entry,
 } from '../services/ledger.js';
-import { extractActions, type ParseExtractionResult } from '../services/parser.js';
+import {
+  BASIC_MODE_NOTICE,
+  extractActions,
+  type ParseExtractionResult,
+  parseVoiceTranscriptStrict,
+} from '../services/parser.js';
 import { resolveActions } from '../services/resolver.js';
-import { loadTamilLexicon } from '../services/skillLoader.js';
+import {
+  loadTamilLexicon,
+  loadTamilSkillPrompt,
+  saveTamilSkillPrompt,
+} from '../services/skillLoader.js';
 import type { PendingClarification, ResolvedAction } from '../types.js';
 import { formatInr } from '../utils/format.js';
 
@@ -61,6 +70,23 @@ export function createApiRouter(deps: RouterDeps): express.Router {
 
   router.get('/skill/lexicon', (_req, res) => {
     res.json(loadTamilLexicon());
+  });
+
+  router.get('/skill/prompt', (_req, res) => {
+    res.json({ content: loadTamilSkillPrompt() });
+  });
+
+  router.put('/skill/prompt', (req, res, next) => {
+    try {
+      const { content } = req.body ?? {};
+      if (typeof content !== 'string' || !content.trim()) {
+        throw new AppError('content is required for /api/skill/prompt');
+      }
+      const result = saveTamilSkillPrompt(content);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.get('/dashboard', async (_req, res, next) => {
@@ -192,6 +218,27 @@ export function createApiRouter(deps: RouterDeps): express.Router {
     }
   });
 
+  router.post('/voice-parse', async (req, res, next) => {
+    try {
+      const { text } = req.body ?? {};
+      if (typeof text !== 'string' || !text.trim()) {
+        throw new AppError('text is required for /api/voice-parse');
+      }
+      const result = await parseVoiceTranscriptStrict(text, config);
+      res.json({
+        customer_name: result.strict.customer_name,
+        items: result.strict.items,
+        cancellations: result.strict.cancellations,
+        payment_type: result.strict.payment_type,
+        intent: result.strict.intent,
+        parser_mode: result.parser_mode,
+        notice: result.notice,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.post('/parse', async (req, res, next) => {
     try {
       const { text, stt_confidence, context } = req.body ?? {};
@@ -205,8 +252,9 @@ export function createApiRouter(deps: RouterDeps): express.Router {
       if (pendingContext) {
         extraction = {
           actions: [],
+          cancellations: [],
           parser_mode: 'rules',
-          notice: config.geminiApiKey ? null : 'Voice AI key not set - using built-in parser',
+          notice: config.geminiApiKey ? null : BASIC_MODE_NOTICE,
         };
       } else {
         extraction = await extractActions(text, config);
@@ -216,6 +264,7 @@ export function createApiRouter(deps: RouterDeps): express.Router {
         pool,
         shopName: config.shopName,
         drafts: extraction.actions,
+        cancellations: extraction.cancellations,
         sttConfidence: typeof stt_confidence === 'number' ? stt_confidence : undefined,
         pendingContext,
         rawText: text,

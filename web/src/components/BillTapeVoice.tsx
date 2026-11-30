@@ -144,7 +144,7 @@ export function BillTapeVoice({
           </div>
         </div>
       ) : (
-        /* ACTIVE "BILL TAPE" VISUAL + COMPACT DARK VOICE PILL */
+        /* ACTIVE "BILL TAPE" VISUAL */
         <div className="space-y-3">
           {/* Curving Cream Paper Receipt Tape flowing Left -> Right out of the Pill */}
           <div
@@ -181,75 +181,96 @@ export function BillTapeVoice({
             )}
           </div>
 
-          {/* THE COMPACT DARK VOICE PILL (Only dark element on screen) */}
-          <div
-            className="mx-auto max-w-md rounded-full bg-[#181512] text-[#FAF5E6] p-1.5 flex items-center justify-between gap-2 border border-[#3B332A]"
-            data-testid="dark-voice-pill"
-          >
-            {/* Left: Cancel / Discard (X) */}
-            <button
-              type="button"
-              data-testid="pill-cancel-btn"
-              onClick={onCancelUtterance}
-              aria-label="Discard utterance"
-              className="min-h-[56px] min-w-[56px] h-14 w-14 shrink-0 rounded-full bg-[#2A251F] hover:bg-[#3A332B] text-[#FAF5E6] inline-flex items-center justify-center transition-transform active:scale-95"
-            >
-              <X className="h-6 w-6" />
-            </button>
-
-            {/* Center: Live Waveform Bars (Tap while Speaking interrupts & listens immediately) */}
-            <button
-              type="button"
-              data-testid="pill-waveform-btn"
-              onClick={onInterruptAndListen}
-              aria-label={
-                state === 'speaking'
-                  ? 'Stop speaking and listen now'
-                  : 'Tap to restart listening'
-              }
-              className="flex-1 min-h-[56px] flex items-center justify-center gap-1.5 px-2 rounded-full focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#EAB308]"
+          {/* Inline non-floating control strip when thinking or speaking (not listening) */}
+          {state !== 'listening' && (
+            <div
+              data-testid="voice-status-bar"
+              className="khata-card rounded-xl px-3 py-2.5 flex items-center justify-between gap-2"
             >
               {state === 'speaking' ? (
-                <div className="flex items-center gap-2 text-[#EAB308]">
+                <button
+                  type="button"
+                  data-testid="interrupt-speak-btn"
+                  onClick={onInterruptAndListen}
+                  className="flex-1 min-h-[48px] inline-flex items-center justify-center gap-2 rounded-lg bg-[#EAB308] border border-[#1C1917] px-3 text-[#1C1917] font-extrabold text-[15px]"
+                >
                   <Volume2 className="h-5 w-5 shrink-0" />
-                  <span className="text-[15px] font-bold whitespace-nowrap">
-                    பேச தட்டுக · Tap to speak
-                  </span>
-                </div>
+                  <span>பேச தட்டுக · Tap to interrupt &amp; speak</span>
+                </button>
               ) : (
+                <div className="flex-1 min-h-[48px] flex items-center justify-center text-[15px] font-bold text-[#B45309]">
+                  யோசிக்கிறேன் · Thinking...
+                </div>
+              )}
+              {hasDraftToSave && (
+                <button
+                  type="button"
+                  data-testid="inline-confirm-btn"
+                  onClick={onConfirmNow}
+                  aria-label="Confirm and save now"
+                  className="min-h-[48px] min-w-[48px] shrink-0 rounded-lg bg-[#15803D] text-white inline-flex items-center justify-center"
+                >
+                  <Check className="h-5 w-5 stroke-[2.5]" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* FLOATING DARK WAVEFORM PILL — Appears ONLY while listening, cleanly ABOVE bottom nav */}
+          {state === 'listening' && (
+            <div
+              style={{ bottom: 'calc(84px + env(safe-area-inset-bottom, 0px))' }}
+              className="fixed inset-x-4 z-40 mx-auto max-w-md rounded-full bg-[#181512] text-[#FAF5E6] p-1.5 flex items-center justify-between gap-2 border border-[#3B332A] shadow-lg"
+              data-testid="dark-voice-pill"
+            >
+              {/* Left: Cancel / Discard (X) */}
+              <button
+                type="button"
+                data-testid="pill-cancel-btn"
+                onClick={onCancelUtterance}
+                aria-label="Discard utterance"
+                className="min-h-[56px] min-w-[56px] h-14 w-14 shrink-0 rounded-full bg-[#2A251F] hover:bg-[#3A332B] text-[#FAF5E6] inline-flex items-center justify-center transition-transform active:scale-95"
+              >
+                <X className="h-6 w-6" />
+              </button>
+
+              {/* Center: Live Waveform Bars */}
+              <button
+                type="button"
+                data-testid="pill-waveform-btn"
+                onClick={onInterruptAndListen}
+                aria-label="Tap to restart listening"
+                className="flex-1 min-h-[56px] flex items-center justify-center gap-1.5 px-2 rounded-full focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#EAB308]"
+              >
                 <div className="flex items-center justify-center gap-1.5 h-9" aria-hidden="true">
                   {waveformBars.map((level, idx) => (
                     <span
                       key={idx}
                       style={{ transform: `scaleY(${Math.max(0.18, Math.min(1, level))})` }}
                       className={`waveform-bar w-1.5 h-8 rounded-full ${
-                        state === 'listening'
-                          ? idx % 2 === 0
-                            ? 'bg-[#EAB308]'
-                            : 'bg-[#FAF5E6]'
-                          : 'bg-[#A69B8D]'
+                        idx % 2 === 0 ? 'bg-[#EAB308]' : 'bg-[#FAF5E6]'
                       }`}
                     />
                   ))}
                 </div>
-              )}
-            </button>
+              </button>
 
-            {/* Right: Confirm / Save Now (Tick) */}
-            <button
-              type="button"
-              data-testid="pill-confirm-btn"
-              onClick={onConfirmNow}
-              aria-label="Confirm and save now"
-              className={`min-h-[56px] min-w-[56px] h-14 w-14 shrink-0 rounded-full inline-flex items-center justify-center transition-transform active:scale-95 ${
-                hasDraftToSave
-                  ? 'bg-[#15803D] hover:bg-[#166534] text-white'
-                  : 'bg-[#EAB308] hover:bg-[#D99B00] text-[#1C1917]'
-              }`}
-            >
-              <Check className="h-6 w-6 stroke-[2.6]" />
-            </button>
-          </div>
+              {/* Right: Confirm / Save Now (Tick) */}
+              <button
+                type="button"
+                data-testid="pill-confirm-btn"
+                onClick={onConfirmNow}
+                aria-label="Confirm and save now"
+                className={`min-h-[56px] min-w-[56px] h-14 w-14 shrink-0 rounded-full inline-flex items-center justify-center transition-transform active:scale-95 ${
+                  hasDraftToSave
+                    ? 'bg-[#15803D] hover:bg-[#166534] text-white'
+                    : 'bg-[#EAB308] hover:bg-[#D99B00] text-[#1C1917]'
+                }`}
+              >
+                <Check className="h-6 w-6 stroke-[2.6]" />
+              </button>
+            </div>
+          )}
         </div>
       )}
 

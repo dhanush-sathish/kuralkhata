@@ -293,7 +293,14 @@
       "tamil": "கோதுமை மாவு",
       "defaultUnit": "kg",
       "defaultPriceInr": 55,
-      "synonyms": ["கோதுமை மாவு", "godhumai maavu", "wheat flour", "atta", "aata"]
+      "synonyms": ["கோதுமை மாவு", "ஆட்டா", "godhumai maavu", "wheat flour", "atta", "aata"]
+    },
+    {
+      "canonical": "curd",
+      "tamil": "தயிர்",
+      "defaultUnit": "packet",
+      "defaultPriceInr": 30,
+      "synonyms": ["தயிர்", "thayir", "tayir", "dahi", "curd", "yogurt"]
     },
     {
       "canonical": "tamarind",
@@ -393,6 +400,20 @@
     "whatsapp_reminder": ["வாட்ஸ்அப்", "ரிமைண்டர்", "நினைவூட்டல்", "whatsapp", "reminder", "remind"],
     "undo": ["ரத்து", "கேன்சல்", "அன்டூ", "undo", "cancel", "revert"]
   },
+  "cancel_phrases": [
+    "வேண்டாம்",
+    "cancel பண்ணுங்க",
+    "cancel pannunga",
+    "cancel pannu",
+    "नहीं",
+    "nahi",
+    "vendam",
+    "vendaam",
+    "cancel",
+    "நீக்கு",
+    "எடுத்துடு",
+    "remove"
+  ],
   "fillers": [
     "ஆ",
     "ஆஆ",

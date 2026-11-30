@@ -1,5 +1,6 @@
 import { ArrowLeft, Check, Download, Plus, RefreshCw, RotateCcw, Upload, Volume2, VolumeX } from 'lucide-react';
-import { ChangeEvent, useRef, useState } from 'react';
+import { ChangeEvent, useEffect, useRef, useState } from 'react';
+import { api } from '../api/client';
 import type { SpeechLang } from '../hooks/useSpeech';
 import type { ApiMeta, PriceListMap, TamilShopLexicon } from '../types';
 
@@ -45,7 +46,40 @@ export function SettingsPanel({
 
   const [lexiconJsonText, setLexiconJsonText] = useState(() => JSON.stringify(lexicon, null, 2));
   const [lexiconMsg, setLexiconMsg] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  const [skillPromptText, setSkillPromptText] = useState('');
+  const [skillPromptMsg, setSkillPromptMsg] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  const [savingSkillPrompt, setSavingSkillPrompt] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    api
+      .getSkillPrompt()
+      .then((res) => setSkillPromptText(res.content))
+      .catch(() => {
+        // ignore if unreachable
+      });
+  }, []);
+
+  const handleSaveSkillPrompt = async () => {
+    if (!skillPromptText.trim()) return;
+    setSavingSkillPrompt(true);
+    setSkillPromptMsg(null);
+    try {
+      const res = await api.updateSkillPrompt(skillPromptText);
+      setSkillPromptText(res.content);
+      setSkillPromptMsg({
+        tone: 'ok',
+        text: res.saved ? 'SKILL.md updated for Gemini parsing.' : 'Updated in memory for this session.',
+      });
+    } catch (err) {
+      setSkillPromptMsg({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Failed to save SKILL.md',
+      });
+    } finally {
+      setSavingSkillPrompt(false);
+    }
+  };
 
   const handlePriceEdit = (canonical: string, rawVal: string) => {
     const num = Number.parseInt(rawVal, 10);
@@ -197,8 +231,8 @@ export function SettingsPanel({
         </div>
         <p className="text-[14px] text-[#574C3F]">
           {meta?.gemini_configured
-            ? `Using ${meta.gemini_model || 'Gemini'} with skills/tamil-shop-speech/SKILL.md.`
-            : 'GEMINI_API_KEY is not configured — using built-in Tamil lexicon rule parser and browser voice.'}
+            ? `Using ${meta.gemini_model || 'gemini-2.5-flash'} with skills/tamil-shop-speech/SKILL.md.`
+            : 'AI parsing off, using basic mode — GEMINI_API_KEY is not set; using built-in Tamil lexicon rule parser.'}
         </p>
       </div>
 
@@ -436,6 +470,50 @@ export function SettingsPanel({
             <span>சேமி · Save JSON</span>
           </button>
         </div>
+      </div>
+
+      {/* 4b. Editable SKILL.md System Instruction for Gemini 2.5 Flash */}
+      <div className="khata-card rounded-2xl p-4 space-y-3">
+        <div>
+          <h3 className="text-[19px] font-extrabold text-[#1C1917]">
+            AI பயிற்சி விதிகள் · SKILL.md Prompt
+          </h3>
+          <p className="text-[13px] font-medium text-[#574C3F]">
+            Editable slang, fillers, item synonyms, and cancel phrases loaded into Gemini 2.5 Flash
+          </p>
+        </div>
+
+        <label htmlFor="skill-prompt-editor" className="sr-only">
+          SKILL.md prompt editor
+        </label>
+        <textarea
+          id="skill-prompt-editor"
+          rows={7}
+          value={skillPromptText}
+          onChange={(e) => setSkillPromptText(e.target.value)}
+          placeholder="Loading skills/tamil-shop-speech/SKILL.md..."
+          className="w-full rounded-xl border border-[#C7B797] bg-white p-3 font-mono text-[12px] leading-relaxed text-[#1C1917]"
+        />
+
+        {skillPromptMsg && (
+          <p
+            className={`text-[14px] font-bold ${
+              skillPromptMsg.tone === 'ok' ? 'text-[#15803D]' : 'text-[#B91C1C]'
+            }`}
+          >
+            {skillPromptMsg.text}
+          </p>
+        )}
+
+        <button
+          type="button"
+          disabled={savingSkillPrompt || !skillPromptText.trim()}
+          onClick={() => void handleSaveSkillPrompt()}
+          className="w-full min-h-[56px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#1C1917] text-[#FAF5E6] font-extrabold text-[16px] disabled:opacity-45"
+        >
+          <Check className="h-5 w-5" />
+          <span>{savingSkillPrompt ? 'Saving...' : 'சேமி · Save SKILL.md'}</span>
+        </button>
       </div>
 
       {/* 5. Demo Reset (if enabled) */}

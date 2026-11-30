@@ -1,15 +1,62 @@
 import crypto from 'node:crypto';
 import type pg from 'pg';
 import type {
+  ConsistencyReport,
   CustomerWithBalance,
   DashboardSummary,
   LedgerEntryRecord,
   LedgerItem,
   PaymentMode,
+  SalesHourBucket,
 } from '../types.js';
 import { formatInr } from '../utils/format.js';
 
 export const MAX_AMOUNT_INR = 1_000_000;
+export const IST_TIMEZONE = 'Asia/Kolkata';
+export const IST_OFFSET_MS = 330 * 60 * 1000; // UTC+05:30 fixed (no DST in India)
+
+export function getIstDateKey(date: Date): string {
+  const shifted = new Date(date.getTime() + IST_OFFSET_MS);
+  const y = shifted.getUTCFullYear();
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(shifted.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function getIstHour(date: Date): number {
+  const shifted = new Date(date.getTime() + IST_OFFSET_MS);
+  return shifted.getUTCHours();
+}
+
+export function getIstDayBounds(dateOrKey?: Date | string): {
+  dateIst: string;
+  startUtc: Date;
+  endUtcExclusive: Date;
+} {
+  let dateIst: string;
+  if (typeof dateOrKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateOrKey)) {
+    dateIst = dateOrKey;
+  } else {
+    const ref = dateOrKey instanceof Date ? dateOrKey : new Date();
+    dateIst = getIstDateKey(ref);
+  }
+  const [year, month, day] = dateIst.split('-').map(Number);
+  const startUtcMs = Date.UTC(year, month - 1, day, 0, 0, 0, 0) - IST_OFFSET_MS;
+  const endUtcExclusiveMs = startUtcMs + 24 * 60 * 60 * 1000;
+  return {
+    dateIst,
+    startUtc: new Date(startUtcMs),
+    endUtcExclusive: new Date(endUtcExclusiveMs),
+  };
+}
+
+function assertIntegerRupees(value: unknown, label = 'amount_inr'): number {
+  const num = typeof value === 'string' && /^-?\d+$/.test(value.trim()) ? Number(value) : value;
+  if (typeof num !== 'number' || !Number.isSafeInteger(num)) {
+    throw new AppError(`${label} must be an integer in INR.`);
+  }
+  return num;
+}
 
 const UNIT_ALIASES: Record<string, string> = {
   kg: 'kg',
@@ -63,7 +110,7 @@ export class AppError extends Error {
 
 let defaultPool: pg.Pool | null = null;
 let defaultShopName = 'Sri Murugan Maligai';
-let defaultTimezone = 'Asia/Kolkata';
+let defaultTimezone = IST_TIMEZONE;
 
 export function configureLedgerService(opts: {
   pool: pg.Pool;
@@ -93,7 +140,7 @@ export function normalizeUnit(unit: string | undefined | null): string {
 }
 
 export function validateAmountInr(amount: unknown, label = 'amount_inr'): number {
-  if (typeof amount !== 'number' || !Number.isFinite(amount) || !Number.isInteger(amount)) {
+  if (typeof amount !== 'number' || !Number.isFinite(amount) || !Number.isSafeInteger(amount)) {
     throw new AppError(`${label} must be a whole integer in INR.`);
   }
   if (amount <= 0 || amount > MAX_AMOUNT_INR) {
@@ -139,7 +186,7 @@ function mapEntryRow(row: Record<string, unknown>): LedgerEntryRecord {
     customer_area: (row.customer_area as string | null | undefined) ?? null,
     entry_type: row.entry_type as LedgerEntryRecord['entry_type'],
     items: Array.isArray(row.items) ? (row.items as LedgerItem[]) : [],
-    amount_inr: Number(row.amount_inr),
+    amount_inr: assertIntegerRupees(row.amount_inr, 'row.amount_inr'),
     payment_mode: row.payment_mode as PaymentMode,
     idempotency_key: String(row.idempotency_key),
     reverses_entry_id: row.reverses_entry_id === null ? null : Number(row.reverses_entry_id),
@@ -157,6 +204,7 @@ export interface LedgerWriteOptions {
   payment_mode?: 'cash' | 'upi';
   shop_name?: string;
   items?: LedgerItem[];
+  created_at?: Date;
 }
 
 export async function log_general_ledger(
@@ -190,6 +238,7 @@ export async function log_general_ledger(
       ? normalizeItemsList(options.items, validAmount)
       : [{ item: itemClean, qty: validQty, unit: validUnit, amount_inr: validAmount }];
   const itemsJson = JSON.stringify(normalizedItems);
+  const createdAtIso = options.created_at ? options.created_at.toISOString() : null;
 
   const client = await pool.connect();
   try {
@@ -210,13 +259,21 @@ export async function log_general_ledger(
       };
     }
 
-    const inserted = await client.query(
-      `INSERT INTO ledger_entries
-        (ledger, customer_id, entry_type, items, amount_inr, payment_mode, idempotency_key, notes)
-       VALUES ('general', NULL, 'sale', $1::jsonb, $2, $3, $4, $5)
-       RETURNING *`,
-      [itemsJson, validAmount, payment_mode, idempotencyKey, options.notes || '']
-    );
+    const inserted = createdAtIso
+      ? await client.query(
+          `INSERT INTO ledger_entries
+            (ledger, customer_id, entry_type, items, amount_inr, payment_mode, idempotency_key, notes, created_at)
+           VALUES ('general', NULL, 'sale', $1::jsonb, $2, $3, $4, $5, $6::timestamptz)
+           RETURNING *`,
+          [itemsJson, validAmount, payment_mode, idempotencyKey, options.notes || '', createdAtIso]
+        )
+      : await client.query(
+          `INSERT INTO ledger_entries
+            (ledger, customer_id, entry_type, items, amount_inr, payment_mode, idempotency_key, notes)
+           VALUES ('general', NULL, 'sale', $1::jsonb, $2, $3, $4, $5)
+           RETURNING *`,
+          [itemsJson, validAmount, payment_mode, idempotencyKey, options.notes || '']
+        );
     await client.query('COMMIT');
     const entry = mapEntryRow(inserted.rows[0]);
     const modeTa = payment_mode === 'upi' ? 'யுபிஐ' : 'ரொக்கம்';
@@ -334,21 +391,39 @@ export async function log_customer_khata(
       );
     }
 
-    const inserted = await client.query(
-      `INSERT INTO ledger_entries
-        (ledger, customer_id, entry_type, items, amount_inr, payment_mode, idempotency_key, notes)
-       VALUES ('khata', $1, $2, $3::jsonb, $4, $5, $6, $7)
-       RETURNING *`,
-      [
-        customer_id,
-        entry_type,
-        JSON.stringify(normalizedItems),
-        validAmount,
-        paymentMode,
-        idempotencyKey,
-        options.notes || '',
-      ]
-    );
+    const createdAtIso = options.created_at ? options.created_at.toISOString() : null;
+    const inserted = createdAtIso
+      ? await client.query(
+          `INSERT INTO ledger_entries
+            (ledger, customer_id, entry_type, items, amount_inr, payment_mode, idempotency_key, notes, created_at)
+           VALUES ('khata', $1, $2, $3::jsonb, $4, $5, $6, $7, $8::timestamptz)
+           RETURNING *`,
+          [
+            customer_id,
+            entry_type,
+            JSON.stringify(normalizedItems),
+            validAmount,
+            paymentMode,
+            idempotencyKey,
+            options.notes || '',
+            createdAtIso,
+          ]
+        )
+      : await client.query(
+          `INSERT INTO ledger_entries
+            (ledger, customer_id, entry_type, items, amount_inr, payment_mode, idempotency_key, notes)
+           VALUES ('khata', $1, $2, $3::jsonb, $4, $5, $6, $7)
+           RETURNING *`,
+          [
+            customer_id,
+            entry_type,
+            JSON.stringify(normalizedItems),
+            validAmount,
+            paymentMode,
+            idempotencyKey,
+            options.notes || '',
+          ]
+        );
 
     const newBalance = await computeCustomerBalance(client, customer_id);
     await client.query('COMMIT');
@@ -527,17 +602,34 @@ export async function undo_entry(
       };
     }
 
-    const targetRes = entry_id
-      ? await client.query('SELECT * FROM effective_entries WHERE id = $1', [entry_id])
-      : await client.query('SELECT * FROM effective_entries ORDER BY created_at DESC, id DESC LIMIT 1');
-
-    if (targetRes.rows.length === 0) {
-      throw new AppError('No active ledger entry found to undo.', 404, 'NOTHING_TO_UNDO');
+    let targetRow: Record<string, unknown> | null = null;
+    if (entry_id !== undefined) {
+      if (!Number.isInteger(entry_id) || entry_id <= 0) {
+        throw new AppError('Valid entry_id is required to undo.');
+      }
+      const rawRes = await client.query('SELECT * FROM ledger_entries WHERE id = $1 FOR UPDATE', [
+        entry_id,
+      ]);
+      if (rawRes.rows.length === 0) {
+        throw new AppError(`Entry #${entry_id} not found.`, 404, 'NOTHING_TO_UNDO');
+      }
+      if (rawRes.rows[0].entry_type === 'reversal') {
+        throw new AppError(`Entry #${entry_id} is a reversal and cannot be reversed again.`, 409, 'CANNOT_REVERSE_REVERSAL');
+      }
+      targetRow = rawRes.rows[0];
+    } else {
+      const targetRes = await client.query(
+        'SELECT * FROM effective_entries ORDER BY created_at DESC, id DESC LIMIT 1'
+      );
+      if (targetRes.rows.length === 0) {
+        throw new AppError('No active ledger entry found to undo.', 404, 'NOTHING_TO_UNDO');
+      }
+      targetRow = targetRes.rows[0];
+      await client.query('SELECT id FROM ledger_entries WHERE id = $1 FOR UPDATE', [targetRow.id]);
     }
-    const target = mapEntryRow(targetRes.rows[0]);
 
-    // Lock target row & verify not concurrently reversed
-    await client.query('SELECT id FROM ledger_entries WHERE id = $1 FOR UPDATE', [target.id]);
+    const target = mapEntryRow(targetRow);
+
     const alreadyReversed = await client.query(
       'SELECT id FROM ledger_entries WHERE reverses_entry_id = $1',
       [target.id]
@@ -548,6 +640,16 @@ export async function undo_entry(
 
     if (target.customer_id) {
       await client.query('SELECT id FROM customers WHERE id = $1 FOR UPDATE', [target.customer_id]);
+      if (target.ledger === 'khata' && target.entry_type === 'credit') {
+        const currentBal = await computeCustomerBalance(client, target.customer_id);
+        if (currentBal - target.amount_inr < 0) {
+          throw new AppError(
+            `Cannot undo credit #${target.id} (Rs ${formatInr(target.amount_inr)}): repayments have already reduced balance to Rs ${formatInr(currentBal)}.`,
+            409,
+            'UNDO_WOULD_CAUSE_NEGATIVE_BALANCE'
+          );
+        }
+      }
     }
 
     const inserted = await client.query(
@@ -590,26 +692,64 @@ export async function undo_entry(
   }
 }
 
-export async function get_dashboard_summary(
-  options: { pool?: pg.Pool; timezone?: string } = {}
-): Promise<DashboardSummary> {
+export interface SummaryOptions {
+  pool?: pg.Pool;
+  timezone?: string;
+  /** Optional IST calendar day ('YYYY-MM-DD') or reference Date (defaults to current IST day). */
+  dateRange?: {
+    dateIst?: string;
+    referenceDate?: Date;
+    startUtc?: Date;
+    endUtcExclusive?: Date;
+  };
+}
+
+function formatHour12(hour: number): string {
+  const h12 = hour % 12 === 0 ? 12 : hour % 12;
+  const suffix = hour < 12 ? 'AM' : 'PM';
+  return `${h12}:00 ${suffix}`;
+}
+
+function formatIstShortDate(dateIst: string): string {
+  const [y, m, d] = dateIst.split('-').map(Number);
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return `${d} ${months[(m - 1) % 12] ?? ''} ${y}`.trim();
+}
+
+/**
+ * SINGLE SOURCE OF TRUTH FOR MONEY METRICS.
+ * Every screen (Home, Sales, Khata) and API summary endpoint reads this output.
+ * All amounts are strictly integer rupees. "Today" is always 00:00–23:59 Asia/Kolkata (IST).
+ */
+export async function getSummary(options: SummaryOptions = {}): Promise<DashboardSummary> {
   const pool = resolvePool(options.pool);
-  const timezone = options.timezone || defaultTimezone;
+  const timezone = options.timezone || defaultTimezone || IST_TIMEZONE;
+
+  const bounds =
+    options.dateRange?.startUtc && options.dateRange?.endUtcExclusive
+      ? {
+          dateIst: options.dateRange.dateIst || getIstDateKey(options.dateRange.startUtc),
+          startUtc: options.dateRange.startUtc,
+          endUtcExclusive: options.dateRange.endUtcExclusive,
+        }
+      : getIstDayBounds(options.dateRange?.dateIst ?? options.dateRange?.referenceDate ?? new Date());
 
   const todayRes = await pool.query<{
     today_cash_inr: number;
     today_upi_inr: number;
     today_credit_given_inr: number;
-    today_repayments_inr: number;
+    today_repayments_cash_inr: number;
+    today_repayments_upi_inr: number;
   }>(
     `SELECT
        COALESCE(SUM(CASE WHEN ledger = 'general' AND entry_type = 'sale' AND payment_mode = 'cash' THEN amount_inr ELSE 0 END), 0)::int AS today_cash_inr,
        COALESCE(SUM(CASE WHEN ledger = 'general' AND entry_type = 'sale' AND payment_mode = 'upi' THEN amount_inr ELSE 0 END), 0)::int AS today_upi_inr,
        COALESCE(SUM(CASE WHEN ledger = 'khata' AND entry_type = 'credit' THEN amount_inr ELSE 0 END), 0)::int AS today_credit_given_inr,
-       COALESCE(SUM(CASE WHEN ledger = 'khata' AND entry_type = 'repayment' THEN amount_inr ELSE 0 END), 0)::int AS today_repayments_inr
+       COALESCE(SUM(CASE WHEN ledger = 'khata' AND entry_type = 'repayment' AND payment_mode = 'cash' THEN amount_inr ELSE 0 END), 0)::int AS today_repayments_cash_inr,
+       COALESCE(SUM(CASE WHEN ledger = 'khata' AND entry_type = 'repayment' AND payment_mode = 'upi' THEN amount_inr ELSE 0 END), 0)::int AS today_repayments_upi_inr
      FROM effective_entries
-     WHERE (created_at AT TIME ZONE $1)::date = (NOW() AT TIME ZONE $1)::date`,
-    [timezone]
+     WHERE created_at >= $1::timestamptz AND created_at < $2::timestamptz`,
+    [bounds.startUtc.toISOString(), bounds.endUtcExclusive.toISOString()]
   );
 
   const pendingRes = await pool.query<{ total_pending_credit_inr: number }>(
@@ -626,23 +766,267 @@ export async function get_dashboard_summary(
      WHERE ledger = 'khata'`
   );
 
+  const salesEntriesRes = await pool.query<{
+    id: number;
+    amount_inr: number;
+    payment_mode: PaymentMode;
+    created_at: Date | string;
+  }>(
+    `SELECT id, amount_inr, payment_mode, created_at
+     FROM effective_entries
+     WHERE ledger = 'general' AND entry_type = 'sale'
+     ORDER BY created_at DESC, id DESC
+     LIMIT 200`
+  );
+
   const row = todayRes.rows[0] ?? {
     today_cash_inr: 0,
     today_upi_inr: 0,
     today_credit_given_inr: 0,
-    today_repayments_inr: 0,
+    today_repayments_cash_inr: 0,
+    today_repayments_upi_inr: 0,
   };
-  const today_total_sales_inr =
-    Number(row.today_cash_inr) + Number(row.today_upi_inr) + Number(row.today_credit_given_inr);
+
+  const today_cash_inr = assertIntegerRupees(row.today_cash_inr, 'today_cash_inr');
+  const today_upi_inr = assertIntegerRupees(row.today_upi_inr, 'today_upi_inr');
+  const today_credit_given_inr = assertIntegerRupees(row.today_credit_given_inr, 'today_credit_given_inr');
+  const today_repayments_cash_inr = assertIntegerRupees(
+    row.today_repayments_cash_inr,
+    'today_repayments_cash_inr'
+  );
+  const today_repayments_upi_inr = assertIntegerRupees(
+    row.today_repayments_upi_inr,
+    'today_repayments_upi_inr'
+  );
+  const today_repayments_inr = today_repayments_cash_inr + today_repayments_upi_inr;
+  const today_total_sales_inr = today_cash_inr + today_upi_inr + today_credit_given_inr;
+  const today_cash_in_hand_inr = today_cash_inr + today_repayments_cash_inr;
+  const total_pending_credit_inr = assertIntegerRupees(
+    pendingRes.rows[0]?.total_pending_credit_inr ?? 0,
+    'total_pending_credit_inr'
+  );
+
+  // Build backend-computed hourly sales buckets in IST so SalesTab never recomputes totals
+  const sales_hour_totals: SalesHourBucket[] = [];
+  const bucketMap = new Map<string, SalesHourBucket>();
+
+  for (const s of salesEntriesRes.rows) {
+    const dt = s.created_at instanceof Date ? s.created_at : new Date(String(s.created_at));
+    const entryDateIst = getIstDateKey(dt);
+    const hourIst = getIstHour(dt);
+    const isToday = entryDateIst === bounds.dateIst;
+    const bucketKey = isToday
+      ? `${entryDateIst}-h${String(hourIst).padStart(2, '0')}`
+      : `day-${entryDateIst}`;
+
+    let bucket = bucketMap.get(bucketKey);
+    if (!bucket) {
+      const nextHour = (hourIst + 1) % 24;
+      const shortDate = formatIstShortDate(entryDateIst);
+      bucket = {
+        bucket_key: bucketKey,
+        date_ist: entryDateIst,
+        hour_ist: isToday ? hourIst : -1,
+        is_today: isToday,
+        label_ta: isToday
+          ? `${formatHour12(hourIst)} – ${formatHour12(nextHour)}`
+          : `முந்தைய நாள் (${shortDate})`,
+        label_en: isToday ? `Today · ${bounds.dateIst} IST` : `Earlier · ${shortDate}`,
+        bill_count: 0,
+        all_inr: 0,
+        cash_inr: 0,
+        upi_inr: 0,
+      };
+      bucketMap.set(bucketKey, bucket);
+      sales_hour_totals.push(bucket);
+    }
+
+    const amt = assertIntegerRupees(s.amount_inr, 'sale.amount_inr');
+    bucket.bill_count += 1;
+    bucket.all_inr += amt;
+    if (s.payment_mode === 'cash') {
+      bucket.cash_inr += amt;
+    } else if (s.payment_mode === 'upi') {
+      bucket.upi_inr += amt;
+    }
+  }
 
   return {
     today_total_sales_inr,
-    today_cash_inr: Number(row.today_cash_inr),
-    today_upi_inr: Number(row.today_upi_inr),
-    today_credit_given_inr: Number(row.today_credit_given_inr),
-    today_repayments_inr: Number(row.today_repayments_inr),
-    total_pending_credit_inr: Number(pendingRes.rows[0]?.total_pending_credit_inr ?? 0),
+    today_cash_inr,
+    today_upi_inr,
+    today_credit_given_inr,
+    today_repayments_inr,
+    today_repayments_cash_inr,
+    today_repayments_upi_inr,
+    today_cash_in_hand_inr,
+    total_pending_credit_inr,
+    total_outstanding_inr: total_pending_credit_inr,
+    date_ist: bounds.dateIst,
     timezone,
+    sales_hour_totals,
+  };
+}
+
+export async function get_dashboard_summary(
+  options: SummaryOptions = {}
+): Promise<DashboardSummary> {
+  return getSummary(options);
+}
+
+/**
+ * Verifies all 5 financial consistency invariants across the raw ledger and computed summary.
+ */
+export async function checkLedgerConsistency(
+  options: SummaryOptions = {}
+): Promise<ConsistencyReport> {
+  const pool = resolvePool(options.pool);
+  const summary = await getSummary(options);
+  const customers = await list_customers('', { pool });
+
+  const allRowsRes = await pool.query<{
+    id: number;
+    ledger: 'general' | 'khata';
+    customer_id: number | null;
+    entry_type: 'sale' | 'credit' | 'repayment' | 'reversal';
+    amount_inr: number;
+    payment_mode: PaymentMode;
+    idempotency_key: string;
+    reverses_entry_id: number | null;
+  }>(
+    `SELECT id, ledger, customer_id, entry_type, amount_inr, payment_mode, idempotency_key, reverses_entry_id
+     FROM ledger_entries`
+  );
+
+  const rawRows = allRowsRes.rows;
+
+  // (a) Sum of customer balances == total outstanding
+  const sum_customer_balances_inr = customers.reduce((sum, c) => sum + c.balance_inr, 0);
+  const customerBalancesMatch = sum_customer_balances_inr === summary.total_outstanding_inr;
+
+  // (d) Duplicate & reversal integrity
+  const seenIds = new Set<number>();
+  const seenKeys = new Set<string>();
+  const reversedTargetCounts = new Map<number, number>();
+  let duplicate_ids = 0;
+  let duplicate_idempotency_keys = 0;
+  let invalid_entry_count = 0;
+
+  for (const row of rawRows) {
+    const id = Number(row.id);
+    if (seenIds.has(id)) duplicate_ids += 1;
+    seenIds.add(id);
+
+    const key = String(row.idempotency_key);
+    if (seenKeys.has(key)) duplicate_idempotency_keys += 1;
+    seenKeys.add(key);
+
+    if (row.reverses_entry_id !== null && row.reverses_entry_id !== undefined) {
+      const targetId = Number(row.reverses_entry_id);
+      reversedTargetCounts.set(targetId, (reversedTargetCounts.get(targetId) ?? 0) + 1);
+    }
+
+    const amt = Number(row.amount_inr);
+    if (!Number.isSafeInteger(amt) || amt <= 0) {
+      invalid_entry_count += 1;
+    }
+  }
+
+  let double_reversals = 0;
+  for (const count of reversedTargetCounts.values()) {
+    if (count > 1) double_reversals += 1;
+  }
+
+  // (b) All-time credit - all-time repayments (non-reversed) == total outstanding
+  let all_time_credit_inr = 0;
+  let all_time_repayments_inr = 0;
+  let reversed_entries_in_effective = 0;
+
+  for (const row of rawRows) {
+    const id = Number(row.id);
+    const isReversed = reversedTargetCounts.has(id);
+    if (row.entry_type === 'reversal' || isReversed) {
+      continue;
+    }
+    const amt = Number(row.amount_inr);
+    if (row.ledger === 'khata' && row.entry_type === 'credit') {
+      all_time_credit_inr += amt;
+    } else if (row.ledger === 'khata' && row.entry_type === 'repayment') {
+      all_time_repayments_inr += amt;
+    }
+  }
+
+  // Cross-check effective_entries view doesn't leak reversed entries
+  const leakedRes = await pool.query<{ leaked_count: number }>(
+    `SELECT COUNT(*)::int AS leaked_count
+     FROM effective_entries ee
+     WHERE ee.entry_type = 'reversal'
+        OR EXISTS (SELECT 1 FROM ledger_entries rev WHERE rev.reverses_entry_id = ee.id)`
+  );
+  reversed_entries_in_effective = Number(leakedRes.rows[0]?.leaked_count ?? 0);
+
+  const computed_outstanding_inr = all_time_credit_inr - all_time_repayments_inr;
+  const outstandingMatchesAllTime = computed_outstanding_inr === summary.total_outstanding_inr;
+
+  // (c) Total sales today == cash + UPI + credit sales today
+  const cash_plus_upi_plus_credit_inr =
+    summary.today_cash_inr + summary.today_upi_inr + summary.today_credit_given_inr;
+  const todaySalesMatch = summary.today_total_sales_inr === cash_plus_upi_plus_credit_inr;
+
+  // (e) No negative or non-integer amounts / balances
+  const negative_balance_customers = customers.filter(
+    (c) => !Number.isSafeInteger(c.balance_inr) || c.balance_inr < 0
+  ).length;
+  const noDuplicateTransactions =
+    duplicate_ids === 0 &&
+    duplicate_idempotency_keys === 0 &&
+    double_reversals === 0 &&
+    reversed_entries_in_effective === 0;
+  const validIntegerAmounts = invalid_entry_count === 0 && negative_balance_customers === 0;
+
+  const ok =
+    customerBalancesMatch &&
+    outstandingMatchesAllTime &&
+    todaySalesMatch &&
+    noDuplicateTransactions &&
+    validIntegerAmounts;
+
+  return {
+    ok,
+    date_ist: summary.date_ist,
+    timezone: summary.timezone,
+    summary,
+    invariants: {
+      customer_balances_match_outstanding: {
+        pass: customerBalancesMatch,
+        sum_customer_balances_inr,
+        total_outstanding_inr: summary.total_outstanding_inr,
+      },
+      outstanding_matches_credit_minus_repayments: {
+        pass: outstandingMatchesAllTime,
+        all_time_credit_inr,
+        all_time_repayments_inr,
+        computed_outstanding_inr,
+        total_outstanding_inr: summary.total_outstanding_inr,
+      },
+      today_sales_matches_cash_upi_credit: {
+        pass: todaySalesMatch,
+        today_total_sales_inr: summary.today_total_sales_inr,
+        cash_plus_upi_plus_credit_inr,
+      },
+      no_duplicate_transactions: {
+        pass: noDuplicateTransactions,
+        duplicate_ids,
+        duplicate_idempotency_keys,
+        double_reversals,
+        reversed_entries_in_effective,
+      },
+      valid_integer_non_negative_amounts: {
+        pass: validIntegerAmounts,
+        invalid_entry_count,
+        negative_balance_customers,
+      },
+    },
   };
 }
 

@@ -12,6 +12,7 @@
     "test:all": "tsx --test tests/parser.test.ts tests/integration.test.ts"
   },
   "dependencies": {
+    "@google/genai": "^3.6.1",
     "cors": "^2.8.5",
     "express": "^4.21.2",
     "pg": "^8.13.1"

@@ -35,50 +35,14 @@ interface MemoryState {
   nextEntryId: number;
 }
 
-function getDateKeyInTz(date: Date, timeZone: string): string {
-  try {
-    return new Intl.DateTimeFormat('en-CA', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(date);
-  } catch {
-    return date.toISOString().slice(0, 10);
-  }
-}
+const IST_OFFSET_MS = 330 * 60 * 1000;
 
-function getStartOfTodayInTz(timeZone: string): Date {
-  const now = new Date();
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-    }).formatToParts(now);
-
-    const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? '0');
-    const tzWallNowUtc = Date.UTC(
-      get('year'),
-      get('month') - 1,
-      get('day'),
-      get('hour') % 24,
-      get('minute'),
-      get('second')
-    );
-    const offsetMs = tzWallNowUtc - now.getTime();
-    const tzMidnightUtc = Date.UTC(get('year'), get('month') - 1, get('day'), 0, 0, 0);
-    return new Date(tzMidnightUtc - offsetMs);
-  } catch {
-    const d = new Date(now);
-    d.setHours(0, 0, 0, 0);
-    return d;
-  }
+function getStartOfTodayIstUtc(): Date {
+  const shifted = new Date(Date.now() + IST_OFFSET_MS);
+  const startUtcMs =
+    Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate(), 0, 0, 0, 0) -
+    IST_OFFSET_MS;
+  return new Date(startUtcMs);
 }
 
 function cloneState(state: MemoryState): MemoryState {
@@ -115,7 +79,7 @@ function parseItemsParam(raw: unknown): LedgerItem[] {
 
 /**
  * In-memory PostgreSQL Pool adapter used when no external PostgreSQL server is available.
- * Supports all queries required by migrations, seeding, ledger operations, and dashboard analytics.
+ * Supports all queries required by migrations, seeding, ledger operations, summary, and consistency checks.
  */
 export function createMemoryPool(): pg.Pool {
   let state: MemoryState = {
@@ -240,32 +204,34 @@ export function createMemoryPool(): pg.Pool {
       let row: LedgerEntryRow;
 
       if (upper.includes("VALUES ('GENERAL', NULL, 'SALE'")) {
+        const createdAt = params[5] ? new Date(String(params[5])) : new Date();
         row = {
           id: state.nextEntryId++,
           ledger: 'general',
           customer_id: null,
           entry_type: 'sale',
           items: parseItemsParam(params[0]),
-          amount_inr: Number(params[1]),
+          amount_inr: Math.trunc(Number(params[1])),
           payment_mode: params[2] as PaymentMode,
           idempotency_key: String(params[3]),
           reverses_entry_id: null,
           notes: String(params[4] ?? ''),
-          created_at: new Date(),
+          created_at: createdAt,
         };
       } else if (upper.includes("VALUES ('KHATA', $1, $2")) {
+        const createdAt = params[7] ? new Date(String(params[7])) : new Date();
         row = {
           id: state.nextEntryId++,
           ledger: 'khata',
           customer_id: Number(params[0]),
           entry_type: params[1] as EntryType,
           items: parseItemsParam(params[2]),
-          amount_inr: Number(params[3]),
+          amount_inr: Math.trunc(Number(params[3])),
           payment_mode: params[4] as PaymentMode,
           idempotency_key: String(params[5]),
           reverses_entry_id: null,
           notes: String(params[6] ?? ''),
-          created_at: new Date(),
+          created_at: createdAt,
         };
       } else if (upper.includes("'REVERSAL'")) {
         row = {
@@ -274,7 +240,7 @@ export function createMemoryPool(): pg.Pool {
           customer_id: params[1] === null ? null : Number(params[1]),
           entry_type: 'reversal',
           items: parseItemsParam(params[2]),
-          amount_inr: Number(params[3]),
+          amount_inr: Math.trunc(Number(params[3])),
           payment_mode: params[4] as PaymentMode,
           idempotency_key: String(params[5]),
           reverses_entry_id: Number(params[6]),
@@ -282,12 +248,12 @@ export function createMemoryPool(): pg.Pool {
           created_at: new Date(),
         };
       } else if (upper.includes('MAKE_INTERVAL(DAYS =>')) {
-        const tz = String(params[8] || 'Asia/Kolkata');
         const days = Number(params[9] || 0);
         const hour = Number(params[10] || 0);
-        const startOfToday = getStartOfTodayInTz(tz);
+        const minute = Number(params[11] || 0);
+        const startOfToday = getStartOfTodayIstUtc();
         const createdAt = new Date(
-          startOfToday.getTime() - days * 86_400_000 + hour * 3_600_000
+          startOfToday.getTime() - days * 86_400_000 + hour * 3_600_000 + minute * 60_000
         );
         row = {
           id: state.nextEntryId++,
@@ -295,26 +261,7 @@ export function createMemoryPool(): pg.Pool {
           customer_id: params[1] === null ? null : Number(params[1]),
           entry_type: params[2] as EntryType,
           items: parseItemsParam(params[3]),
-          amount_inr: Number(params[4]),
-          payment_mode: params[5] as PaymentMode,
-          idempotency_key: String(params[6]),
-          reverses_entry_id: null,
-          notes: String(params[7] ?? ''),
-          created_at: createdAt,
-        };
-      } else if (upper.includes('MAKE_INTERVAL(MINS =>')) {
-        const tz = String(params[8] || 'Asia/Kolkata');
-        const minsAgo = Number(params[9] || 0);
-        const startOfToday = getStartOfTodayInTz(tz);
-        const candidate = Date.now() - minsAgo * 60_000;
-        const createdAt = new Date(Math.max(startOfToday.getTime() + 1000, candidate));
-        row = {
-          id: state.nextEntryId++,
-          ledger: params[0] as LedgerType,
-          customer_id: params[1] === null ? null : Number(params[1]),
-          entry_type: params[2] as EntryType,
-          items: parseItemsParam(params[3]),
-          amount_inr: Number(params[4]),
+          amount_inr: Math.trunc(Number(params[4])),
           payment_mode: params[5] as PaymentMode,
           idempotency_key: String(params[6]),
           reverses_entry_id: null,
@@ -325,6 +272,9 @@ export function createMemoryPool(): pg.Pool {
         throw new Error(`Unsupported INSERT INTO ledger_entries query: ${sql}`);
       }
 
+      if (!Number.isSafeInteger(row.amount_inr) || row.amount_inr <= 0) {
+        throw new Error('amount_inr must be a positive integer');
+      }
       if (state.ledgerEntries.some((e) => e.idempotency_key === row.idempotency_key)) {
         throw new Error(`duplicate key value violates unique constraint "ledger_entries_idempotency_key_key"`);
       }
@@ -345,6 +295,11 @@ export function createMemoryPool(): pg.Pool {
       const found = state.ledgerEntries.find((e) => e.idempotency_key === key);
       return found ? { rows: [{ ...found }], rowCount: 1 } : { rows: [], rowCount: 0 };
     }
+    if (upper === 'SELECT * FROM LEDGER_ENTRIES WHERE ID = $1 FOR UPDATE') {
+      const id = Number(params[0]);
+      const found = state.ledgerEntries.find((e) => e.id === id);
+      return found ? { rows: [{ ...found }], rowCount: 1 } : { rows: [], rowCount: 0 };
+    }
     if (upper === 'SELECT ID FROM LEDGER_ENTRIES WHERE ID = $1 FOR UPDATE') {
       const id = Number(params[0]);
       const found = state.ledgerEntries.find((e) => e.id === id);
@@ -354,6 +309,49 @@ export function createMemoryPool(): pg.Pool {
       const id = Number(params[0]);
       const found = state.ledgerEntries.find((e) => e.reverses_entry_id === id);
       return found ? { rows: [{ id: found.id }], rowCount: 1 } : { rows: [], rowCount: 0 };
+    }
+
+    // Consistency audit raw ledger rows
+    if (
+      upper.startsWith(
+        'SELECT ID, LEDGER, CUSTOMER_ID, ENTRY_TYPE, AMOUNT_INR, PAYMENT_MODE, IDEMPOTENCY_KEY, REVERSES_ENTRY_ID FROM LEDGER_ENTRIES'
+      )
+    ) {
+      const rows = state.ledgerEntries.map((e) => ({
+        id: e.id,
+        ledger: e.ledger,
+        customer_id: e.customer_id,
+        entry_type: e.entry_type,
+        amount_inr: e.amount_inr,
+        payment_mode: e.payment_mode,
+        idempotency_key: e.idempotency_key,
+        reverses_entry_id: e.reverses_entry_id,
+      }));
+      return { rows, rowCount: rows.length };
+    }
+
+    // Consistency audit leaked reversed entries check
+    if (upper.includes('AS LEAKED_COUNT FROM EFFECTIVE_ENTRIES EE')) {
+      const reversedIds = new Set<number>();
+      for (const e of state.ledgerEntries) {
+        if (e.reverses_entry_id !== null) reversedIds.add(e.reverses_entry_id);
+      }
+      const leaked_count = getEffectiveEntries().filter(
+        (ee) => ee.entry_type === 'reversal' || reversedIds.has(ee.id)
+      ).length;
+      return { rows: [{ leaked_count }], rowCount: 1 };
+    }
+
+    // Count helpers for tests
+    if (upper === 'SELECT COUNT(*) FROM LEDGER_ENTRIES WHERE IDEMPOTENCY_KEY = $1') {
+      const key = String(params[0]);
+      const count = state.ledgerEntries.filter((e) => e.idempotency_key === key).length;
+      return { rows: [{ count: String(count) }], rowCount: 1 };
+    }
+    if (upper === 'SELECT COUNT(*) FROM LEDGER_ENTRIES WHERE ID = $1 OR REVERSES_ENTRY_ID = $1') {
+      const id = Number(params[0]);
+      const count = state.ledgerEntries.filter((e) => e.id === id || e.reverses_entry_id === id).length;
+      return { rows: [{ count: String(count) }], rowCount: 1 };
     }
 
     // effective_entries single/latest lookups (undo)
@@ -369,6 +367,25 @@ export function createMemoryPool(): pg.Pool {
       return sorted[0] ? { rows: [{ ...sorted[0] }], rowCount: 1 } : { rows: [], rowCount: 0 };
     }
 
+    // Sales hour totals query in getSummary
+    if (
+      upper.startsWith(
+        "SELECT ID, AMOUNT_INR, PAYMENT_MODE, CREATED_AT FROM EFFECTIVE_ENTRIES WHERE LEDGER = 'GENERAL' AND ENTRY_TYPE = 'SALE'"
+      )
+    ) {
+      const rows = getEffectiveEntries()
+        .filter((e) => e.ledger === 'general' && e.entry_type === 'sale')
+        .sort((a, b) => b.created_at.getTime() - a.created_at.getTime() || b.id - a.id)
+        .slice(0, 200)
+        .map((e) => ({
+          id: e.id,
+          amount_inr: e.amount_inr,
+          payment_mode: e.payment_mode,
+          created_at: e.created_at,
+        }));
+      return { rows, rowCount: rows.length };
+    }
+
     // computeCustomerBalance
     if (upper.includes('AS BALANCE_INR FROM EFFECTIVE_ENTRIES WHERE CUSTOMER_ID = $1')) {
       const customerId = Number(params[0]);
@@ -382,17 +399,19 @@ export function createMemoryPool(): pg.Pool {
       return { rows: [{ balance_inr }], rowCount: 1 };
     }
 
-    // Dashboard today summary
+    // Dashboard today summary (exact UTC bounds for IST calendar day)
     if (upper.includes('AS TODAY_CASH_INR')) {
-      const tz = String(params[0] || 'Asia/Kolkata');
-      const todayKey = getDateKeyInTz(new Date(), tz);
-      const todayEntries = getEffectiveEntries().filter(
-        (e) => getDateKeyInTz(e.created_at, tz) === todayKey
-      );
+      const startMs = new Date(String(params[0])).getTime();
+      const endMs = new Date(String(params[1])).getTime();
+      const todayEntries = getEffectiveEntries().filter((e) => {
+        const ts = e.created_at.getTime();
+        return ts >= startMs && ts < endMs;
+      });
       let today_cash_inr = 0;
       let today_upi_inr = 0;
       let today_credit_given_inr = 0;
-      let today_repayments_inr = 0;
+      let today_repayments_cash_inr = 0;
+      let today_repayments_upi_inr = 0;
 
       for (const e of todayEntries) {
         if (e.ledger === 'general' && e.entry_type === 'sale' && e.payment_mode === 'cash') {
@@ -402,7 +421,11 @@ export function createMemoryPool(): pg.Pool {
         } else if (e.ledger === 'khata' && e.entry_type === 'credit') {
           today_credit_given_inr += e.amount_inr;
         } else if (e.ledger === 'khata' && e.entry_type === 'repayment') {
-          today_repayments_inr += e.amount_inr;
+          if (e.payment_mode === 'upi') {
+            today_repayments_upi_inr += e.amount_inr;
+          } else {
+            today_repayments_cash_inr += e.amount_inr;
+          }
         }
       }
 
@@ -412,7 +435,8 @@ export function createMemoryPool(): pg.Pool {
             today_cash_inr,
             today_upi_inr,
             today_credit_given_inr,
-            today_repayments_inr,
+            today_repayments_cash_inr,
+            today_repayments_upi_inr,
           },
         ],
         rowCount: 1,

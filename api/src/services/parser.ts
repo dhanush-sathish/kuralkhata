@@ -1,12 +1,28 @@
 import type { AppConfig } from '../config.js';
-import type { LedgerItem, ParsedActionDraft, ParsedIntent, PaymentMode } from '../types.js';
+import type {
+  LedgerItem,
+  ParsedActionDraft,
+  ParsedIntent,
+  PaymentMode,
+  StrictVoiceParseJson,
+  VoiceParseIntent,
+  VoiceParsePaymentType,
+  VoiceParsedCancellation,
+  VoiceParsedItem,
+} from '../types.js';
+import { generateStrictVoiceParseJson } from './gemini.js';
+import { ALLOWED_UNITS, normalizeUnit } from './ledger.js';
 import { loadTamilLexicon, loadTamilSkillPrompt } from './skillLoader.js';
 
 export interface ParseExtractionResult {
   actions: ParsedActionDraft[];
+  cancellations: VoiceParsedCancellation[];
+  strict?: StrictVoiceParseJson;
   parser_mode: 'gemini' | 'rules';
   notice: string | null;
 }
+
+export const BASIC_MODE_NOTICE = 'AI parsing off, using basic mode';
 
 const AREA_KEYWORDS = [
   { regex: /\bkumaran(\s+road)?\b|குமரன்/i, area: 'Kumaran Road' },
@@ -15,6 +31,12 @@ const AREA_KEYWORDS = [
   { regex: /\btemple(\s+street)?\b|கோவில்/i, area: 'Temple Street' },
   { regex: /\bgandhi(\s+nagar)?\b|காந்தி/i, area: 'Gandhi Nagar' },
 ];
+
+const CANCEL_PHRASE_REGEX =
+  /வேண்டாம்|vendam|vendaam|cancel\s*பண்ணுங்க|cancel\s*pannunga|cancel\s*pannu|\bcancel\b|नहीं|\bnahi\b|நீக்கு|எடுத்துடு|\bremove\b/i;
+
+const EXPLICIT_CURRENCY_REGEX =
+  /(?:₹|rs\.?|inr)\s*\d|\d+(?:\.\d+)?\s*(?:rupees?|rupay|rooba|ruba|ruva|rs\.?|inr|ரூபாய்|ரூபா|ரூவா|ரூ)\b|(?:rupees?|rupay|rooba|ruba|ruva|ரூபாய்|ரூபா|ரூவா|ரூ)\s*\d/i;
 
 const EXTRA_NON_NAME_WORDS = [
   'general',
@@ -51,6 +73,10 @@ const EXTRA_NON_NAME_WORDS = [
   'undo',
   'cancel',
   'revert',
+  'remove',
+  'vendam',
+  'vendaam',
+  'nahi',
   'add',
   'check',
   'send',
@@ -71,6 +97,7 @@ const EXTRA_NON_NAME_WORDS = [
   'a',
   'an',
   'pannu',
+  'pannunga',
   'podu',
   'eludhu',
   'eludhiko',
@@ -130,6 +157,10 @@ const EXTRA_NON_NAME_WORDS = [
   'ரூ',
   'எவ்வளவு',
   'ரத்து',
+  'வேண்டாம்',
+  'நீக்கு',
+  'எடுத்துடு',
+  'பண்ணுங்க',
   'விற்பனை',
   'பண்ணு',
   'அனுப்பு',
@@ -137,6 +168,7 @@ const EXTRA_NON_NAME_WORDS = [
   'ரிமைண்டர்',
   'கடைசி',
   'பதிவை',
+  'नहीं',
 ];
 
 function getLexiconLookups() {
@@ -150,8 +182,13 @@ function getLexiconLookups() {
 
   // Sort item aliases longest-first so multi-word aliases like "பொன்னி அரிசி" match before "அரிசி"
   const itemAliases: Array<{ alias: string; normAlias: string; canonical: string; defaultUnit: string }> = [];
+  const synonymToCanonical = new Map<string, string>();
   for (const item of lex.items) {
+    synonymToCanonical.set(item.canonical.toLowerCase(), item.canonical);
+    synonymToCanonical.set(item.tamil.toLowerCase(), item.canonical);
     for (const syn of item.synonyms) {
+      synonymToCanonical.set(syn.toLowerCase(), item.canonical);
+      synonymToCanonical.set(normalizeAscii(syn), item.canonical);
       itemAliases.push({
         alias: syn,
         normAlias: normalizeAscii(syn),
@@ -179,7 +216,16 @@ function getLexiconLookups() {
     ...itemAliases.flatMap((it) => it.normAlias.split(/\s+/)),
   ]);
 
-  return { lex, numberValues, unitMap, itemAliases, fractions, fillerSet, nonNameWords };
+  return {
+    lex,
+    numberValues,
+    unitMap,
+    itemAliases,
+    synonymToCanonical,
+    fractions,
+    fillerSet,
+    nonNameWords,
+  };
 }
 
 export function normalizeAscii(input: string): string {
@@ -197,13 +243,149 @@ export function stripCustomerSuffixes(token: string): string {
     .trim();
 }
 
+export function extractAreaHint(clause: string): string | null {
+  for (const entry of AREA_KEYWORDS) {
+    if (entry.regex.test(clause)) {
+      return entry.area;
+    }
+  }
+  return null;
+}
+
+/**
+ * Normalizes a unit string using lexicon.units and standard ledger unit aliases.
+ * Returns null if the unit is invalid/unsupported.
+ */
+export function resolveValidUnit(rawUnit: unknown): string | null {
+  if (typeof rawUnit !== 'string') return null;
+  const trimmed = rawUnit.trim();
+  if (!trimmed) return null;
+  const { unitMap } = getLexiconLookups();
+  const mapped = unitMap[trimmed] ?? unitMap[normalizeAscii(trimmed)];
+  if (mapped && ALLOWED_UNITS.has(mapped)) {
+    return mapped;
+  }
+  try {
+    return normalizeUnit(trimmed);
+  } catch {
+    return null;
+  }
+}
+
+export function resolveCanonicalItemName(rawName: unknown): string | null {
+  if (typeof rawName !== 'string') return null;
+  const trimmed = rawName.trim();
+  if (!trimmed) return null;
+  const { synonymToCanonical } = getLexiconLookups();
+  const lower = trimmed.toLowerCase();
+  const ascii = normalizeAscii(trimmed);
+  return synonymToCanonical.get(lower) ?? synonymToCanonical.get(ascii) ?? lower;
+}
+
+/**
+ * Validates model output against strict JSON contract and ignores any item with invalid unit or quantity.
+ */
+export function validateStrictVoiceParseOutput(raw: unknown): StrictVoiceParseJson | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+
+  const rawIntent = typeof obj.intent === 'string' ? obj.intent.trim() : '';
+  const validIntents = new Set<VoiceParseIntent>(['sale', 'khata_payment', 'balance_query']);
+  if (!validIntents.has(rawIntent as VoiceParseIntent)) {
+    return null;
+  }
+  const intent = rawIntent as VoiceParseIntent;
+
+  let payment_type: VoiceParsePaymentType = null;
+  if (obj.payment_type === 'cash' || obj.payment_type === 'upi' || obj.payment_type === 'credit') {
+    payment_type = obj.payment_type;
+  }
+
+  const customer_name =
+    typeof obj.customer_name === 'string' && obj.customer_name.trim()
+      ? obj.customer_name.trim()
+      : null;
+
+  const items: VoiceParsedItem[] = [];
+  if (Array.isArray(obj.items)) {
+    for (const entry of obj.items) {
+      if (!entry || typeof entry !== 'object') continue;
+      const rec = entry as Record<string, unknown>;
+      const canonical = resolveCanonicalItemName(rec.canonical_item ?? rec.item);
+      if (!canonical) continue;
+
+      const rawQty = rec.quantity ?? rec.qty;
+      const qtyNum = typeof rawQty === 'number' ? rawQty : Number(rawQty);
+      if (!Number.isFinite(qtyNum) || qtyNum <= 0 || qtyNum > 10_000) {
+        continue;
+      }
+
+      const validUnit = resolveValidUnit(rec.unit);
+      if (!validUnit) {
+        continue;
+      }
+
+      const spokenAlias =
+        typeof rec.spoken_alias === 'string' && rec.spoken_alias.trim()
+          ? rec.spoken_alias.trim()
+          : canonical;
+
+      items.push({
+        canonical_item: canonical,
+        spoken_alias: spokenAlias,
+        quantity: Math.round(qtyNum * 1000) / 1000,
+        unit: validUnit,
+      });
+    }
+  }
+
+  const cancellations: VoiceParsedCancellation[] = [];
+  if (Array.isArray(obj.cancellations)) {
+    for (const entry of obj.cancellations) {
+      if (!entry || typeof entry !== 'object') continue;
+      const rec = entry as Record<string, unknown>;
+      const canonical = resolveCanonicalItemName(rec.canonical_item ?? rec.item);
+      if (!canonical) continue;
+
+      const cancelAll = Boolean(rec.cancel_all);
+      if (cancelAll) {
+        cancellations.push({
+          canonical_item: canonical,
+          cancel_all: true,
+          quantity_to_remove: null,
+        });
+      } else {
+        const rawRem = rec.quantity_to_remove;
+        const remNum = typeof rawRem === 'number' ? rawRem : Number(rawRem);
+        if (!Number.isFinite(remNum) || remNum <= 0 || remNum > 10_000) {
+          continue;
+        }
+        cancellations.push({
+          canonical_item: canonical,
+          cancel_all: false,
+          quantity_to_remove: Math.round(remNum * 1000) / 1000,
+        });
+      }
+    }
+  }
+
+  return {
+    customer_name,
+    items,
+    cancellations,
+    payment_type,
+    intent,
+  };
+}
+
 /**
  * Strips Tamil/Tanglish filler utterances ("ஆ...", "ம்ம்", "இன்னும்") while preserving commas
  * and meaningful tokens so downstream parsing stays clean.
  */
 export function stripFillers(input: string): string {
   const { fillerSet } = getLexiconLookups();
-  // Replace elongated hesitation sounds like "ஆ...", "ம்ம்..."
   const cleanedPunct = input.replace(/\.{2,}|…/g, ' ');
   const tokens = cleanedPunct.trim().split(/\s+/);
   const kept: string[] = [];
@@ -212,9 +394,7 @@ export function stripFillers(input: string): string {
     const core = tok.replace(/^[,;!?]+|[,;!?]+$/g, '');
     const coreNorm = normalizeAscii(core);
     if (!core) continue;
-    // Keep standalone "சரி" / "அப்புறம்" if it is the ONLY token (e.g. confirmation reply)
     if (tokens.length > 1 && (fillerSet.has(core) || fillerSet.has(coreNorm))) {
-      // Preserve trailing comma if attached to a stripped filler
       if (tok.endsWith(',') && kept.length > 0 && !kept[kept.length - 1].endsWith(',')) {
         kept[kept.length - 1] = `${kept[kept.length - 1]},`;
       }
@@ -261,7 +441,6 @@ export function convertSpokenNumbersToDigits(input: string): string {
       continue;
     }
 
-    // Consume contiguous number words as one composite number
     let total = 0;
     let current = 0;
     let j = i;
@@ -275,13 +454,10 @@ export function convertSpokenNumbersToDigits(input: string): string {
         current = 0;
       } else if (val === 100) {
         current = (current === 0 ? 1 : current) * 100;
-      } else if (val > 100 && val < 1000) {
-        current += val;
       } else {
         current += val;
       }
 
-      // Stop combining if this token ended with a comma/semicolon separating list items
       if (/[,;]$/.test(tokens[j])) {
         j++;
         break;
@@ -299,10 +475,9 @@ export function convertSpokenNumbersToDigits(input: string): string {
 }
 
 const ACTION_VERB_CUE =
-  /\b(podu|eludhiko|eludhu|add|sale|credit|paid|repay|repayment|thandhaanga|kuduthaanga|koduthaanga|kattitaanga|vandhuchu|balance|baakki|reminder|whatsapp|undo|cancel|cash|upi|gpay|ledger|account)\b|போடு|எழுதிக்கோ|எழுது|விற்பனை|கடன்|கொடுத்தாங்க|குடுத்தாங்க|தந்தாங்க|கட்டிட்டாங்க|வந்துச்சு|பாக்கி|ரத்து|கேஷ்|ரொக்கம்|யுபிஐ|கணக்கில்/i;
+  /\b(podu|eludhiko|eludhu|add|sale|credit|paid|repay|repayment|thandhaanga|kuduthaanga|koduthaanga|kattitaanga|vandhuchu|balance|baakki|reminder|whatsapp|undo|cash|upi|gpay|ledger|account)\b|போடு|எழுதிக்கோ|எழுது|விற்பனை|கடன்|கொடுத்தாங்க|குடுத்தாங்க|தந்தாங்க|கட்டிட்டாங்க|வந்துச்சு|பாக்கி|ரத்து|கேஷ்|ரொக்கம்|யுபிஐ|கணக்கில்/i;
 
 export function splitMultiCommands(rawText: string): string[] {
-  // Remove thousand-separator commas inside numbers like "1,380" BEFORE splitting
   const protectedText = rawText.replace(/(?<=\d),(?=\d{3}(?!\d))/g, '');
 
   const candidateParts = protectedText
@@ -310,9 +485,6 @@ export function splitMultiCommands(rawText: string): string[] {
     .map((s) => s.trim())
     .filter(Boolean);
 
-  // Only split on commas/conjunctions if multiple clauses carry distinct ledger action cues.
-  // A multi-item grocery list like "அஞ்சு கிலோ பருப்பு, பத்து கிலோ அரிசி, மூணு கிலோ வெங்காயம், ஒன்றரை கிலோ தக்காளி"
-  // must stay ONE single bill command with 4 items!
   const actionPartsCount = candidateParts.filter((p) => ACTION_VERB_CUE.test(p)).length;
   const primaryParts =
     candidateParts.length > 1 && actionPartsCount >= 2 ? candidateParts : [protectedText.trim()];
@@ -342,16 +514,21 @@ function detectPaymentMode(clause: string): PaymentMode | null {
   return null;
 }
 
-function extractItemsAndAmount(normalizedClause: string): {
-  items: LedgerItem[];
+interface ExtractedItemWithMeta extends LedgerItem {
+  spoken_alias: string;
+  hasExplicitQty: boolean;
+}
+
+function extractItemsAndAmountFromSegment(normalizedSegment: string): {
+  items: ExtractedItemWithMeta[];
   amount_inr: number | null;
 } {
   const { unitMap, itemAliases } = getLexiconLookups();
-  const rawTokens = normalizedClause.split(/\s+/).filter(Boolean);
+  const rawTokens = normalizedSegment.split(/\s+/).filter(Boolean);
   const cleanTokens = rawTokens.map((t) => t.replace(/^[,;!?]+|[,;!?]+$/g, ''));
   const normTokens = cleanTokens.map((t) => normalizeAscii(t));
 
-  const items: LedgerItem[] = [];
+  const items: ExtractedItemWithMeta[] = [];
   const qtyNumberIndices = new Set<number>();
   const consumedItemTokenIndices = new Set<number>();
 
@@ -371,11 +548,15 @@ function extractItemsAndAmount(normalizedClause: string): {
     return Number.isFinite(n) && n > 0 ? n : null;
   };
 
-  // Scan tokens left-to-right so item order matches the shopkeeper's spoken order
   for (let idx = 0; idx < cleanTokens.length; idx++) {
     if (consumedItemTokenIndices.has(idx)) continue;
 
-    let matchedEntry: { canonical: string; defaultUnit: string; span: number } | null = null;
+    let matchedEntry: {
+      alias: string;
+      canonical: string;
+      defaultUnit: string;
+      span: number;
+    } | null = null;
 
     for (const entry of itemAliases) {
       const aliasParts = entry.alias.split(/\s+/);
@@ -386,7 +567,12 @@ function extractItemsAndAmount(normalizedClause: string): {
       const sliceNorm = normTokens.slice(idx, idx + span).join(' ');
 
       if (sliceClean === entry.alias || sliceNorm === entry.normAlias) {
-        matchedEntry = { canonical: entry.canonical, defaultUnit: entry.defaultUnit, span };
+        matchedEntry = {
+          alias: sliceClean,
+          canonical: entry.canonical,
+          defaultUnit: entry.defaultUnit,
+          span,
+        };
         break;
       }
     }
@@ -401,7 +587,7 @@ function extractItemsAndAmount(normalizedClause: string): {
     let unit = matchedEntry.defaultUnit;
     let foundQty = false;
 
-    // Pattern 1: "<num> <unit> of <item>" (e.g. "2 packets of milk")
+    // Pattern 1: "<num> <unit> of <item>"
     if (idx >= 3 && normTokens[idx - 1] === 'of') {
       const num = parseNumToken(idx - 3);
       const u = lookupUnit(idx - 2);
@@ -413,7 +599,7 @@ function extractItemsAndAmount(normalizedClause: string): {
       }
     }
 
-    // Pattern 2: "<num> <unit> <item>" (e.g. "5 கிலோ பருப்பு", "1.5 கிலோ தக்காளி", "500 g paruppu")
+    // Pattern 2: "<num> <unit> <item>"
     if (!foundQty && idx >= 2) {
       const num = parseNumToken(idx - 2);
       const u = lookupUnit(idx - 1);
@@ -425,27 +611,30 @@ function extractItemsAndAmount(normalizedClause: string): {
       }
     }
 
-    // Pattern 3: "<num><unit> <item>" (e.g. "0.5kg rice") or "<num> <item>" (e.g. "4 சோப்பு")
+    // Pattern 3: "<num><unit> <item>" or "<num> <item>"
     if (!foundQty && idx >= 1) {
-      const glued = cleanTokens[idx - 1].match(/^(\d+(?:\.\d+)?)([a-zA-Z]+)$/);
-      if (glued && unitMap[glued[2].toLowerCase()]) {
+      const glued = cleanTokens[idx - 1].match(/^(\d+(?:\.\d+)?)([^\d\s]+)$/);
+      if (glued && (unitMap[glued[2]] || unitMap[glued[2].toLowerCase()])) {
         qty = Number(glued[1]);
-        unit = unitMap[glued[2].toLowerCase()];
+        unit = unitMap[glued[2]] || unitMap[glued[2].toLowerCase()];
         qtyNumberIndices.add(idx - 1);
         foundQty = true;
       } else {
         const num = parseNumToken(idx - 1);
         const prevWordIsMoney =
-          idx >= 2 && /^(?:rs\.?|inr|rupees?|rupay|rooba|ruba|ruva|ரூபாய்|ரூபா|ரூவா|ரூ)$/i.test(cleanTokens[idx - 2]);
+          idx >= 2 &&
+          /^(?:rs\.?|inr|rupees?|rupay|rooba|ruba|ruva|ரூபாய்|ரூபா|ரூவா|ரூ)$/i.test(
+            cleanTokens[idx - 2]
+          );
         const nextIsMoney =
           idx + matchedEntry.span < cleanTokens.length &&
           /^(?:rs\.?|inr|rupees?|rupay|rooba|ruba|ruva|ரூபாய்|ரூபா|ரூவா|ரூ)$/i.test(
             cleanTokens[idx + matchedEntry.span]
           );
-        if (num !== null && num <= 25 && !prevWordIsMoney && !nextIsMoney) {
-          // Treat small number directly before item as quantity if either there's another number OR unit is countable (soap/egg/etc.)
-          const allNums = normalizedClause.match(/\b\d+(?:\.\d+)?\b/g) || [];
-          if (allNums.length > 1 || !/\b(rupees?|rooba|rs|₹)\b|ரூபா|ரூவா|ரூபாய்/i.test(normalizedClause)) {
+        if (num !== null && !prevWordIsMoney && !nextIsMoney) {
+          const hasCurrencyCue = EXPLICIT_CURRENCY_REGEX.test(normalizedSegment);
+          const allNums = normalizedSegment.match(/\b\d+(?:\.\d+)?\b/g) || [];
+          if (allNums.length > 1 || !hasCurrencyCue) {
             qty = num;
             qtyNumberIndices.add(idx - 1);
             foundQty = true;
@@ -454,7 +643,7 @@ function extractItemsAndAmount(normalizedClause: string): {
       }
     }
 
-    // Pattern 4: "<item> <num> <unit>" (e.g. "பருப்பு 5 கிலோ")
+    // Pattern 4: "<item> <num> <unit>"
     const afterIdx = idx + matchedEntry.span;
     if (!foundQty && afterIdx + 1 < cleanTokens.length) {
       const num = parseNumToken(afterIdx);
@@ -467,14 +656,19 @@ function extractItemsAndAmount(normalizedClause: string): {
       }
     }
 
-    items.push({ item: matchedEntry.canonical, qty, unit });
+    items.push({
+      item: matchedEntry.canonical,
+      spoken_alias: matchedEntry.alias,
+      qty,
+      unit,
+      hasExplicitQty: foundQty,
+    });
   }
 
-  // Mark any "<number> <unit>" pair anywhere as quantity, not INR amount
   for (let i = 0; i < cleanTokens.length; i++) {
     const cleanTok = cleanTokens[i].replace(/^[₹]+|[.,!?]+$/g, '');
-    const gluedUnit = cleanTok.match(/^(\d+(?:\.\d+)?)([a-zA-Z]+)$/);
-    if (gluedUnit && unitMap[gluedUnit[2].toLowerCase()]) {
+    const gluedUnit = cleanTok.match(/^(\d+(?:\.\d+)?)([^\d\s]+)$/);
+    if (gluedUnit && (unitMap[gluedUnit[2]] || unitMap[gluedUnit[2].toLowerCase()])) {
       qtyNumberIndices.add(i);
     }
     if (/^\d+(?:\.\d+)?$/.test(cleanTok) && lookupUnit(i + 1)) {
@@ -482,7 +676,6 @@ function extractItemsAndAmount(normalizedClause: string): {
     }
   }
 
-  // Extract amount_inr: prefer numbers explicitly near currency markers, else remaining standalone integer
   let amount_inr: number | null = null;
   const currencyCandidates: number[] = [];
   const otherCandidates: number[] = [];
@@ -511,32 +704,126 @@ function extractItemsAndAmount(normalizedClause: string): {
 
   if (currencyCandidates.length > 0) {
     amount_inr = currencyCandidates[0];
-  } else if (otherCandidates.length > 0) {
+  } else if (items.length === 0 && otherCandidates.length > 0) {
+    // Only fall back to bare numbers as INR amount when NO grocery items were parsed.
+    // Prevents stray numbers like "10" in item orders from turning into ₹10 line prices.
     amount_inr = otherCandidates[0];
   }
 
   return { items, amount_inr };
 }
 
-function extractAreaHint(clause: string): string | null {
-  for (const entry of AREA_KEYWORDS) {
-    if (entry.regex.test(clause)) {
-      return entry.area;
+function extractItemsCancellationsAndAmount(normalizedClause: string): {
+  items: ExtractedItemWithMeta[];
+  cancellations: VoiceParsedCancellation[];
+  amount_inr: number | null;
+} {
+  // Split clause by commas/semicolons so mid-sentence cancellations like
+  // "5 kg rice, 2 kg dal, 1 kg dal cancel பண்ணுங்க" or "2 kg atta, thayir வேண்டாம்"
+  // cleanly separate ordered items from cancelled items.
+  const segments = normalizedClause
+    .split(/[,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (segments.length <= 1) {
+    if (CANCEL_PHRASE_REGEX.test(normalizedClause)) {
+      const seg = extractItemsAndAmountFromSegment(normalizedClause);
+      if (seg.items.length > 0) {
+        // If there are multiple items in one unpunctuated sentence ending with cancel,
+        // only the last item right before the cancel phrase is cancelled.
+        const lastItem = seg.items[seg.items.length - 1];
+        const earlierItems = seg.items.slice(0, -1);
+        return {
+          items: earlierItems,
+          cancellations: [
+            {
+              canonical_item: lastItem.item,
+              cancel_all: !lastItem.hasExplicitQty,
+              quantity_to_remove: lastItem.hasExplicitQty ? lastItem.qty : null,
+            },
+          ],
+          amount_inr: seg.amount_inr,
+        };
+      }
+    }
+    const whole = extractItemsAndAmountFromSegment(normalizedClause);
+    return { items: whole.items, cancellations: [], amount_inr: whole.amount_inr };
+  }
+
+  const allItems: ExtractedItemWithMeta[] = [];
+  const cancellations: VoiceParsedCancellation[] = [];
+  let amountInr: number | null = null;
+
+  for (const segText of segments) {
+    const seg = extractItemsAndAmountFromSegment(segText);
+    if (seg.amount_inr !== null && amountInr === null) {
+      amountInr = seg.amount_inr;
+    }
+    if (CANCEL_PHRASE_REGEX.test(segText) && seg.items.length > 0) {
+      for (const it of seg.items) {
+        cancellations.push({
+          canonical_item: it.item,
+          cancel_all: !it.hasExplicitQty,
+          quantity_to_remove: it.hasExplicitQty ? it.qty : null,
+        });
+      }
+    } else {
+      allItems.push(...seg.items);
     }
   }
-  return null;
+
+  // If the full clause had an explicit currency amount across segments, recover it
+  if (amountInr === null && EXPLICIT_CURRENCY_REGEX.test(normalizedClause)) {
+    const whole = extractItemsAndAmountFromSegment(normalizedClause);
+    amountInr = whole.amount_inr;
+  }
+
+  return { items: allItems, cancellations, amount_inr: amountInr };
+}
+
+export function applyCancellationsToItems(
+  items: LedgerItem[],
+  cancellations: VoiceParsedCancellation[]
+): LedgerItem[] {
+  if (!cancellations || cancellations.length === 0) return items;
+  const result = items.map((it) => ({ ...it }));
+
+  for (const cancel of cancellations) {
+    const target = cancel.canonical_item.toLowerCase();
+    if (cancel.cancel_all || !cancel.quantity_to_remove) {
+      for (let i = result.length - 1; i >= 0; i--) {
+        if (result[i].item.toLowerCase() === target) {
+          result.splice(i, 1);
+        }
+      }
+      continue;
+    }
+
+    let remainingToRemove = cancel.quantity_to_remove;
+    for (let i = result.length - 1; i >= 0 && remainingToRemove > 0; i--) {
+      if (result[i].item.toLowerCase() !== target) continue;
+      if (result[i].qty <= remainingToRemove + 1e-6) {
+        remainingToRemove -= result[i].qty;
+        result.splice(i, 1);
+      } else {
+        result[i].qty = Math.round((result[i].qty - remainingToRemove) * 1000) / 1000;
+        remainingToRemove = 0;
+      }
+    }
+  }
+
+  return result;
 }
 
 function extractPotentialCustomerName(clause: string): string | null {
   const { nonNameWords, lex } = getLexiconLookups();
 
-  // Check explicit #id first
   const hashMatch = clause.match(/#(\d+)/);
   if (hashMatch) {
     return `#${hashMatch[1]}`;
   }
 
-  // Check Tamil-script customer aliases from lexicon first (e.g. முருகன், செல்வி, கார்த்திக், அன்வர்)
   for (const [canonical, aliases] of Object.entries(lex.customer_aliases)) {
     for (const alias of aliases) {
       if (/[\u0B80-\u0BFF]/.test(alias) && clause.includes(alias)) {
@@ -545,7 +832,6 @@ function extractPotentialCustomerName(clause: string): string | null {
     }
   }
 
-  // Fallback: look for Tamil-script or Latin name tokens after stripping suffixes
   const tokens = clause.split(/\s+/);
   for (const tok of tokens) {
     const cleaned = tok.replace(/^[₹.,;!?]+|[.,;!?]+$/g, '');
@@ -554,7 +840,11 @@ function extractPotentialCustomerName(clause: string): string | null {
     if (!stripped) continue;
     const norm = normalizeAscii(stripped);
     if (nonNameWords.has(norm) || nonNameWords.has(stripped)) continue;
-    if (/^(kumaran|avinashi|bazaar|temple|gandhi|road|street|nagar|குமரன்|அவிநாசி|பஜார்|கோவில்|காந்தி)$/i.test(norm)) {
+    if (
+      /^(kumaran|avinashi|bazaar|temple|gandhi|road|street|nagar|குமரன்|அவிநாசி|பஜார்|கோவில்|காந்தி)$/i.test(
+        norm
+      )
+    ) {
       continue;
     }
     if (stripped.length >= 3) {
@@ -564,16 +854,36 @@ function extractPotentialCustomerName(clause: string): string | null {
   return null;
 }
 
-export function parseSingleClauseWithRules(rawClause: string): ParsedActionDraft {
+export function parseSingleClauseWithRules(rawClause: string): {
+  draft: ParsedActionDraft;
+  cancellations: VoiceParsedCancellation[];
+  strictItems: VoiceParsedItem[];
+} {
   const normalizedClause = convertSpokenNumbersToDigits(rawClause);
-  const { items, amount_inr } = extractItemsAndAmount(normalizedClause);
+  const { items: rawExtractedItems, cancellations, amount_inr } =
+    extractItemsCancellationsAndAmount(normalizedClause);
   const payment_mode = detectPaymentMode(normalizedClause);
   const areaHint = extractAreaHint(rawClause);
 
-  const hasUndo =
-    /\b(undo|revert|cancel)\b|cancel\s+pannu|thirumba\s+edu|ரத்து|கேன்சல்|அன்டூ/i.test(
+  const strictItems: VoiceParsedItem[] = rawExtractedItems.map((it) => ({
+    canonical_item: it.item,
+    spoken_alias: it.spoken_alias,
+    quantity: it.qty,
+    unit: it.unit,
+  }));
+
+  const netItems = applyCancellationsToItems(
+    rawExtractedItems.map((it) => ({ item: it.item, qty: it.qty, unit: it.unit })),
+    cancellations
+  );
+
+  const isWholeEntryUndo =
+    /\b(undo|revert)\b|last\s+entry\s+cancel|கடைசி\s*பதிவை\s*(?:ரத்து|கேன்சல்)|ரத்து\s*பண்ணு/i.test(
       normalizedClause
-    );
+    ) &&
+    rawExtractedItems.length === 0 &&
+    cancellations.length === 0;
+
   const hasReminder =
     /\b(reminder|whatsapp|remind)\b|ரிமைண்டர்|வாட்ஸ்அப்|நினைவூட்டல்/i.test(normalizedClause);
   const hasBalance =
@@ -599,7 +909,7 @@ export function parseSingleClauseWithRules(rawClause: string): ParsedActionDraft
   let ambiguous_khata_type = false;
   let confidence = 0.9;
 
-  if (hasUndo) {
+  if (isWholeEntryUndo) {
     intent = 'undo';
     confidence = 0.94;
   } else if (hasReminder) {
@@ -615,7 +925,7 @@ export function parseSingleClauseWithRules(rawClause: string): ParsedActionDraft
     ((payment_mode === 'cash' || payment_mode === 'upi') && !hasRepayment && !hasCreditCue)
   ) {
     intent = 'general_sale';
-    confidence = amount_inr || items.length > 0 ? 0.92 : 0.74;
+    confidence = amount_inr || netItems.length > 0 || cancellations.length > 0 ? 0.92 : 0.74;
   } else if (hasRepayment) {
     intent = 'khata_repayment';
     customer_name = extractPotentialCustomerName(rawClause);
@@ -623,199 +933,295 @@ export function parseSingleClauseWithRules(rawClause: string): ParsedActionDraft
   } else if (hasCreditCue || hasBaakkiOnly) {
     intent = 'khata_credit';
     customer_name = extractPotentialCustomerName(rawClause);
-    confidence = (amount_inr || items.length > 0) && customer_name ? 0.92 : 0.76;
-  } else if (items.length > 0 && !extractPotentialCustomerName(rawClause)) {
-    // e.g. "அஞ்சு கிலோ பருப்பு, ஆ... பத்து கிலோ அரிசி, மூணு கிலோ வெங்காயம், ஒன்றரை கிலோ தக்காளி"
+    confidence = (amount_inr || netItems.length > 0) && customer_name ? 0.92 : 0.76;
+  } else if ((netItems.length > 0 || cancellations.length > 0) && !extractPotentialCustomerName(rawClause)) {
     intent = 'general_sale';
-    confidence = amount_inr ? 0.9 : 0.86;
+    confidence = amount_inr ? 0.9 : 0.88;
   } else {
     customer_name = extractPotentialCustomerName(rawClause);
     intent = 'khata_credit';
     ambiguous_khata_type = Boolean(customer_name);
-    confidence = customer_name && (amount_inr || items.length > 0) ? 0.82 : 0.45;
+    confidence = customer_name && (amount_inr || netItems.length > 0) ? 0.82 : 0.45;
   }
 
   return {
-    intent,
-    customer_name,
-    customer_area_hint: areaHint,
-    items:
-      items.length > 0
-        ? items
-        : intent === 'general_sale'
-          ? [{ item: 'groceries', qty: 1, unit: 'unit' }]
-          : [],
-    amount_inr,
-    payment_mode:
-      intent === 'khata_credit'
-        ? 'credit'
-        : intent === 'general_sale' || intent === 'khata_repayment'
-          ? payment_mode
-          : null,
-    ambiguous_khata_type,
-    confidence,
-    raw_clause: rawClause,
+    draft: {
+      intent,
+      customer_name,
+      customer_area_hint: areaHint,
+      items:
+        netItems.length > 0
+          ? netItems
+          : intent === 'general_sale' && cancellations.length === 0
+            ? [{ item: 'groceries', qty: 1, unit: 'unit' }]
+            : [],
+      amount_inr,
+      payment_mode:
+        intent === 'khata_credit'
+          ? 'credit'
+          : intent === 'general_sale' || intent === 'khata_repayment'
+            ? payment_mode
+            : null,
+      ambiguous_khata_type,
+      confidence,
+      raw_clause: rawClause,
+    },
+    cancellations,
+    strictItems,
   };
 }
 
 export function parseWithRules(rawText: string): ParsedActionDraft[] {
   const clauses = splitMultiCommands(rawText);
   if (clauses.length === 0) return [];
-  return clauses.map(parseSingleClauseWithRules);
+  return clauses.map((c) => parseSingleClauseWithRules(c).draft);
 }
 
-const GEMINI_RESPONSE_SCHEMA = {
-  type: 'OBJECT',
-  properties: {
-    actions: {
-      type: 'ARRAY',
-      items: {
-        type: 'OBJECT',
-        properties: {
-          intent: {
-            type: 'STRING',
-            enum: [
-              'general_sale',
-              'khata_credit',
-              'khata_repayment',
-              'balance_query',
-              'whatsapp_reminder',
-              'undo',
-            ],
-          },
-          customer_name: { type: 'STRING', nullable: true },
-          customer_area_hint: { type: 'STRING', nullable: true },
-          items: {
-            type: 'ARRAY',
-            items: {
-              type: 'OBJECT',
-              properties: {
-                item: { type: 'STRING' },
-                qty: { type: 'NUMBER' },
-                unit: { type: 'STRING' },
-              },
-              required: ['item', 'qty', 'unit'],
-            },
-          },
-          amount_inr: { type: 'INTEGER', nullable: true },
-          payment_mode: {
-            type: 'STRING',
-            enum: ['cash', 'upi', 'credit'],
-            nullable: true,
-          },
-          confidence: { type: 'NUMBER' },
-        },
-        required: ['intent', 'items', 'confidence'],
+export function parseStrictVoiceWithRules(rawText: string): {
+  strict: StrictVoiceParseJson;
+  drafts: ParsedActionDraft[];
+} {
+  const clauses = splitMultiCommands(rawText);
+  if (clauses.length === 0) {
+    return {
+      strict: {
+        customer_name: null,
+        items: [],
+        cancellations: [],
+        payment_type: null,
+        intent: 'sale',
       },
-    },
-  },
-  required: ['actions'],
-};
+      drafts: [],
+    };
+  }
 
-export async function extractActions(
+  const parsedClauses = clauses.map((c) => parseSingleClauseWithRules(c));
+  const primary = parsedClauses[0].draft;
+
+  const intent: VoiceParseIntent =
+    primary.intent === 'balance_query'
+      ? 'balance_query'
+      : primary.intent === 'khata_repayment'
+        ? 'khata_payment'
+        : 'sale';
+
+  const payment_type: VoiceParsePaymentType =
+    primary.intent === 'khata_credit'
+      ? 'credit'
+      : primary.payment_mode === 'cash' || primary.payment_mode === 'upi' || primary.payment_mode === 'credit'
+        ? primary.payment_mode
+        : null;
+
+  const allStrictItems = parsedClauses.flatMap((p) => p.strictItems);
+  const allCancellations = parsedClauses.flatMap((p) => p.cancellations);
+
+  return {
+    strict: {
+      customer_name: primary.customer_name ?? null,
+      items: allStrictItems,
+      cancellations: allCancellations,
+      payment_type,
+      intent,
+    },
+    drafts: parsedClauses.map((p) => p.draft),
+  };
+}
+
+function strictVoiceJsonToDraft(strict: StrictVoiceParseJson, rawText: string): ParsedActionDraft {
+  const netItems = applyCancellationsToItems(
+    strict.items.map((it) => ({
+      item: it.canonical_item,
+      qty: it.quantity,
+      unit: it.unit,
+    })),
+    strict.cancellations
+  );
+
+  // Extract explicit currency-marked amount (e.g. "200 ரூபா") if spoken
+  const normalized = convertSpokenNumbersToDigits(rawText);
+  let explicitAmount: number | null = null;
+  if (EXPLICIT_CURRENCY_REGEX.test(normalized)) {
+    const seg = extractItemsAndAmountFromSegment(normalized);
+    explicitAmount = seg.amount_inr;
+  } else if (netItems.length === 0) {
+    const seg = extractItemsAndAmountFromSegment(normalized);
+    explicitAmount = seg.amount_inr;
+  }
+
+  let intent: ParsedIntent = 'general_sale';
+  if (strict.intent === 'balance_query') {
+    intent = 'balance_query';
+  } else if (strict.intent === 'khata_payment') {
+    intent = 'khata_repayment';
+  } else if (strict.payment_type === 'credit' || (strict.customer_name && strict.payment_type === null && netItems.length === 0)) {
+    intent = 'khata_credit';
+  } else {
+    intent = 'general_sale';
+  }
+
+  const areaHint = extractAreaHint(`${rawText} ${strict.customer_name || ''}`);
+
+  return {
+    intent,
+    customer_name: strict.customer_name,
+    customer_area_hint: areaHint,
+    items:
+      netItems.length > 0
+        ? netItems
+        : intent === 'general_sale' && strict.cancellations.length === 0
+          ? [{ item: 'groceries', qty: 1, unit: 'unit' }]
+          : [],
+    amount_inr: explicitAmount,
+    payment_mode:
+      intent === 'khata_credit'
+        ? 'credit'
+        : strict.payment_type === 'cash' || strict.payment_type === 'upi'
+          ? strict.payment_type
+          : null,
+    confidence: 0.92,
+    raw_clause: rawText,
+  };
+}
+
+export async function parseVoiceTranscriptStrict(
   text: string,
   config: Pick<AppConfig, 'geminiApiKey' | 'geminiModel'>,
-  fetchImpl: typeof fetch = globalThis.fetch
-): Promise<ParseExtractionResult> {
+  fetchImpl?: typeof fetch
+): Promise<{
+  strict: StrictVoiceParseJson;
+  parser_mode: 'gemini' | 'rules';
+  notice: string | null;
+}> {
   const trimmed = text.trim();
-  if (!trimmed) {
+  const fallback = parseStrictVoiceWithRules(trimmed);
+
+  if (!trimmed || !config.geminiApiKey) {
     return {
-      actions: [],
+      strict: fallback.strict,
       parser_mode: 'rules',
-      notice: 'Empty input',
+      notice: BASIC_MODE_NOTICE,
     };
   }
 
-  if (!config.geminiApiKey) {
-    return {
-      actions: parseWithRules(trimmed),
-      parser_mode: 'rules',
-      notice: 'Key not set - using built-in Tamil lexicon parser',
-    };
-  }
-
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    config.geminiModel || 'gemini-2.5-flash'
-  )}:generateContent?key=${encodeURIComponent(config.geminiApiKey)}`;
-
-  const skillContext = loadTamilSkillPrompt();
+  const systemInstruction = loadTamilSkillPrompt();
 
   try {
-    const res = await fetchImpl(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(12_000),
-      body: JSON.stringify({
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: `${skillContext}\n\nUtterance: ${trimmed}` }],
-          },
-        ],
-        generationConfig: {
-          temperature: 0.1,
-          responseMimeType: 'application/json',
-          responseSchema: GEMINI_RESPONSE_SCHEMA,
-        },
-      }),
-    });
+    let rawJsonText = '';
+    if (fetchImpl) {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        config.geminiModel || 'gemini-2.5-flash'
+      )}:generateContent?key=${encodeURIComponent(config.geminiApiKey)}`;
+      const res = await fetchImpl(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(12_000),
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemInstruction }] },
+          contents: [{ role: 'user', parts: [{ text: trimmed }] }],
+          generationConfig: { responseMimeType: 'application/json' },
+        }),
+      });
+      if (!res.ok) {
+        return {
+          strict: fallback.strict,
+          parser_mode: 'rules',
+          notice: BASIC_MODE_NOTICE,
+        };
+      }
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      rawJsonText = (data?.candidates?.[0]?.content?.parts?.[0]?.text ?? '').trim();
+    } else {
+      rawJsonText = await generateStrictVoiceParseJson({
+        apiKey: config.geminiApiKey,
+        model: config.geminiModel || 'gemini-2.5-flash',
+        systemInstruction,
+        transcript: trimmed,
+      });
+    }
 
-    if (!res.ok) {
+    if (!rawJsonText) {
       return {
-        actions: parseWithRules(trimmed),
+        strict: fallback.strict,
         parser_mode: 'rules',
-        notice: `Gemini API returned ${res.status} - fell back to built-in parser`,
+        notice: BASIC_MODE_NOTICE,
       };
     }
 
-    const data = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    const rawJson = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!rawJson) {
+    const parsedRaw = JSON.parse(rawJsonText);
+    const validated = validateStrictVoiceParseOutput(parsedRaw);
+    if (!validated) {
       return {
-        actions: parseWithRules(trimmed),
+        strict: fallback.strict,
         parser_mode: 'rules',
-        notice: 'Gemini returned empty payload - fell back to built-in parser',
+        notice: BASIC_MODE_NOTICE,
       };
     }
-
-    const parsed = JSON.parse(rawJson) as { actions?: ParsedActionDraft[] };
-    if (!parsed || !Array.isArray(parsed.actions) || parsed.actions.length === 0) {
-      return {
-        actions: parseWithRules(trimmed),
-        parser_mode: 'rules',
-        notice: 'Gemini returned no actions - fell back to built-in parser',
-      };
-    }
-
-    const sanitized: ParsedActionDraft[] = parsed.actions.map((a) => ({
-      intent: a.intent,
-      customer_name: a.customer_name ?? null,
-      customer_area_hint: a.customer_area_hint ?? null,
-      items: Array.isArray(a.items) ? a.items : [],
-      amount_inr:
-        typeof a.amount_inr === 'number' && Number.isFinite(a.amount_inr) && a.amount_inr > 0
-          ? Math.round(a.amount_inr)
-          : null,
-      payment_mode: a.payment_mode ?? null,
-      confidence:
-        typeof a.confidence === 'number' && Number.isFinite(a.confidence)
-          ? Math.max(0, Math.min(1, a.confidence))
-          : 0.85,
-      raw_clause: trimmed,
-    }));
 
     return {
-      actions: sanitized,
+      strict: validated,
       parser_mode: 'gemini',
       notice: null,
     };
   } catch {
     return {
-      actions: parseWithRules(trimmed),
+      strict: fallback.strict,
       parser_mode: 'rules',
-      notice: 'Gemini unavailable - fell back to built-in parser',
+      notice: BASIC_MODE_NOTICE,
     };
   }
+}
+
+export async function extractActions(
+  text: string,
+  config: Pick<AppConfig, 'geminiApiKey' | 'geminiModel'>,
+  fetchImpl?: typeof fetch
+): Promise<ParseExtractionResult> {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return {
+      actions: [],
+      cancellations: [],
+      parser_mode: 'rules',
+      notice: BASIC_MODE_NOTICE,
+    };
+  }
+
+  const ruleFallback = parseStrictVoiceWithRules(trimmed);
+
+  // Preserve deterministic multi-action splitting and explicit undo/whatsapp commands
+  const clauses = splitMultiCommands(trimmed);
+  const isCompoundOrSpecial =
+    clauses.length > 1 ||
+    /\b(undo|revert|whatsapp|reminder)\b|கடைசி\s*பதிவை\s*ரத்து|வாட்ஸ்அப்|ரிமைண்டர்/i.test(trimmed);
+
+  if (!config.geminiApiKey || isCompoundOrSpecial) {
+    return {
+      actions: ruleFallback.drafts,
+      cancellations: ruleFallback.strict.cancellations,
+      strict: ruleFallback.strict,
+      parser_mode: 'rules',
+      notice: config.geminiApiKey ? null : BASIC_MODE_NOTICE,
+    };
+  }
+
+  const geminiResult = await parseVoiceTranscriptStrict(trimmed, config, fetchImpl);
+  if (geminiResult.parser_mode === 'rules') {
+    return {
+      actions: ruleFallback.drafts,
+      cancellations: ruleFallback.strict.cancellations,
+      strict: ruleFallback.strict,
+      parser_mode: 'rules',
+      notice: geminiResult.notice,
+    };
+  }
+
+  return {
+    actions: [strictVoiceJsonToDraft(geminiResult.strict, trimmed)],
+    cancellations: geminiResult.strict.cancellations,
+    strict: geminiResult.strict,
+    parser_mode: 'gemini',
+    notice: null,
+  };
 }

@@ -6,6 +6,7 @@ import type {
   ParsedActionDraft,
   PendingClarification,
   ResolvedAction,
+  VoiceParsedCancellation,
 } from '../types.js';
 import { formatInr, formatItemsSummary } from '../utils/format.js';
 import {
@@ -13,7 +14,7 @@ import {
   list_customers,
   query_customer_balance,
 } from './ledger.js';
-import { normalizeAscii, stripCustomerSuffixes } from './parser.js';
+import { extractAreaHint, normalizeAscii, stripCustomerSuffixes } from './parser.js';
 
 export interface ParseResolveResponse {
   status: 'needs_repeat' | 'needs_clarification' | 'ready' | 'completed_readonly';
@@ -22,6 +23,7 @@ export interface ParseResolveResponse {
   message_ta: string;
   message_en: string;
   actions: ResolvedAction[];
+  cancellations?: VoiceParsedCancellation[];
   pending: PendingClarification | null;
 }
 
@@ -43,6 +45,11 @@ function matchCustomersForDraft(
   const candidateTerms: string[] = [];
   if (rawName) {
     candidateTerms.push(normalizeAscii(stripCustomerSuffixes(rawName)));
+    for (const tok of rawName.split(/\s+/)) {
+      const cleaned = stripCustomerSuffixes(tok.replace(/^[₹.,!?]+|[.,!?]+$/g, ''));
+      const norm = normalizeAscii(cleaned);
+      if (norm.length >= 3) candidateTerms.push(norm);
+    }
   }
   for (const tok of clause.split(/\s+/)) {
     const cleaned = stripCustomerSuffixes(tok.replace(/^[₹.,!?]+|[.,!?]+$/g, ''));
@@ -59,8 +66,10 @@ function matchCustomersForDraft(
     );
   });
 
-  if (matched.length > 1 && draft.customer_area_hint) {
-    const hint = normalizeAscii(draft.customer_area_hint);
+  const effectiveAreaHint =
+    draft.customer_area_hint || extractAreaHint(`${clause} ${rawName}`.trim());
+  if (matched.length > 1 && effectiveAreaHint) {
+    const hint = normalizeAscii(effectiveAreaHint);
     const areaFiltered = matched.filter((c) => normalizeAscii(c.area).includes(hint));
     if (areaFiltered.length > 0) {
       matched = areaFiltered;
@@ -140,9 +149,17 @@ function applyShortAnswerToPending(
         return { updatedDraft: draft };
       }
     }
-    // Check area match against candidates
+    // Check area match against candidates (English or Tamil street hints)
     if (pending.candidates) {
-      const byArea = pending.candidates.find((c) => normalizeAscii(c.area).includes(norm));
+      const inferredArea = extractAreaHint(trimmed);
+      const areaTerm = inferredArea ? normalizeAscii(inferredArea) : norm;
+      const byArea = pending.candidates.find((c) => {
+        const areaNorm = normalizeAscii(c.area);
+        return (
+          areaNorm.includes(areaTerm) ||
+          (areaTerm.length >= 3 && areaTerm.split(/\s+/).some((w) => w.length >= 3 && areaNorm.includes(w)))
+        );
+      });
       if (byArea) {
         draft.customer_name = `#${byArea.id}`;
         draft.customer_area_hint = byArea.area;
@@ -201,13 +218,23 @@ export async function resolveActions(params: {
   pool: pg.Pool;
   shopName: string;
   drafts: ParsedActionDraft[];
+  cancellations?: VoiceParsedCancellation[];
   sttConfidence?: number;
   pendingContext?: PendingClarification | null;
   rawText: string;
   parserMode: 'gemini' | 'rules';
   notice: string | null;
 }): Promise<ParseResolveResponse> {
-  const { pool, shopName, sttConfidence, pendingContext, rawText, parserMode, notice } = params;
+  const {
+    pool,
+    shopName,
+    sttConfidence,
+    pendingContext,
+    rawText,
+    parserMode,
+    notice,
+    cancellations = [],
+  } = params;
   const customers = await list_customers('', { pool });
 
   // Handle short-answer continuation if pendingContext was supplied
@@ -225,6 +252,7 @@ export async function resolveActions(params: {
         message_ta: 'சரி, ரத்து செய்யப்பட்டது.',
         message_en: 'Okay, cancelled.',
         actions: [],
+        cancellations: [],
         pending: null,
       };
     }
@@ -244,11 +272,24 @@ export async function resolveActions(params: {
       message_ta: 'குரல் தெளிவாகக் கேட்கவில்லை. தயவுசெய்து மீண்டும் சொல்லவும்.',
       message_en: 'Voice recognition confidence was too low. Please repeat clearly.',
       actions: [],
+      cancellations,
       pending: null,
     };
   }
 
   if (draftsToProcess.length === 0) {
+    if (cancellations.length > 0) {
+      return {
+        status: 'completed_readonly',
+        parser_mode: parserMode,
+        notice,
+        message_ta: 'பொருள் பில்லிலிருந்து நீக்கப்பட்டது.',
+        message_en: 'Cancelled item removed from bill.',
+        actions: [],
+        cancellations,
+        pending: null,
+      };
+    }
     return {
       status: 'needs_repeat',
       parser_mode: parserMode,
@@ -256,6 +297,7 @@ export async function resolveActions(params: {
       message_ta: 'புரியவில்லை. மீண்டும் சொல்லவும் அல்லது தட்டச்சு செய்யவும்.',
       message_en: 'Could not understand the command. Please repeat or type clearly.',
       actions: [],
+      cancellations: [],
       pending: null,
     };
   }
@@ -303,6 +345,19 @@ export async function resolveActions(params: {
 
     // 2. GENERAL SALE
     if (draft.intent === 'general_sale') {
+      if (cancellations.length > 0 && draft.items.length === 0 && (!draft.amount_inr || draft.amount_inr <= 0)) {
+        return {
+          status: 'completed_readonly',
+          parser_mode: parserMode,
+          notice,
+          message_ta: 'பொருள் பில்லிலிருந்து நீக்கப்பட்டது.',
+          message_en: 'Cancelled item removed from bill.',
+          actions: resolved,
+          cancellations,
+          pending: null,
+        };
+      }
+
       if (!draft.amount_inr || draft.amount_inr <= 0) {
         const qEn = 'What is the sale amount in Rs?';
         const qTa = 'விற்பனை தொகை எவ்வளவு ரூபாய்?';
@@ -313,6 +368,7 @@ export async function resolveActions(params: {
           message_ta: qTa,
           message_en: qEn,
           actions: resolved,
+          cancellations,
           pending: buildClarification(
             actionIndex,
             'missing_amount',
@@ -407,8 +463,10 @@ export async function resolveActions(params: {
 
     if (matched.length > 1) {
       const candidates = matched.map(toCandidate);
-      const qEn = `Found ${matched.length} customers named ${matched[0].name}. Which one?`;
-      const qTa = `${matched[0].name_ta} பெயரில் ${matched.length} பேர் உள்ளனர். யார்?`;
+      const streetListEn = candidates.map((c) => c.area).join(' or ');
+      const streetListTa = candidates.map((c) => c.area).join(' / ');
+      const qEn = `Two customers named ${matched[0].name} — which street: ${streetListEn}?`;
+      const qTa = `${matched[0].name_ta} பெயரில் ${matched.length} பேர் உள்ளனர் — எந்த தெரு (${streetListTa})?`;
       return {
         status: 'needs_clarification',
         parser_mode: parserMode,
@@ -416,6 +474,7 @@ export async function resolveActions(params: {
         message_ta: qTa,
         message_en: qEn,
         actions: resolved,
+        cancellations,
         pending: buildClarification(
           actionIndex,
           'disambiguate_customer',
@@ -425,7 +484,7 @@ export async function resolveActions(params: {
           qEn,
           qTa,
           candidates.map((c) => ({
-            label: `${c.name} (${c.area}) • Due ₹${formatInr(c.balance_inr)}`,
+            label: `${c.name} — ${c.area} • Due ₹${formatInr(c.balance_inr)}`,
             value: `#${c.id}`,
           })),
           candidates
@@ -626,6 +685,7 @@ export async function resolveActions(params: {
       message_ta: resolved.map((r) => r.summary_ta).join(' '),
       message_en: resolved.map((r) => r.summary_en).join(' '),
       actions: resolved,
+      cancellations,
       pending: null,
     };
   }
@@ -637,6 +697,7 @@ export async function resolveActions(params: {
     message_ta: resolved.map((r) => r.summary_ta).join(' + ') + '. சரியா?',
     message_en: resolved.map((r) => r.summary_en).join(' + ') + '. Correct?',
     actions: resolved,
+    cancellations,
     pending: null,
   };
 }

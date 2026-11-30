@@ -128,6 +128,29 @@ export interface PendingClarification {
   quick_replies: QuickReplyOption[];
 }
 
+export interface VoiceParsedItem {
+  canonical_item: string;
+  spoken_alias: string;
+  quantity: number;
+  unit: string;
+}
+
+export interface VoiceParsedCancellation {
+  canonical_item: string;
+  cancel_all: boolean;
+  quantity_to_remove: number | null;
+}
+
+export interface StrictVoiceParseResponse {
+  customer_name: string | null;
+  items: VoiceParsedItem[];
+  cancellations: VoiceParsedCancellation[];
+  payment_type: 'cash' | 'upi' | 'credit' | null;
+  intent: 'sale' | 'khata_payment' | 'balance_query';
+  parser_mode: 'gemini' | 'rules';
+  notice: string | null;
+}
+
 export interface ParseResponse {
   status: 'needs_repeat' | 'needs_clarification' | 'ready' | 'completed_readonly';
   parser_mode: 'gemini' | 'rules';
@@ -135,6 +158,7 @@ export interface ParseResponse {
   message_ta: string;
   message_en: string;
   actions: ResolvedAction[];
+  cancellations?: VoiceParsedCancellation[];
   pending: PendingClarification | null;
 }
 

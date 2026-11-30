@@ -27,6 +27,7 @@ export interface TamilShopLexicon {
     whatsapp_reminder: string[];
     undo: string[];
   };
+  cancel_phrases?: string[];
   fillers: string[];
   customer_aliases: Record<string, string[]>;
 }
@@ -69,9 +70,12 @@ const FALLBACK_LEXICON: TamilShopLexicon = {
   },
   items: [
     { canonical: 'rice', tamil: 'அரிசி', defaultUnit: 'kg', defaultPriceInr: 65, synonyms: ['அரிசி', 'rice'] },
-    { canonical: 'toor dal', tamil: 'பருப்பு', defaultUnit: 'kg', defaultPriceInr: 160, synonyms: ['பருப்பு', 'toor dal'] },
+    { canonical: 'toor dal', tamil: 'பருப்பு', defaultUnit: 'kg', defaultPriceInr: 160, synonyms: ['பருப்பு', 'toor dal', 'dal'] },
     { canonical: 'onion', tamil: 'வெங்காயம்', defaultUnit: 'kg', defaultPriceInr: 45, synonyms: ['வெங்காயம்', 'onion'] },
     { canonical: 'tomato', tamil: 'தக்காளி', defaultUnit: 'kg', defaultPriceInr: 40, synonyms: ['தக்காளி', 'tomato'] },
+    { canonical: 'wheat flour', tamil: 'கோதுமை மாவு', defaultUnit: 'kg', defaultPriceInr: 55, synonyms: ['கோதுமை மாவு', 'ஆட்டா', 'atta', 'wheat flour'] },
+    { canonical: 'sugar', tamil: 'சீனி', defaultUnit: 'kg', defaultPriceInr: 48, synonyms: ['சீனி', 'சர்க்கரை', 'cheeni', 'sugar'] },
+    { canonical: 'curd', tamil: 'தயிர்', defaultUnit: 'packet', defaultPriceInr: 30, synonyms: ['தயிர்', 'thayir', 'dahi', 'curd'] },
   ],
   money_words: ['ரூபா', 'ரூவா', 'ரூபாய்', 'rupees', 'rs'],
   intents: {
@@ -83,12 +87,13 @@ const FALLBACK_LEXICON: TamilShopLexicon = {
     whatsapp_reminder: ['வாட்ஸ்அப்', 'whatsapp', 'reminder'],
     undo: ['ரத்து', 'undo'],
   },
+  cancel_phrases: ['வேண்டாம்', 'cancel பண்ணுங்க', 'नहीं', 'vendam', 'cancel', 'nahi'],
   fillers: ['ஆ', 'ம்ம்', 'அப்புறம்', 'இன்னும்', 'சரி'],
   customer_aliases: {},
 };
 
-let cachedSkillMd: string | null = null;
-let cachedLexicon: TamilShopLexicon | null = null;
+let cachedSkillMd: { mtimeMs: number; content: string } | null = null;
+let cachedLexicon: { mtimeMs: number; content: TamilShopLexicon } | null = null;
 
 function resolveSkillDir(): string | null {
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -107,35 +112,60 @@ function resolveSkillDir(): string | null {
 }
 
 export function loadTamilSkillPrompt(): string {
-  if (cachedSkillMd !== null) return cachedSkillMd;
   const dir = resolveSkillDir();
   if (dir) {
     const filePath = path.join(dir, 'SKILL.md');
     if (fs.existsSync(filePath)) {
-      cachedSkillMd = fs.readFileSync(filePath, 'utf8');
-      return cachedSkillMd;
+      try {
+        const stat = fs.statSync(filePath);
+        if (cachedSkillMd && cachedSkillMd.mtimeMs === stat.mtimeMs) {
+          return cachedSkillMd.content;
+        }
+        const content = fs.readFileSync(filePath, 'utf8');
+        cachedSkillMd = { mtimeMs: stat.mtimeMs, content };
+        return content;
+      } catch {
+        // fall through to cached or fallback
+      }
     }
   }
-  cachedSkillMd =
-    'You extract structured grocery shop ledger actions from Tamil, Tanglish, or English speech. Strip fillers, convert spoken Tamil numbers/fractions, preserve all items in a multi-item list, and never invent missing amounts.';
-  return cachedSkillMd;
+  return (
+    cachedSkillMd?.content ||
+    'You extract structured grocery shop ledger JSON from Tamil, Tanglish, or English speech. Strip fillers, convert spoken Tamil numbers/fractions, preserve all items, record mid-sentence cancellations, and never invent missing values.'
+  );
+}
+
+export function saveTamilSkillPrompt(content: string): { saved: boolean; content: string } {
+  const trimmed = content.trim();
+  const dir = resolveSkillDir();
+  if (dir) {
+    const filePath = path.join(dir, 'SKILL.md');
+    fs.writeFileSync(filePath, `${trimmed}\n`, 'utf8');
+    const stat = fs.statSync(filePath);
+    cachedSkillMd = { mtimeMs: stat.mtimeMs, content: `${trimmed}\n` };
+    return { saved: true, content: cachedSkillMd.content };
+  }
+  cachedSkillMd = { mtimeMs: Date.now(), content: `${trimmed}\n` };
+  return { saved: false, content: cachedSkillMd.content };
 }
 
 export function loadTamilLexicon(): TamilShopLexicon {
-  if (cachedLexicon !== null) return cachedLexicon;
   const dir = resolveSkillDir();
   if (dir) {
     const filePath = path.join(dir, 'lexicon.json');
     if (fs.existsSync(filePath)) {
       try {
+        const stat = fs.statSync(filePath);
+        if (cachedLexicon && cachedLexicon.mtimeMs === stat.mtimeMs) {
+          return cachedLexicon.content;
+        }
         const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as TamilShopLexicon;
-        cachedLexicon = parsed;
-        return cachedLexicon;
+        cachedLexicon = { mtimeMs: stat.mtimeMs, content: parsed };
+        return parsed;
       } catch (err) {
         console.warn('[skill] Failed to parse lexicon.json, using fallback:', err);
       }
     }
   }
-  cachedLexicon = FALLBACK_LEXICON;
-  return cachedLexicon;
+  return cachedLexicon?.content || FALLBACK_LEXICON;
 }

@@ -53,16 +53,17 @@ export const DEFAULT_LEXICON: TamilShopLexicon = {
     { canonical: 'onion', tamil: 'வெங்காயம்', defaultUnit: 'kg', defaultPriceInr: 45, synonyms: ['வெங்காயம்', 'vengayam', 'onion'] },
     { canonical: 'tomato', tamil: 'தக்காளி', defaultUnit: 'kg', defaultPriceInr: 40, synonyms: ['தக்காளி', 'thakkali', 'tomato'] },
     { canonical: 'cooking oil', tamil: 'எண்ணெய்', defaultUnit: 'litre', defaultPriceInr: 185, synonyms: ['எண்ணெய்', 'ennai', 'cooking oil', 'oil'] },
-    { canonical: 'sugar', tamil: 'சீனி', defaultUnit: 'kg', defaultPriceInr: 48, synonyms: ['சீனி', 'சர்க்கரை', 'seeni', 'sakkarai', 'sugar'] },
+    { canonical: 'sugar', tamil: 'சீனி', defaultUnit: 'kg', defaultPriceInr: 48, synonyms: ['சீனி', 'சர்க்கரை', 'seeni', 'sakkarai', 'cheeni', 'sugar'] },
     { canonical: 'salt', tamil: 'உப்பு', defaultUnit: 'packet', defaultPriceInr: 25, synonyms: ['உப்பு', 'uppu', 'salt'] },
     { canonical: 'milk', tamil: 'பால்', defaultUnit: 'packet', defaultPriceInr: 45, synonyms: ['பால்', 'paal', 'milk'] },
+    { canonical: 'curd', tamil: 'தயிர்', defaultUnit: 'packet', defaultPriceInr: 30, synonyms: ['தயிர்', 'thayir', 'dahi', 'curd'] },
     { canonical: 'maida', tamil: 'மைதா', defaultUnit: 'kg', defaultPriceInr: 50, synonyms: ['மைதா', 'maida'] },
     { canonical: 'rava', tamil: 'ரவை', defaultUnit: 'kg', defaultPriceInr: 60, synonyms: ['ரவை', 'rava', 'sooji'] },
     { canonical: 'coffee', tamil: 'காபித்தூள்', defaultUnit: 'packet', defaultPriceInr: 120, synonyms: ['காபித்தூள்', 'காபி', 'coffee'] },
     { canonical: 'tea', tamil: 'டீத்தூள்', defaultUnit: 'packet', defaultPriceInr: 110, synonyms: ['டீத்தூள்', 'டீ', 'tea'] },
     { canonical: 'soap', tamil: 'சோப்பு', defaultUnit: 'piece', defaultPriceInr: 35, synonyms: ['சோப்பு', 'soap'] },
     { canonical: 'chilli powder', tamil: 'மிளகாய்த்தூள்', defaultUnit: 'packet', defaultPriceInr: 90, synonyms: ['மிளகாய்த்தூள்', 'chilli powder'] },
-    { canonical: 'wheat flour', tamil: 'கோதுமை மாவு', defaultUnit: 'kg', defaultPriceInr: 55, synonyms: ['கோதுமை மாவு', 'atta', 'wheat flour'] },
+    { canonical: 'wheat flour', tamil: 'கோதுமை மாவு', defaultUnit: 'kg', defaultPriceInr: 55, synonyms: ['கோதுமை மாவு', 'ஆட்டா', 'atta', 'wheat flour'] },
     { canonical: 'tamarind', tamil: 'புளி', defaultUnit: 'kg', defaultPriceInr: 160, synonyms: ['புளி', 'puli', 'tamarind'] },
     { canonical: 'egg', tamil: 'முட்டை', defaultUnit: 'dozen', defaultPriceInr: 84, synonyms: ['முட்டை', 'egg'] },
     { canonical: 'biscuit', tamil: 'பிஸ்கட்', defaultUnit: 'packet', defaultPriceInr: 20, synonyms: ['பிஸ்கட்', 'biscuit'] },
@@ -141,9 +142,17 @@ export function saveStoredPriceList(priceList: PriceListMap): void {
 }
 
 export function getTamilItemLabel(canonical: string, lexicon: TamilShopLexicon, priceList?: PriceListMap): string {
-  const fromPrice = priceList?.[canonical]?.tamil;
+  const keyLower = canonical.trim().toLowerCase();
+  const fromPrice =
+    priceList?.[canonical]?.tamil ||
+    (priceList &&
+      Object.entries(priceList).find(([k]) => k.toLowerCase() === keyLower)?.[1]?.tamil);
   if (fromPrice) return fromPrice;
-  const found = lexicon.items.find((i) => i.canonical.toLowerCase() === canonical.toLowerCase());
+  const found = lexicon.items.find(
+    (i) =>
+      i.canonical.toLowerCase() === keyLower ||
+      i.synonyms.some((s) => s.toLowerCase() === keyLower)
+  );
   return found?.tamil || canonical;
 }
 
@@ -172,20 +181,54 @@ export function getTamilUnitLabel(unit: string): string {
   }
 }
 
+export function resolvePriceEntry(
+  itemName: string,
+  priceList: PriceListMap,
+  lexicon: TamilShopLexicon = DEFAULT_LEXICON
+): { canonical: string; unitPrice: number; unit: string; tamil: string } {
+  const clean = itemName.trim().toLowerCase();
+  if (priceList[itemName]) {
+    return { canonical: itemName, ...priceList[itemName] };
+  }
+  const directLower = Object.entries(priceList).find(([k]) => k.toLowerCase() === clean);
+  if (directLower) {
+    return { canonical: directLower[0], ...directLower[1] };
+  }
+  const lexMatch = lexicon.items.find(
+    (it) =>
+      it.canonical.toLowerCase() === clean ||
+      it.synonyms.some((s) => s.toLowerCase() === clean)
+  );
+  if (lexMatch) {
+    const fromPrice = priceList[lexMatch.canonical];
+    if (fromPrice) {
+      return { canonical: lexMatch.canonical, ...fromPrice };
+    }
+    return {
+      canonical: lexMatch.canonical,
+      unitPrice: lexMatch.defaultPriceInr,
+      unit: lexMatch.defaultUnit,
+      tamil: lexMatch.tamil,
+    };
+  }
+  return { canonical: itemName, unitPrice: 50, unit: 'unit', tamil: itemName };
+}
+
 export function calculateRowPrice(
   canonicalItem: string,
   qty: number,
   unit: string,
-  priceList: PriceListMap
+  priceList: PriceListMap,
+  lexicon: TamilShopLexicon = DEFAULT_LEXICON
 ): { unitPrice: number; lineTotal: number } {
-  const entry = priceList[canonicalItem];
-  const unitPrice = entry?.unitPrice ?? 50;
+  const entry = resolvePriceEntry(canonicalItem, priceList, lexicon);
+  const unitPrice = entry.unitPrice;
   let multiplier = qty;
-  if (unit === 'g' && entry?.unit === 'kg') {
+  if (unit === 'g' && entry.unit === 'kg') {
     multiplier = qty / 1000;
-  } else if (unit === 'ml' && entry?.unit === 'litre') {
+  } else if (unit === 'ml' && entry.unit === 'litre') {
     multiplier = qty / 1000;
-  } else if (unit === 'bag' && entry?.unit === 'kg') {
+  } else if (unit === 'bag' && entry.unit === 'kg') {
     multiplier = qty * 25;
   }
   const lineTotal = Math.max(1, Math.round(unitPrice * multiplier));

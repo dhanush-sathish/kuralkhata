@@ -3,9 +3,13 @@ import test from 'node:test';
 import {
   convertSpokenNumbersToDigits,
   extractActions,
+  parseStrictVoiceWithRules,
+  parseVoiceTranscriptStrict,
   parseWithRules,
   splitMultiCommands,
+  validateStrictVoiceParseOutput,
 } from '../src/services/parser.js';
+import { loadTamilLexicon } from '../src/services/skillLoader.js';
 
 test('Tamil and Tanglish number words convert accurately', () => {
   assert.equal(convertSpokenNumbersToDigits('nooru muppadhu'), '130');
@@ -116,7 +120,7 @@ test('Gemini failure or missing key falls back silently to rule-based parser', a
     failingFetch
   );
   assert.equal(httpFail.parser_mode, 'rules');
-  assert.match(httpFail.notice || '', /fell back/i);
+  assert.match(httpFail.notice || '', /AI parsing off, using basic mode/i);
   assert.equal(httpFail.actions[0].amount_inr, 150);
 
   const badJsonFetch = (async () =>
@@ -158,4 +162,100 @@ test('Kongu colloquial numbers, units, and Tamil intents parse accurately', () =
   assert.equal(credit[0].customer_name, 'Selvi');
   assert.equal(credit[0].amount_inr, 1000);
   assert.equal(credit[0].items[0]?.unit, 'bag');
+});
+
+test('Strict voice parser validates model output and ignores invalid units or quantities', async () => {
+  const validated = validateStrictVoiceParseOutput({
+    customer_name: null,
+    items: [
+      { canonical_item: 'atta', spoken_alias: 'ஆட்டா', quantity: 2, unit: 'kg' },
+      { canonical_item: 'rice', spoken_alias: 'rice', quantity: 0, unit: 'kg' },
+      { canonical_item: 'tomato', spoken_alias: 'tomato', quantity: 3, unit: 'buckets' },
+      { canonical_item: 'cheeni', spoken_alias: 'cheeni', quantity: 1.5, unit: 'கிலோ' },
+      { canonical_item: 'thayir', spoken_alias: 'தயிர்', quantity: -1, unit: 'packet' },
+      { canonical_item: 'dahi', spoken_alias: 'தயிர்', quantity: 2, unit: 'packet' },
+    ],
+    cancellations: [{ canonical_item: 'tomato', cancel_all: true, quantity_to_remove: null }],
+    payment_type: 'cash',
+    intent: 'sale',
+  });
+
+  assert.ok(validated);
+  assert.equal(validated.items.length, 3);
+  assert.deepEqual(
+    validated.items.map((i) => [i.canonical_item, i.quantity, i.unit]),
+    [
+      ['wheat flour', 2, 'kg'],
+      ['sugar', 1.5, 'kg'],
+      ['curd', 2, 'packet'],
+    ]
+  );
+  assert.equal(validated.cancellations.length, 1);
+
+  const noKeyStrict = await parseVoiceTranscriptStrict('ஆ... ஒன்றரை கிலோ ஆட்டா, கால் கிலோ சர்க்கரை, அரை பாக்கெட் தயிர்', {
+    geminiApiKey: '',
+    geminiModel: 'gemini-2.5-flash',
+  });
+  assert.equal(noKeyStrict.parser_mode, 'rules');
+  assert.equal(noKeyStrict.notice, 'AI parsing off, using basic mode');
+  assert.equal(noKeyStrict.strict.intent, 'sale');
+  assert.deepEqual(
+    noKeyStrict.strict.items.map((i) => [i.canonical_item, i.quantity, i.unit]),
+    [
+      ['wheat flour', 1.5, 'kg'],
+      ['sugar', 0.25, 'kg'],
+      ['curd', 0.5, 'packet'],
+    ]
+  );
+});
+
+test('Mid-sentence cancellations extract cancellations and update net items', () => {
+  const res1 = parseStrictVoiceWithRules(
+    'அஞ்சு கிலோ அரிசி, ரெண்டு கிலோ பருப்பு, தக்காளி வேண்டாம்'
+  );
+  assert.equal(res1.strict.cancellations.length, 1);
+  assert.equal(res1.strict.cancellations[0].canonical_item, 'tomato');
+  assert.equal(res1.strict.cancellations[0].cancel_all, true);
+  assert.deepEqual(res1.drafts[0].items, [
+    { item: 'rice', qty: 5, unit: 'kg' },
+    { item: 'toor dal', qty: 2, unit: 'kg' },
+  ]);
+
+  const res2 = parseStrictVoiceWithRules(
+    '10 kg rice, 2 kg dal, 1 kg dal cancel பண்ணுங்க'
+  );
+  assert.equal(res2.strict.cancellations.length, 1);
+  assert.equal(res2.strict.cancellations[0].canonical_item, 'toor dal');
+  assert.equal(res2.strict.cancellations[0].quantity_to_remove, 1);
+  assert.deepEqual(res2.drafts[0].items, [
+    { item: 'rice', qty: 10, unit: 'kg' },
+    { item: 'toor dal', qty: 1, unit: 'kg' },
+  ]);
+});
+
+test('Price list multiplication: "10 kg rice, 1 kg dal, 1 kg tomato" computes line prices and total accurately', () => {
+  const actions = parseWithRules('10 kg rice, 1 kg dal, 1 kg tomato');
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].amount_inr, null);
+  assert.deepEqual(actions[0].items, [
+    { item: 'rice', qty: 10, unit: 'kg' },
+    { item: 'toor dal', qty: 1, unit: 'kg' },
+    { item: 'tomato', qty: 1, unit: 'kg' },
+  ]);
+
+  // Also ensure "1 kg rice" never gets a stray ₹10 amount_inr
+  const oneKg = parseWithRules('1 kg rice');
+  assert.equal(oneKg[0].amount_inr, null);
+  assert.deepEqual(oneKg[0].items, [{ item: 'rice', qty: 1, unit: 'kg' }]);
+
+  // Price list multiplication (unitPrice * qty from lexicon defaults)
+  const lexicon = loadTamilLexicon();
+  const priceMap = new Map(lexicon.items.map((it) => [it.canonical, it.defaultPriceInr]));
+  const linePrices = actions[0].items.map((it) => {
+    const unitPrice = priceMap.get(it.item) ?? 0;
+    return Math.round(unitPrice * it.qty);
+  });
+  assert.deepEqual(linePrices, [650, 160, 40]);
+  const total = linePrices.reduce((sum, p) => sum + p, 0);
+  assert.equal(total, 850);
 });

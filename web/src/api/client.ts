@@ -7,6 +7,7 @@ import type {
   ParseResponse,
   PendingClarification,
   ResolvedAction,
+  StrictVoiceParseResponse,
   TamilShopLexicon,
   WhatsAppReminderResponse,
 } from '../types';
@@ -45,6 +46,17 @@ export const api = {
     requestJson<{ entries: LedgerEntryRecord[] }>(
       `/api/entries?limit=${limit}${ledger ? `&ledger=${ledger}` : ''}`
     ),
+  getSkillPrompt: () => requestJson<{ content: string }>('/api/skill/prompt'),
+  updateSkillPrompt: (content: string) =>
+    requestJson<{ ok: boolean; saved: boolean; content: string }>('/api/skill/prompt', {
+      method: 'PUT',
+      body: JSON.stringify({ content }),
+    }),
+  voiceParse: (text: string) =>
+    requestJson<StrictVoiceParseResponse>('/api/voice-parse', {
+      method: 'POST',
+      body: JSON.stringify({ text }),
+    }),
   parseCommand: (text: string, sttConfidence?: number, pending?: PendingClarification | null) =>
     requestJson<ParseResponse>('/api/parse', {
       method: 'POST',
