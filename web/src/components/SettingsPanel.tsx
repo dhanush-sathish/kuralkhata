@@ -231,7 +231,7 @@ export function SettingsPanel({
         </div>
         {!meta?.gemini_configured && (
           <p className="text-[14px] text-[#574C3F]">
-            Basic mode (no internet or key)
+            Basic mode
           </p>
         )}
       </div>

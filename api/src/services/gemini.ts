@@ -1,7 +1,8 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import type { ShopParseContext } from '../types.js';
 
 const clientCache = new Map<string, GoogleGenAI>();
-export const GEMINI_TIMEOUT_MS = 4_000;
+export const GEMINI_TIMEOUT_MS = 5_000;
 
 export function getGeminiClient(apiKey: string): GoogleGenAI {
   const cached = clientCache.get(apiKey);
@@ -32,6 +33,7 @@ export const VOICE_PARSE_RESPONSE_SCHEMA = {
   type: Type.OBJECT,
   properties: {
     customer_name: { type: Type.STRING, nullable: true },
+    is_new_customer: { type: Type.BOOLEAN },
     items: {
       type: Type.ARRAY,
       items: {
@@ -64,17 +66,56 @@ export const VOICE_PARSE_RESPONSE_SCHEMA = {
     },
     intent: {
       type: Type.STRING,
-      enum: ['sale', 'khata_payment', 'balance_query'],
+      enum: ['sale', 'khata_payment', 'balance_query', 'add_customer'],
     },
+    clarification_question: { type: Type.STRING, nullable: true },
+    confidence: { type: Type.NUMBER },
   },
-  required: ['items', 'cancellations', 'intent'],
+  required: [
+    'customer_name',
+    'is_new_customer',
+    'items',
+    'cancellations',
+    'payment_type',
+    'intent',
+    'clarification_question',
+    'confidence',
+  ],
 };
+
+export function buildContextualPromptText(
+  transcript: string,
+  shopContext?: ShopParseContext
+): string {
+  const parts: string[] = [];
+  if (shopContext?.priceListItems && shopContext.priceListItems.length > 0) {
+    const itemsLine = shopContext.priceListItems
+      .map((it) => `${it.canonical} (${it.tamil}, ₹${it.price_inr}/${it.unit})`)
+      .join('; ');
+    parts.push(`Shop Price List items: ${itemsLine}`);
+  }
+  if (shopContext?.customerNames && shopContext.customerNames.length > 0) {
+    const custLine = shopContext.customerNames
+      .map((c) => `${c.name} (${c.name_ta}, ${c.area})`)
+      .join('; ');
+    parts.push(`Existing customers: ${custLine}`);
+  }
+  if (transcript.trim()) {
+    parts.push(`Browser speech text: ${transcript.trim()}`);
+  } else {
+    parts.push('Listen to the attached audio recording and extract the ledger JSON.');
+  }
+  return parts.join('\n');
+}
 
 export async function generateStrictVoiceParseJson(params: {
   apiKey: string;
   model: string;
   systemInstruction: string;
   transcript: string;
+  audioBase64?: string;
+  audioMimeType?: string;
+  shopContext?: ShopParseContext;
   timeoutMs?: number;
 }): Promise<string> {
   const ai = getGeminiClient(params.apiKey);
@@ -90,11 +131,26 @@ export async function generateStrictVoiceParseJson(params: {
     }, timeoutMs);
   });
 
+  const promptText = buildContextualPromptText(params.transcript, params.shopContext);
+  const contentParts: Array<
+    { text: string } | { inlineData: { mimeType: string; data: string } }
+  > = [];
+
+  if (params.audioBase64 && params.audioMimeType) {
+    contentParts.push({
+      inlineData: {
+        mimeType: params.audioMimeType,
+        data: params.audioBase64,
+      },
+    });
+  }
+  contentParts.push({ text: promptText });
+
   try {
     const response = await Promise.race([
       ai.models.generateContent({
         model,
-        contents: params.transcript,
+        contents: { parts: contentParts },
         config: {
           systemInstruction: params.systemInstruction,
           responseMimeType: 'application/json',

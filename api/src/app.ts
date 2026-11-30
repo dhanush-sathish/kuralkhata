@@ -21,7 +21,7 @@ export function createApp(opts: {
 }): express.Express {
   const app = express();
   app.use(cors());
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '6mb' }));
 
   app.use('/api', createApiRouter(opts));
 

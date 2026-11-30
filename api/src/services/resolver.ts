@@ -211,6 +211,13 @@ function applyShortAnswerToPending(
     }
   }
 
+  if (pending.reason === 'gemini_clarification') {
+    draft.clarification_question = null;
+    draft.raw_clause = `${draft.raw_clause} ${trimmed}`.trim();
+    draft.confidence = 0.88;
+    return { updatedDraft: draft };
+  }
+
   return { updatedDraft: draft };
 }
 
@@ -312,6 +319,32 @@ export async function resolveActions(params: {
         ? Math.min(draft.confidence, sttConfidence)
         : draft.confidence;
 
+    const remaining = draftsToProcess.slice(i + 1);
+
+    // 0. Explicit clarification question from Gemini (do not guess)
+    if (draft.clarification_question && !pendingContext) {
+      const q = draft.clarification_question;
+      return {
+        status: 'needs_clarification',
+        parser_mode: parserMode,
+        notice,
+        message_ta: q,
+        message_en: q,
+        actions: resolved,
+        cancellations,
+        pending: buildClarification(
+          actionIndex,
+          'gemini_clarification',
+          draft,
+          remaining,
+          resolved,
+          q,
+          q,
+          [{ label: 'வேண்டாம் · Cancel', value: 'no' }]
+        ),
+      };
+    }
+
     if (effectiveConfidence < 0.5 && !pendingContext) {
       return {
         status: 'needs_repeat',
@@ -325,7 +358,6 @@ export async function resolveActions(params: {
     }
 
     const lowConfidence = effectiveConfidence < 0.8;
-    const remaining = draftsToProcess.slice(i + 1);
 
     // 1. UNDO
     if (draft.intent === 'undo') {
@@ -339,6 +371,52 @@ export async function resolveActions(params: {
         requires_confirmation: true,
         summary_en: 'Undo the latest effective ledger entry',
         summary_ta: 'கடைசி பதிவை ரத்து செய்யவா?',
+      });
+      continue;
+    }
+
+    // 1b. ADD NEW CUSTOMER
+    if (draft.intent === 'add_customer') {
+      const cleanNewName = (draft.customer_name || '').trim();
+      if (!cleanNewName) {
+        const qEn = 'What is the new customer name?';
+        const qTa = 'புதிய வாடிக்கையாளர் பெயர் என்ன?';
+        return {
+          status: 'needs_clarification',
+          parser_mode: parserMode,
+          notice,
+          message_ta: qTa,
+          message_en: qEn,
+          actions: resolved,
+          cancellations,
+          pending: buildClarification(
+            actionIndex,
+            'missing_customer',
+            { ...draft, is_new_customer: true },
+            remaining,
+            resolved,
+            qEn,
+            qTa,
+            [{ label: 'வேண்டாம் · Cancel', value: 'no' }]
+          ),
+        };
+      }
+
+      resolved.push({
+        action_index: actionIndex,
+        intent: 'add_customer',
+        idempotency_key: crypto.randomUUID(),
+        customer_id: null,
+        customer_name: cleanNewName,
+        customer_name_ta: cleanNewName,
+        customer_area: draft.customer_area_hint || 'Local',
+        is_new_customer: true,
+        items: [],
+        confidence: effectiveConfidence,
+        low_confidence: lowConfidence,
+        requires_confirmation: true,
+        summary_en: `Add new customer: ${cleanNewName}`,
+        summary_ta: `புதிய வாடிக்கையாளர் சேர்: ${cleanNewName}`,
       });
       continue;
     }
@@ -432,6 +510,86 @@ export async function resolveActions(params: {
     }
 
     // 3. CUSTOMER-LINKED INTENTS (khata_credit, khata_repayment, balance_query, whatsapp_reminder)
+    if (draft.is_new_customer && draft.intent === 'khata_credit') {
+      const cleanNewName = (draft.customer_name || '').trim();
+      if (!cleanNewName) {
+        const qEn = 'What is the new customer name?';
+        const qTa = 'புதிய வாடிக்கையாளர் பெயர் என்ன?';
+        return {
+          status: 'needs_clarification',
+          parser_mode: parserMode,
+          notice,
+          message_ta: qTa,
+          message_en: qEn,
+          actions: resolved,
+          cancellations,
+          pending: buildClarification(
+            actionIndex,
+            'missing_customer',
+            draft,
+            remaining,
+            resolved,
+            qEn,
+            qTa,
+            [{ label: 'வேண்டாம் · Cancel', value: 'no' }]
+          ),
+        };
+      }
+
+      if (!draft.amount_inr || draft.amount_inr <= 0) {
+        const qEn = `How much credit for new customer ${cleanNewName}?`;
+        const qTa = `புதிய வாடிக்கையாளர் ${cleanNewName} — எவ்வளவு ரூபாய்?`;
+        return {
+          status: 'needs_clarification',
+          parser_mode: parserMode,
+          notice,
+          message_ta: qTa,
+          message_en: qEn,
+          actions: resolved,
+          cancellations,
+          pending: buildClarification(
+            actionIndex,
+            'missing_amount',
+            draft,
+            remaining,
+            resolved,
+            qEn,
+            qTa,
+            [
+              { label: '₹100', value: '100' },
+              { label: '₹200', value: '200' },
+              { label: '₹500', value: '500' },
+            ]
+          ),
+        };
+      }
+
+      const amtText = formatInr(draft.amount_inr);
+      const itemsList =
+        draft.items.length > 0 ? draft.items : [{ item: 'groceries', qty: 1, unit: 'unit' }];
+
+      resolved.push({
+        action_index: actionIndex,
+        intent: 'khata_credit',
+        idempotency_key: crypto.randomUUID(),
+        customer_id: null,
+        customer_name: cleanNewName,
+        customer_name_ta: cleanNewName,
+        customer_area: draft.customer_area_hint || 'Local',
+        is_new_customer: true,
+        current_balance_inr: 0,
+        items: itemsList,
+        amount_inr: draft.amount_inr,
+        payment_mode: 'credit',
+        confidence: effectiveConfidence,
+        low_confidence: lowConfidence,
+        requires_confirmation: true,
+        summary_en: `New customer ${cleanNewName}, Rs ${amtText} credit`,
+        summary_ta: `புதிய வாடிக்கையாளர் ${cleanNewName}, ₹${amtText} கடன்`,
+      });
+      continue;
+    }
+
     const matched = matchCustomersForDraft(draft, customers);
 
     if (matched.length === 0) {
@@ -594,6 +752,7 @@ export async function resolveActions(params: {
         message_ta: qTa,
         message_en: qEn,
         actions: resolved,
+        cancellations,
         pending: buildClarification(
           actionIndex,
           'missing_amount',
@@ -607,7 +766,8 @@ export async function resolveActions(params: {
             { label: '₹200', value: '200' },
             { label: '₹450', value: '450' },
             { label: '₹500', value: '500' },
-          ]
+          ],
+          [toCandidate(customer)]
         ),
       };
     }

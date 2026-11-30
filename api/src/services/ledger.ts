@@ -1131,3 +1131,73 @@ export async function get_customer_history(
     entries,
   };
 }
+
+export async function create_customer(params: {
+  name: string;
+  name_ta?: string;
+  area?: string;
+  phone?: string;
+  notes?: string;
+  pool?: pg.Pool;
+}): Promise<{
+  customer: CustomerWithBalance;
+  created: boolean;
+  message_ta: string;
+  message_en: string;
+}> {
+  const pool = resolvePool(params.pool);
+  const cleanName = params.name.trim();
+  if (!cleanName) {
+    throw new AppError('Customer name is required.');
+  }
+
+  const existing = await list_customers('', { pool });
+  const duplicate = existing.find(
+    (c) =>
+      c.name.toLowerCase() === cleanName.toLowerCase() ||
+      c.name_ta === cleanName ||
+      c.aliases.some((a) => a.toLowerCase() === cleanName.toLowerCase())
+  );
+  if (duplicate) {
+    return {
+      customer: duplicate,
+      created: false,
+      message_ta: `${duplicate.name_ta} ஏற்கனவே கணக்கில் உள்ளார்.`,
+      message_en: `${duplicate.name} already exists in customers.`,
+    };
+  }
+
+  const nameTa = (params.name_ta || cleanName).trim();
+  const area = (params.area || 'Local').trim();
+  const phone = (params.phone || '').trim();
+  const notes = (params.notes || '').trim();
+  const aliases = Array.from(new Set([cleanName, cleanName.toLowerCase(), nameTa]));
+
+  const inserted = await pool.query<{ id: number }>(
+    `INSERT INTO customers (name, name_ta, aliases, phone, area, notes)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     RETURNING id`,
+    [cleanName, nameTa, aliases, phone, area, notes]
+  );
+
+  const newId = Number(inserted.rows[0].id);
+  const customer: CustomerWithBalance = {
+    id: newId,
+    name: cleanName,
+    name_ta: nameTa,
+    aliases,
+    phone,
+    area,
+    notes,
+    created_at: new Date().toISOString(),
+    balance_inr: 0,
+    last_purchase: null,
+  };
+
+  return {
+    customer,
+    created: true,
+    message_ta: `புதிய வாடிக்கையாளர் ${nameTa} சேர்க்கப்பட்டார்.`,
+    message_en: `Added new customer ${cleanName}.`,
+  };
+}

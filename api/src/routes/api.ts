@@ -5,6 +5,7 @@ import { resetDemoData } from '../db/seed.js';
 import {
   AppError,
   checkLedgerConsistency,
+  create_customer,
   generate_whatsapp_reminder,
   get_customer_history,
   get_dashboard_summary,
@@ -27,8 +28,58 @@ import {
   loadTamilSkillPrompt,
   saveTamilSkillPrompt,
 } from '../services/skillLoader.js';
-import type { PendingClarification, ResolvedAction } from '../types.js';
+import type {
+  PendingClarification,
+  ResolvedAction,
+  ShopParseContext,
+  ShopPriceListContextItem,
+} from '../types.js';
 import { formatInr } from '../utils/format.js';
+
+async function buildShopParseContext(
+  pool: pg.Pool,
+  rawPriceItems?: unknown
+): Promise<ShopParseContext> {
+  const customers = await list_customers('', { pool });
+  const lex = loadTamilLexicon();
+
+  const itemMap = new Map<string, ShopPriceListContextItem>();
+  for (const it of lex.items) {
+    itemMap.set(it.canonical.toLowerCase(), {
+      canonical: it.canonical,
+      tamil: it.tamil,
+      unit: it.defaultUnit,
+      price_inr: it.defaultPriceInr,
+    });
+  }
+
+  if (Array.isArray(rawPriceItems)) {
+    for (const raw of rawPriceItems) {
+      if (!raw || typeof raw !== 'object') continue;
+      const rec = raw as Record<string, unknown>;
+      const canonical = typeof rec.canonical === 'string' ? rec.canonical.trim() : '';
+      if (!canonical) continue;
+      const tamil = typeof rec.tamil === 'string' && rec.tamil.trim() ? rec.tamil.trim() : canonical;
+      const unit = typeof rec.unit === 'string' && rec.unit.trim() ? rec.unit.trim() : 'unit';
+      const priceNum = Number(rec.price_inr);
+      itemMap.set(canonical.toLowerCase(), {
+        canonical,
+        tamil,
+        unit,
+        price_inr: Number.isFinite(priceNum) && priceNum > 0 ? Math.round(priceNum) : 50,
+      });
+    }
+  }
+
+  return {
+    priceListItems: Array.from(itemMap.values()),
+    customerNames: customers.map((c) => ({
+      name: c.name,
+      name_ta: c.name_ta,
+      area: c.area,
+    })),
+  };
+}
 
 export interface RouterDeps {
   pool: pg.Pool;
@@ -113,6 +164,23 @@ export function createApiRouter(deps: RouterDeps): express.Router {
       const search = typeof req.query.q === 'string' ? req.query.q : '';
       const customers = await list_customers(search, { pool });
       res.json({ customers });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/customers', async (req, res, next) => {
+    try {
+      const { name, name_ta, area, phone, notes } = req.body ?? {};
+      const result = await create_customer({
+        name: typeof name === 'string' ? name : '',
+        name_ta: typeof name_ta === 'string' ? name_ta : undefined,
+        area: typeof area === 'string' ? area : undefined,
+        phone: typeof phone === 'string' ? phone : undefined,
+        notes: typeof notes === 'string' ? notes : undefined,
+        pool,
+      });
+      res.status(result.created ? 201 : 200).json(result);
     } catch (err) {
       next(err);
     }
@@ -230,17 +298,33 @@ export function createApiRouter(deps: RouterDeps): express.Router {
 
   router.post('/voice-parse', async (req, res, next) => {
     try {
-      const { text } = req.body ?? {};
-      if (typeof text !== 'string' || !text.trim()) {
-        throw new AppError('text is required for /api/voice-parse');
+      const { text, audio_base64, audio_mime_type, price_items } = req.body ?? {};
+      const textStr = typeof text === 'string' ? text : '';
+      const audioBase64 = typeof audio_base64 === 'string' && audio_base64.trim() ? audio_base64.trim() : undefined;
+      const audioMimeType =
+        typeof audio_mime_type === 'string' && audio_mime_type.trim()
+          ? audio_mime_type.trim()
+          : undefined;
+
+      if (!textStr.trim() && !(audioBase64 && audioMimeType)) {
+        throw new AppError('text or audio is required for /api/voice-parse');
       }
-      const result = await parseVoiceTranscriptStrict(text, config);
+
+      const shopContext = await buildShopParseContext(pool, price_items);
+      const result = await parseVoiceTranscriptStrict(textStr, config, undefined, {
+        audioBase64,
+        audioMimeType,
+        shopContext,
+      });
       res.json({
         customer_name: result.strict.customer_name,
+        is_new_customer: result.strict.is_new_customer,
         items: result.strict.items,
         cancellations: result.strict.cancellations,
         payment_type: result.strict.payment_type,
         intent: result.strict.intent,
+        clarification_question: result.strict.clarification_question,
+        confidence: result.strict.confidence,
         parser_mode: result.parser_mode,
         notice: result.notice,
       });
@@ -251,15 +335,30 @@ export function createApiRouter(deps: RouterDeps): express.Router {
 
   router.post('/parse', async (req, res, next) => {
     try {
-      const { text, stt_confidence, context } = req.body ?? {};
-      if (typeof text !== 'string' || !text.trim()) {
-        throw new AppError('text is required for /api/parse');
+      const { text, audio_base64, audio_mime_type, price_items, stt_confidence, context } = req.body ?? {};
+      const textStr = typeof text === 'string' ? text : '';
+      const audioBase64 = typeof audio_base64 === 'string' && audio_base64.trim() ? audio_base64.trim() : undefined;
+      const audioMimeType =
+        typeof audio_mime_type === 'string' && audio_mime_type.trim()
+          ? audio_mime_type.trim()
+          : undefined;
+
+      if (!textStr.trim() && !(audioBase64 && audioMimeType)) {
+        throw new AppError('text or audio is required for /api/parse');
       }
 
-      const pendingContext = (context?.pending as PendingClarification | undefined) ?? null;
+      const incomingPending = (context?.pending as PendingClarification | undefined) ?? null;
+      const isCancelReply = /^(illa|vendam|no|cancel|stop|இல்லை|வேண்டாம்)$/i.test(textStr.trim());
+      const isGeminiClarificationFollowup =
+        incomingPending?.reason === 'gemini_clarification' && !isCancelReply;
+
+      const effectivePending = isGeminiClarificationFollowup ? null : incomingPending;
+      const textForExtract = isGeminiClarificationFollowup
+        ? `${incomingPending?.draft?.raw_clause || ''} ${textStr}`.trim()
+        : textStr;
 
       let extraction: ParseExtractionResult;
-      if (pendingContext) {
+      if (effectivePending) {
         extraction = {
           actions: [],
           cancellations: [],
@@ -267,7 +366,12 @@ export function createApiRouter(deps: RouterDeps): express.Router {
           notice: config.geminiApiKey ? null : BASIC_MODE_NOTICE,
         };
       } else {
-        extraction = await extractActions(text, config);
+        const shopContext = await buildShopParseContext(pool, price_items);
+        extraction = await extractActions(textForExtract, config, undefined, {
+          audioBase64,
+          audioMimeType,
+          shopContext,
+        });
       }
 
       const resolved = await resolveActions({
@@ -276,8 +380,8 @@ export function createApiRouter(deps: RouterDeps): express.Router {
         drafts: extraction.actions,
         cancellations: extraction.cancellations,
         sttConfidence: typeof stt_confidence === 'number' ? stt_confidence : undefined,
-        pendingContext,
-        rawText: text,
+        pendingContext: effectivePending,
+        rawText: textForExtract,
         parserMode: extraction.parser_mode,
         notice: extraction.notice,
       });
@@ -332,9 +436,40 @@ export function createApiRouter(deps: RouterDeps): express.Router {
               message_en: saved.message_en,
               entry: saved.entry,
             });
+          } else if (action.intent === 'add_customer') {
+            const created = await create_customer({
+              name: String(action.customer_name || ''),
+              name_ta: action.customer_name_ta ?? undefined,
+              area: action.customer_area ?? undefined,
+              pool,
+            });
+            results.push({
+              action_index: action.action_index,
+              intent: action.intent,
+              ok: true,
+              message_ta: created.message_ta,
+              message_en: created.message_en,
+              balance_inr: created.customer.balance_inr,
+              entry: created.customer,
+            });
           } else if (action.intent === 'khata_credit' || action.intent === 'khata_repayment') {
+            let targetCustomerId = Number(action.customer_id);
+            if (
+              action.intent === 'khata_credit' &&
+              action.is_new_customer &&
+              (!Number.isFinite(targetCustomerId) || targetCustomerId <= 0) &&
+              action.customer_name
+            ) {
+              const created = await create_customer({
+                name: String(action.customer_name),
+                name_ta: action.customer_name_ta ?? undefined,
+                area: action.customer_area ?? undefined,
+                pool,
+              });
+              targetCustomerId = created.customer.id;
+            }
             const saved = await log_customer_khata(
-              Number(action.customer_id),
+              targetCustomerId,
               action.items ?? [],
               Number(action.amount_inr),
               action.intent === 'khata_credit' ? 'credit' : 'repayment',

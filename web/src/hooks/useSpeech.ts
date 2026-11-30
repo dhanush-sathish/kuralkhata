@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ConversationState, TapeWordToken } from '../types';
+import type { AudioCapturePayload, ConversationState, TapeWordToken } from '../types';
 
 export type SpeechLang = 'ta-IN' | 'en-IN';
 
@@ -174,7 +174,32 @@ export function speakReplyAsync(
 interface UseLiveVoiceOptions {
   lang: SpeechLang;
   voiceEnabled: boolean;
-  onFinalUtterance: (transcript: string, confidence: number) => void;
+  onFinalUtterance: (transcript: string, confidence: number, audio?: AudioCapturePayload) => void;
+}
+
+function pickSupportedAudioMimeType(): string {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+    return '';
+  }
+  const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
+  return candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+}
+
+function blobToBase64(blob: Blob): Promise<string | null> {
+  return new Promise((resolve) => {
+    try {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const result = typeof reader.result === 'string' ? reader.result : '';
+        const commaIdx = result.indexOf(',');
+        resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : null);
+      };
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(blob);
+    } catch {
+      resolve(null);
+    }
+  });
 }
 
 export function useLiveVoiceConversation({
@@ -202,10 +227,13 @@ export function useLiveVoiceConversation({
   const finalBufferRef = useRef('');
   const interimBufferRef = useRef('');
 
-  // Web Audio AnalyserNode refs (safely optional on Android Chrome)
+  // Web Audio AnalyserNode + MediaRecorder refs (safely optional on Android Chrome)
   const audioStreamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaChunksRef = useRef<Blob[]>([]);
+  const mediaMimeTypeRef = useRef<string>('audio/webm');
   const rafRef = useRef<number | null>(null);
   const analyserActiveRef = useRef(false);
 
@@ -283,8 +311,96 @@ export function useLiveVoiceConversation({
     );
   }, []);
 
+  const stopRecorderSilently = useCallback(() => {
+    const rec = mediaRecorderRef.current;
+    mediaRecorderRef.current = null;
+    mediaChunksRef.current = [];
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.onstop = null;
+        rec.ondataavailable = null;
+        rec.stop();
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  const startRecorderSegment = useCallback(() => {
+    if (!audioStreamRef.current || typeof MediaRecorder === 'undefined') return;
+    stopRecorderSilently();
+    try {
+      const mimeType = pickSupportedAudioMimeType();
+      const recorder = mimeType
+        ? new MediaRecorder(audioStreamRef.current, { mimeType })
+        : new MediaRecorder(audioStreamRef.current);
+      mediaMimeTypeRef.current = recorder.mimeType || mimeType || 'audio/webm';
+      mediaChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          mediaChunksRef.current.push(ev.data);
+        }
+      };
+      recorder.start(250);
+      mediaRecorderRef.current = recorder;
+    } catch {
+      mediaRecorderRef.current = null;
+      mediaChunksRef.current = [];
+    }
+  }, [stopRecorderSilently]);
+
+  const harvestRecordedAudio = useCallback(async (): Promise<AudioCapturePayload | undefined> => {
+    const rec = mediaRecorderRef.current;
+    mediaRecorderRef.current = null;
+    if (!rec) return undefined;
+
+    const mimeType = (rec.mimeType || mediaMimeTypeRef.current || 'audio/webm').split(';')[0];
+    if (rec.state === 'inactive') {
+      const chunks = mediaChunksRef.current.splice(0);
+      if (chunks.length === 0) return undefined;
+      const blob = new Blob(chunks, { type: mimeType });
+      if (blob.size === 0 || blob.size > 3_500_000) return undefined;
+      const base64 = await blobToBase64(blob);
+      return base64 ? { base64, mimeType } : undefined;
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = async () => {
+        if (settled) return;
+        settled = true;
+        const chunks = mediaChunksRef.current.splice(0);
+        if (chunks.length === 0) {
+          resolve(undefined);
+          return;
+        }
+        const blob = new Blob(chunks, { type: mimeType });
+        if (blob.size === 0 || blob.size > 3_500_000) {
+          resolve(undefined);
+          return;
+        }
+        const base64 = await blobToBase64(blob);
+        resolve(base64 ? { base64, mimeType } : undefined);
+      };
+
+      rec.onstop = () => {
+        void finish();
+      };
+      try {
+        rec.stop();
+      } catch {
+        void finish();
+        return;
+      }
+      window.setTimeout(() => {
+        void finish();
+      }, 300);
+    });
+  }, []);
+
   const stopAudioAnalyser = useCallback(() => {
     analyserActiveRef.current = false;
+    stopRecorderSilently();
     if (rafRef.current !== null) {
       window.cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
@@ -299,12 +415,12 @@ export function useLiveVoiceConversation({
     }
     analyserRef.current = null;
     setWaveformBars(IDLE_BARS);
-  }, []);
+  }, [stopRecorderSilently]);
 
   /**
-   * Attempts to attach Web Audio AnalyserNode for real mic bar levels.
+   * Attempts to attach Web Audio AnalyserNode + MediaRecorder for real mic bars and Gemini audio.
    * On Android Chrome where getUserMedia can conflict with SpeechRecognition,
-   * fails silently and falls back to recognition-event-driven bar animation.
+   * fails silently and falls back to browser speech text only.
    */
   const tryStartAudioAnalyser = useCallback(async () => {
     if (analyserActiveRef.current) return;
@@ -319,7 +435,10 @@ export function useLiveVoiceConversation({
         window.AudioContext ||
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) {
-        stream.getTracks().forEach((t) => t.stop());
+        audioStreamRef.current = stream;
+        if (stateRef.current === 'listening') {
+          startRecorderSegment();
+        }
         return;
       }
       const ctx = new AudioCtx();
@@ -333,6 +452,9 @@ export function useLiveVoiceConversation({
       audioCtxRef.current = ctx;
       analyserRef.current = analyser;
       analyserActiveRef.current = true;
+      if (stateRef.current === 'listening') {
+        startRecorderSegment();
+      }
 
       const freqData = new Uint8Array(analyser.frequencyBinCount);
       let lastFrame = 0;
@@ -357,10 +479,10 @@ export function useLiveVoiceConversation({
       };
       rafRef.current = window.requestAnimationFrame(tick);
     } catch {
-      // Safe Android Chrome fallback: recognition events drive the waveform bars instead
+      // Safe Android Chrome fallback: browser speech text only, recognition events drive waveform bars
       analyserActiveRef.current = false;
     }
-  }, []);
+  }, [startRecorderSegment]);
 
   const stopRecognitionOnly = useCallback(() => {
     if (restartTimerRef.current !== null) {
@@ -387,6 +509,7 @@ export function useLiveVoiceConversation({
       interimBufferRef.current = '';
       setInterimText('');
       updateState('listening');
+      startRecorderSegment();
 
       const rec = new Ctor();
       const targetLang = overrideLang ?? (fallbackLangUsed ? 'en-IN' : langRef.current);
@@ -437,7 +560,9 @@ export function useLiveVoiceConversation({
             // ignore
           }
           updateState('thinking');
-          onFinalRef.current(utterance, confidence);
+          void harvestRecordedAudio().then((audio) => {
+            onFinalRef.current(utterance, confidence, audio);
+          });
         }
       };
 
@@ -496,7 +621,17 @@ export function useLiveVoiceConversation({
         }, 450);
       }
     },
-    [fallbackLangUsed, micSupported, pulseWaveformFromSpeech, pushTapeWords, stopAudioAnalyser, stopRecognitionOnly, updateState]
+    [
+      fallbackLangUsed,
+      harvestRecordedAudio,
+      micSupported,
+      pulseWaveformFromSpeech,
+      pushTapeWords,
+      startRecorderSegment,
+      stopAudioAnalyser,
+      stopRecognitionOnly,
+      updateState,
+    ]
   );
 
   const startConversation = useCallback(() => {
@@ -559,13 +694,14 @@ export function useLiveVoiceConversation({
     interimBufferRef.current = '';
     setInterimText('');
     setTapeWords([]);
+    stopRecorderSilently();
     stopSpeaking();
     if (activeRef.current) {
       startRecognitionCycle();
     } else {
       updateState('idle');
     }
-  }, [startRecognitionCycle, updateState]);
+  }, [startRecognitionCycle, stopRecorderSilently, updateState]);
 
   /** Commit current interim utterance immediately from the tick button on the dark pill. */
   const flushCurrentUtterance = useCallback((): string | null => {
@@ -578,6 +714,21 @@ export function useLiveVoiceConversation({
     updateState('thinking');
     return text;
   }, [stopRecognitionOnly, updateState]);
+
+  const flushCurrentUtteranceWithAudio = useCallback(async (): Promise<{
+    text: string;
+    audio?: AudioCapturePayload;
+  } | null> => {
+    const text = `${finalBufferRef.current} ${interimBufferRef.current}`.trim();
+    if (!text) return null;
+    stopRecognitionOnly();
+    finalBufferRef.current = '';
+    interimBufferRef.current = '';
+    setInterimText('');
+    updateState('thinking');
+    const audio = await harvestRecordedAudio();
+    return { text, audio };
+  }, [harvestRecordedAudio, stopRecognitionOnly, updateState]);
 
   /** Mark matching item words on the Bill Tape as detached when they drop into the live bill. */
   const markTapeDetached = useCallback(() => {
@@ -647,6 +798,7 @@ export function useLiveVoiceConversation({
     speakAndResume,
     discardUtterance,
     flushCurrentUtterance,
+    flushCurrentUtteranceWithAudio,
     markTapeDetached,
     streamWordsToTape,
     setState: updateState,

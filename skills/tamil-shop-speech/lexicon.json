@@ -195,42 +195,42 @@
       "tamil": "அரிசி",
       "defaultUnit": "kg",
       "defaultPriceInr": 65,
-      "synonyms": ["பொன்னி அரிசி", "அரிசி", "ponni arisi", "ponni rice", "arisi", "ponni", "rice", "chawal"]
+      "synonyms": ["பொன்னி அரிசி", "அரிசி", "ponni arisi", "ponni rice", "arisi", "arici", "ponni", "rice", "chawal"]
     },
     {
       "canonical": "toor dal",
       "tamil": "பருப்பு",
       "defaultUnit": "kg",
       "defaultPriceInr": 160,
-      "synonyms": ["துவரம் பருப்பு", "பருப்பு", "thuvaram paruppu", "toor dal", "paruppu", "dal", "dhal"]
+      "synonyms": ["துவரம் பருப்பு", "பருப்பு", "thuvaram paruppu", "thuvaram", "toor dal", "tur dal", "tur dhal", "paruppu", "parupu", "parppu", "perppu", "dal", "dhal"]
     },
     {
       "canonical": "onion",
       "tamil": "வெங்காயம்",
       "defaultUnit": "kg",
       "defaultPriceInr": 45,
-      "synonyms": ["சின்ன வெங்காயம்", "பெரிய வெங்காயம்", "வெங்காயம்", "vengayam", "vengaiyam", "onion", "onions"]
+      "synonyms": ["சின்ன வெங்காயம்", "பெரிய வெங்காயம்", "வெங்காயம்", "vengayam", "vengaiyam", "vengaym", "onion", "onions"]
     },
     {
       "canonical": "tomato",
       "tamil": "தக்காளி",
       "defaultUnit": "kg",
       "defaultPriceInr": 40,
-      "synonyms": ["தக்காளி", "thakkali", "thakkaali", "tomato", "tomatoes"]
+      "synonyms": ["தக்காளி", "thakkali", "thakkaali", "thakali", "takali", "tomato", "tomatoes"]
     },
     {
       "canonical": "cooking oil",
       "tamil": "எண்ணெய்",
       "defaultUnit": "litre",
       "defaultPriceInr": 185,
-      "synonyms": ["நல்லெண்ணெய்", "கடலை எண்ணெய்", "எண்ணெய்", "cooking oil", "sunflower oil", "nallennai", "ennai", "oil", "tel"]
+      "synonyms": ["நல்லெண்ணெய்", "கடலை எண்ணெய்", "எண்ணெய்", "cooking oil", "sunflower oil", "nallennai", "ennai", "enai", "oil", "tel"]
     },
     {
       "canonical": "sugar",
       "tamil": "சீனி",
       "defaultUnit": "kg",
       "defaultPriceInr": 48,
-      "synonyms": ["சீனி", "சர்க்கரை", "சக்கரை", "seeni", "sakkarai", "sarkarai", "sugar", "cheeni"]
+      "synonyms": ["சீனி", "சர்க்கரை", "சக்கரை", "seeni", "sakkarai", "sarkarai", "chakarai", "sugar", "cheeni"]
     },
     {
       "canonical": "salt",
@@ -355,7 +355,12 @@
       "khata",
       "eludhiko",
       "eludhu",
-      "podu"
+      "podu",
+      "kanakla",
+      "kanakkula",
+      "kanak",
+      "pathipode",
+      "pathipodu"
     ],
     "repayment": [
       "குடுத்தாங்க",

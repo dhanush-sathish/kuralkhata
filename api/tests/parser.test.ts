@@ -120,7 +120,7 @@ test('Gemini failure or missing key falls back silently to rule-based parser', a
     failingFetch
   );
   assert.equal(httpFail.parser_mode, 'rules');
-  assert.equal(httpFail.notice, 'Basic mode (no internet or key)');
+  assert.equal(httpFail.notice, 'Basic mode');
   assert.equal(httpFail.actions[0].amount_inr, 150);
 
   const badJsonFetch = (async () =>
@@ -167,6 +167,7 @@ test('Kongu colloquial numbers, units, and Tamil intents parse accurately', () =
 test('Strict voice parser validates model output and ignores invalid units or quantities', async () => {
   const validated = validateStrictVoiceParseOutput({
     customer_name: null,
+    is_new_customer: false,
     items: [
       { canonical_item: 'atta', spoken_alias: 'ஆட்டா', quantity: 2, unit: 'kg' },
       { canonical_item: 'rice', spoken_alias: 'rice', quantity: 0, unit: 'kg' },
@@ -178,6 +179,8 @@ test('Strict voice parser validates model output and ignores invalid units or qu
     cancellations: [{ canonical_item: 'tomato', cancel_all: true, quantity_to_remove: null }],
     payment_type: 'cash',
     intent: 'sale',
+    clarification_question: null,
+    confidence: 0.94,
   });
 
   assert.ok(validated);
@@ -191,13 +194,14 @@ test('Strict voice parser validates model output and ignores invalid units or qu
     ]
   );
   assert.equal(validated.cancellations.length, 1);
+  assert.equal(validated.confidence, 0.94);
 
   const noKeyStrict = await parseVoiceTranscriptStrict('ஆ... ஒன்றரை கிலோ ஆட்டா, கால் கிலோ சர்க்கரை, அரை பாக்கெட் தயிர்', {
     geminiApiKey: '',
     geminiModel: 'gemini-2.5-flash',
   });
   assert.equal(noKeyStrict.parser_mode, 'rules');
-  assert.equal(noKeyStrict.notice, 'Basic mode (no internet or key)');
+  assert.equal(noKeyStrict.notice, 'Basic mode');
   assert.equal(noKeyStrict.strict.intent, 'sale');
   assert.deepEqual(
     noKeyStrict.strict.items.map((i) => [i.canonical_item, i.quantity, i.unit]),
@@ -278,6 +282,7 @@ test('Gemini runs first when key is valid, and lexicon backup runs when no key i
                 {
                   text: JSON.stringify({
                     customer_name: 'Selvi',
+                    is_new_customer: false,
                     items: [
                       { canonical_item: 'wheat flour', spoken_alias: 'atta', quantity: 3, unit: 'kg' },
                       { canonical_item: 'sugar', spoken_alias: 'cheeni', quantity: 2, unit: 'kg' },
@@ -285,6 +290,8 @@ test('Gemini runs first when key is valid, and lexicon backup runs when no key i
                     cancellations: [],
                     payment_type: 'credit',
                     intent: 'sale',
+                    clarification_question: null,
+                    confidence: 0.95,
                   }),
                 },
               ],
@@ -319,7 +326,142 @@ test('Gemini runs first when key is valid, and lexicon backup runs when no key i
     geminiModel: 'gemini-2.5-flash',
   });
   assert.equal(withoutKey.parser_mode, 'rules');
-  assert.equal(withoutKey.notice, 'Basic mode (no internet or key)');
+  assert.equal(withoutKey.notice, 'Basic mode');
   assert.equal(withoutKey.actions[0].items[0]?.item, 'wheat flour');
   assert.equal(withoutKey.actions[0].items[1]?.item, 'sugar');
+});
+
+test('Misspelled "1 kilo perppu" resolves to 1 kg toor dal in both backup and Gemini context', async () => {
+  const backup = await extractActions('1 kilo perppu', {
+    geminiApiKey: '',
+    geminiModel: 'gemini-2.5-flash',
+  });
+  assert.equal(backup.parser_mode, 'rules');
+  assert.equal(backup.notice, 'Basic mode');
+  assert.deepEqual(backup.actions[0].items, [{ item: 'toor dal', qty: 1, unit: 'kg' }]);
+
+  const geminiFetch = (async () =>
+    new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    customer_name: null,
+                    is_new_customer: false,
+                    items: [{ canonical_item: 'toor dal', spoken_alias: 'perppu', quantity: 1, unit: 'kg' }],
+                    cancellations: [],
+                    payment_type: null,
+                    intent: 'sale',
+                    clarification_question: null,
+                    confidence: 0.96,
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200 }
+    )) as unknown as typeof fetch;
+
+  const geminiRes = await extractActions(
+    '1 kilo perppu',
+    { geminiApiKey: 'valid-test-key', geminiModel: 'gemini-2.5-flash' },
+    geminiFetch
+  );
+  assert.equal(geminiRes.parser_mode, 'gemini');
+  assert.equal(geminiRes.notice, null);
+  assert.deepEqual(geminiRes.actions[0].items, [{ item: 'toor dal', qty: 1, unit: 'kg' }]);
+});
+
+test('Audio + shop context are forwarded to Gemini 2.5 Flash and cancellations/new-customer fields are preserved', async () => {
+  let capturedParts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
+  const geminiFetch = (async (_url: string | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as {
+      contents?: Array<{ parts?: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> }>;
+    };
+    capturedParts = body.contents?.[0]?.parts ?? [];
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    customer_name: 'Ramesh',
+                    is_new_customer: true,
+                    items: [
+                      { canonical_item: 'toor dal', spoken_alias: 'perppu', quantity: 1, unit: 'kg' },
+                      { canonical_item: 'rice', spoken_alias: 'arisi', quantity: 2, unit: 'kg' },
+                    ],
+                    cancellations: [
+                      { canonical_item: 'rice', cancel_all: true, quantity_to_remove: null },
+                    ],
+                    payment_type: 'credit',
+                    intent: 'sale',
+                    clarification_question: null,
+                    confidence: 0.92,
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200 }
+    );
+  }) as unknown as typeof fetch;
+
+  const res = await extractActions(
+    '',
+    { geminiApiKey: 'valid-test-key', geminiModel: 'gemini-2.5-flash' },
+    geminiFetch,
+    {
+      audioBase64: 'ZmFrZWF1ZGlv',
+      audioMimeType: 'audio/webm',
+      shopContext: {
+        priceListItems: [{ canonical: 'toor dal', tamil: 'துவரம் பருப்பு', unit: 'kg', price_inr: 160 }],
+        customerNames: [{ name: 'Murugan', name_ta: 'முருகன்', area: 'Kumaran Road' }],
+      },
+    }
+  );
+
+  assert.equal(res.parser_mode, 'gemini');
+  assert.equal(capturedParts.length, 2);
+  assert.equal(capturedParts[0].inlineData?.mimeType, 'audio/webm');
+  assert.equal(capturedParts[0].inlineData?.data, 'ZmFrZWF1ZGlv');
+  assert.match(capturedParts[1].text ?? '', /Shop Price List items:/);
+  assert.match(capturedParts[1].text ?? '', /toor dal/);
+  assert.match(capturedParts[1].text ?? '', /Existing customers:/);
+  assert.match(capturedParts[1].text ?? '', /Murugan \(முருகன், Kumaran Road\)/);
+
+  assert.equal(res.actions[0].intent, 'khata_credit');
+  assert.equal(res.actions[0].is_new_customer, true);
+  assert.equal(res.actions[0].customer_name, 'Ramesh');
+  // Cancellation removed rice from net items
+  assert.deepEqual(res.actions[0].items, [{ item: 'toor dal', qty: 1, unit: 'kg' }]);
+  assert.equal(res.cancellations.length, 1);
+  assert.equal(res.cancellations[0].canonical_item, 'rice');
+});
+
+test('No-key backup parses new customer creation and cancellation removal accurately', () => {
+  const addOnly = parseStrictVoiceWithRules('pudhu customer add pannu, Ragu');
+  assert.equal(addOnly.strict.intent, 'add_customer');
+  assert.equal(addOnly.strict.is_new_customer, true);
+  assert.equal(addOnly.strict.customer_name, 'Ragu');
+
+  const newCredit = parseStrictVoiceWithRules('new customer Ramesh, 1 kilo perppu credit podu');
+  assert.equal(newCredit.drafts[0].intent, 'khata_credit');
+  assert.equal(newCredit.drafts[0].is_new_customer, true);
+  assert.equal(newCredit.drafts[0].customer_name, 'Ramesh');
+  assert.deepEqual(newCredit.drafts[0].items, [{ item: 'toor dal', qty: 1, unit: 'kg' }]);
+
+  const cancelRes = parseStrictVoiceWithRules('1 kilo perppu, 1 kg rice, rice வேண்டாம்');
+  assert.equal(cancelRes.strict.cancellations.length, 1);
+  assert.equal(cancelRes.strict.cancellations[0].canonical_item, 'rice');
+  assert.deepEqual(cancelRes.drafts[0].items, [{ item: 'toor dal', qty: 1, unit: 'kg' }]);
 });

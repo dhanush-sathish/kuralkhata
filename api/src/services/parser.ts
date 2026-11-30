@@ -4,6 +4,7 @@ import type {
   ParsedActionDraft,
   ParsedIntent,
   PaymentMode,
+  ShopParseContext,
   StrictVoiceParseJson,
   VoiceParseIntent,
   VoiceParsePaymentType,
@@ -12,11 +13,19 @@ import type {
 } from '../types.js';
 import {
   GEMINI_TIMEOUT_MS,
+  VOICE_PARSE_RESPONSE_SCHEMA,
+  buildContextualPromptText,
   buildThinkingConfig,
   generateStrictVoiceParseJson,
 } from './gemini.js';
 import { ALLOWED_UNITS, normalizeUnit } from './ledger.js';
 import { loadTamilLexicon, loadTamilSkillPrompt } from './skillLoader.js';
+
+export interface VoiceParseExtras {
+  audioBase64?: string;
+  audioMimeType?: string;
+  shopContext?: ShopParseContext;
+}
 
 export interface ParseExtractionResult {
   actions: ParsedActionDraft[];
@@ -26,7 +35,7 @@ export interface ParseExtractionResult {
   notice: string | null;
 }
 
-export const BASIC_MODE_NOTICE = 'Basic mode (no internet or key)';
+export const BASIC_MODE_NOTICE = 'Basic mode';
 
 const AREA_KEYWORDS = [
   { regex: /\bkumaran(\s+road)?\b|குமரன்/i, area: 'Kumaran Road' },
@@ -173,9 +182,21 @@ const EXTRA_NON_NAME_WORDS = [
   'கடைசி',
   'பதிவை',
   'नहीं',
+  'kanakla',
+  'kanakkula',
+  'kanak',
+  'pathipode',
+  'pathipodu',
+  'pudhu',
+  'puthu',
+  'new',
+  'customer',
+  'புதிய',
+  'வாடிக்கையாளர்',
+  'பதிப்போடு',
 ];
 
-function getLexiconLookups() {
+function getLexiconLookups(shopContext?: ShopParseContext) {
   const lex = loadTamilLexicon();
   const numberValues: Record<string, number> = { ...lex.numbers };
   const unitMap: Record<string, string> = {};
@@ -201,6 +222,33 @@ function getLexiconLookups() {
       });
     }
   }
+
+  if (shopContext?.priceListItems) {
+    for (const ctxItem of shopContext.priceListItems) {
+      const canLower = ctxItem.canonical.trim().toLowerCase();
+      if (!canLower) continue;
+      if (!synonymToCanonical.has(canLower)) {
+        synonymToCanonical.set(canLower, ctxItem.canonical.trim());
+        itemAliases.push({
+          alias: ctxItem.canonical.trim(),
+          normAlias: normalizeAscii(ctxItem.canonical.trim()),
+          canonical: ctxItem.canonical.trim(),
+          defaultUnit: ctxItem.unit || 'unit',
+        });
+      }
+      const taLower = ctxItem.tamil.trim().toLowerCase();
+      if (taLower && !synonymToCanonical.has(taLower)) {
+        synonymToCanonical.set(taLower, ctxItem.canonical.trim());
+        itemAliases.push({
+          alias: ctxItem.tamil.trim(),
+          normAlias: normalizeAscii(ctxItem.tamil.trim()),
+          canonical: ctxItem.canonical.trim(),
+          defaultUnit: ctxItem.unit || 'unit',
+        });
+      }
+    }
+  }
+
   itemAliases.sort((a, b) => b.alias.length - a.alias.length);
 
   // Sort fractions longest-first so "ஒன்றரை" matches before "அரை"
@@ -232,6 +280,48 @@ function getLexiconLookups() {
   };
 }
 
+function levenshteinDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (a.length === 0) return b.length;
+  if (b.length === 0) return a.length;
+  const prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let diag = prev[0];
+    prev[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const temp = prev[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      prev[j] = Math.min(prev[j] + 1, prev[j - 1] + 1, diag + cost);
+      diag = temp;
+    }
+  }
+  return prev[b.length];
+}
+
+function fuzzyMatchItemAlias(
+  normToken: string,
+  itemAliases: Array<{ alias: string; normAlias: string; canonical: string; defaultUnit: string }>
+): { alias: string; canonical: string; defaultUnit: string } | null {
+  if (!/^[a-z]{4,}$/.test(normToken)) return null;
+  const maxDist = normToken.length >= 6 ? 2 : 1;
+  let best: { alias: string; canonical: string; defaultUnit: string; dist: number } | null = null;
+
+  for (const entry of itemAliases) {
+    if (entry.normAlias.includes(' ') || !/^[a-z]{4,}$/.test(entry.normAlias)) continue;
+    const dist = levenshteinDistance(normToken, entry.normAlias);
+    if (dist <= maxDist && (!best || dist < best.dist)) {
+      best = {
+        alias: entry.alias,
+        canonical: entry.canonical,
+        defaultUnit: entry.defaultUnit,
+        dist,
+      };
+      if (dist === 1 && normToken.length <= 5) break;
+    }
+  }
+  return best ? { alias: best.alias, canonical: best.canonical, defaultUnit: best.defaultUnit } : null;
+}
+
 export function normalizeAscii(input: string): string {
   return input
     .normalize('NFD')
@@ -242,7 +332,7 @@ export function normalizeAscii(input: string): string {
 export function stripCustomerSuffixes(token: string): string {
   return token
     .replace(/['’]s$/i, '')
-    .replace(/(?:-)?(udaiya|udaya|oda|ukku|kku|ku|la|account|khata)$/i, '')
+    .replace(/(?:-)?(udaiya|udaya|oda|ukku|kku|ku|la|account|khata|kanakla|kanakkula|kanak)$/i, '')
     .replace(/(உடைய|ஓட|க்கு|கணக்கில்|கணக்கு)$/g, '')
     .trim();
 }
@@ -276,27 +366,41 @@ export function resolveValidUnit(rawUnit: unknown): string | null {
   }
 }
 
-export function resolveCanonicalItemName(rawName: unknown): string | null {
+export function resolveCanonicalItemName(
+  rawName: unknown,
+  shopContext?: ShopParseContext
+): string | null {
   if (typeof rawName !== 'string') return null;
   const trimmed = rawName.trim();
   if (!trimmed) return null;
-  const { synonymToCanonical } = getLexiconLookups();
+  const { synonymToCanonical, itemAliases } = getLexiconLookups(shopContext);
   const lower = trimmed.toLowerCase();
   const ascii = normalizeAscii(trimmed);
-  return synonymToCanonical.get(lower) ?? synonymToCanonical.get(ascii) ?? lower;
+  const direct = synonymToCanonical.get(lower) ?? synonymToCanonical.get(ascii);
+  if (direct) return direct;
+  const fuzzy = fuzzyMatchItemAlias(ascii, itemAliases);
+  return fuzzy ? fuzzy.canonical : lower;
 }
 
 /**
  * Validates model output against strict JSON contract and ignores any item with invalid unit or quantity.
  */
-export function validateStrictVoiceParseOutput(raw: unknown): StrictVoiceParseJson | null {
+export function validateStrictVoiceParseOutput(
+  raw: unknown,
+  shopContext?: ShopParseContext
+): StrictVoiceParseJson | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return null;
   }
   const obj = raw as Record<string, unknown>;
 
   const rawIntent = typeof obj.intent === 'string' ? obj.intent.trim() : '';
-  const validIntents = new Set<VoiceParseIntent>(['sale', 'khata_payment', 'balance_query']);
+  const validIntents = new Set<VoiceParseIntent>([
+    'sale',
+    'khata_payment',
+    'balance_query',
+    'add_customer',
+  ]);
   if (!validIntents.has(rawIntent as VoiceParseIntent)) {
     return null;
   }
@@ -312,12 +416,25 @@ export function validateStrictVoiceParseOutput(raw: unknown): StrictVoiceParseJs
       ? obj.customer_name.trim()
       : null;
 
+  const is_new_customer = Boolean(obj.is_new_customer);
+
+  const clarification_question =
+    typeof obj.clarification_question === 'string' && obj.clarification_question.trim()
+      ? obj.clarification_question.trim()
+      : null;
+
+  const rawConfidence = typeof obj.confidence === 'number' ? obj.confidence : Number(obj.confidence);
+  const confidence =
+    Number.isFinite(rawConfidence) && rawConfidence >= 0 && rawConfidence <= 1
+      ? Math.round(rawConfidence * 100) / 100
+      : 0.9;
+
   const items: VoiceParsedItem[] = [];
   if (Array.isArray(obj.items)) {
     for (const entry of obj.items) {
       if (!entry || typeof entry !== 'object') continue;
       const rec = entry as Record<string, unknown>;
-      const canonical = resolveCanonicalItemName(rec.canonical_item ?? rec.item);
+      const canonical = resolveCanonicalItemName(rec.canonical_item ?? rec.item, shopContext);
       if (!canonical) continue;
 
       const rawQty = rec.quantity ?? rec.qty;
@@ -350,7 +467,7 @@ export function validateStrictVoiceParseOutput(raw: unknown): StrictVoiceParseJs
     for (const entry of obj.cancellations) {
       if (!entry || typeof entry !== 'object') continue;
       const rec = entry as Record<string, unknown>;
-      const canonical = resolveCanonicalItemName(rec.canonical_item ?? rec.item);
+      const canonical = resolveCanonicalItemName(rec.canonical_item ?? rec.item, shopContext);
       if (!canonical) continue;
 
       const cancelAll = Boolean(rec.cancel_all);
@@ -377,10 +494,13 @@ export function validateStrictVoiceParseOutput(raw: unknown): StrictVoiceParseJs
 
   return {
     customer_name,
+    is_new_customer,
     items,
     cancellations,
     payment_type,
     intent,
+    clarification_question,
+    confidence,
   };
 }
 
@@ -479,7 +599,7 @@ export function convertSpokenNumbersToDigits(input: string): string {
 }
 
 const ACTION_VERB_CUE =
-  /\b(podu|eludhiko|eludhu|add|sale|credit|paid|repay|repayment|thandhaanga|kuduthaanga|koduthaanga|kattitaanga|vandhuchu|balance|baakki|reminder|whatsapp|undo|cash|upi|gpay|ledger|account)\b|போடு|எழுதிக்கோ|எழுது|விற்பனை|கடன்|கொடுத்தாங்க|குடுத்தாங்க|தந்தாங்க|கட்டிட்டாங்க|வந்துச்சு|பாக்கி|ரத்து|கேஷ்|ரொக்கம்|யுபிஐ|கணக்கில்/i;
+  /\b(podu|pathipode|pathipodu|eludhiko|eludhu|add|sale|credit|paid|repay|repayment|thandhaanga|kuduthaanga|koduthaanga|kattitaanga|vandhuchu|balance|baakki|reminder|whatsapp|undo|cash|upi|gpay|ledger|account|kanakla|kanakkula)\b|போடு|எழுதிக்கோ|எழுது|விற்பனை|கடன்|கொடுத்தாங்க|குடுத்தாங்க|தந்தாங்க|கட்டிட்டாங்க|வந்துச்சு|பாக்கி|ரத்து|கேஷ்|ரொக்கம்|யுபிஐ|கணக்கில்/i;
 
 export function splitMultiCommands(rawText: string): string[] {
   const protectedText = rawText.replace(/(?<=\d),(?=\d{3}(?!\d))/g, '');
@@ -523,11 +643,14 @@ interface ExtractedItemWithMeta extends LedgerItem {
   hasExplicitQty: boolean;
 }
 
-function extractItemsAndAmountFromSegment(normalizedSegment: string): {
+function extractItemsAndAmountFromSegment(
+  normalizedSegment: string,
+  shopContext?: ShopParseContext
+): {
   items: ExtractedItemWithMeta[];
   amount_inr: number | null;
 } {
-  const { unitMap, itemAliases } = getLexiconLookups();
+  const { unitMap, itemAliases } = getLexiconLookups(shopContext);
   const rawTokens = normalizedSegment.split(/\s+/).filter(Boolean);
   const cleanTokens = rawTokens.map((t) => t.replace(/^[,;!?]+|[,;!?]+$/g, ''));
   const normTokens = cleanTokens.map((t) => normalizeAscii(t));
@@ -578,6 +701,18 @@ function extractItemsAndAmountFromSegment(normalizedSegment: string): {
           span,
         };
         break;
+      }
+    }
+
+    if (!matchedEntry) {
+      const fuzzy = fuzzyMatchItemAlias(normTokens[idx], itemAliases);
+      if (fuzzy) {
+        matchedEntry = {
+          alias: cleanTokens[idx],
+          canonical: fuzzy.canonical,
+          defaultUnit: fuzzy.defaultUnit,
+          span: 1,
+        };
       }
     }
 
@@ -717,7 +852,10 @@ function extractItemsAndAmountFromSegment(normalizedSegment: string): {
   return { items, amount_inr };
 }
 
-function extractItemsCancellationsAndAmount(normalizedClause: string): {
+function extractItemsCancellationsAndAmount(
+  normalizedClause: string,
+  shopContext?: ShopParseContext
+): {
   items: ExtractedItemWithMeta[];
   cancellations: VoiceParsedCancellation[];
   amount_inr: number | null;
@@ -732,7 +870,7 @@ function extractItemsCancellationsAndAmount(normalizedClause: string): {
 
   if (segments.length <= 1) {
     if (CANCEL_PHRASE_REGEX.test(normalizedClause)) {
-      const seg = extractItemsAndAmountFromSegment(normalizedClause);
+      const seg = extractItemsAndAmountFromSegment(normalizedClause, shopContext);
       if (seg.items.length > 0) {
         // If there are multiple items in one unpunctuated sentence ending with cancel,
         // only the last item right before the cancel phrase is cancelled.
@@ -751,7 +889,7 @@ function extractItemsCancellationsAndAmount(normalizedClause: string): {
         };
       }
     }
-    const whole = extractItemsAndAmountFromSegment(normalizedClause);
+    const whole = extractItemsAndAmountFromSegment(normalizedClause, shopContext);
     return { items: whole.items, cancellations: [], amount_inr: whole.amount_inr };
   }
 
@@ -760,7 +898,7 @@ function extractItemsCancellationsAndAmount(normalizedClause: string): {
   let amountInr: number | null = null;
 
   for (const segText of segments) {
-    const seg = extractItemsAndAmountFromSegment(segText);
+    const seg = extractItemsAndAmountFromSegment(segText, shopContext);
     if (seg.amount_inr !== null && amountInr === null) {
       amountInr = seg.amount_inr;
     }
@@ -779,7 +917,7 @@ function extractItemsCancellationsAndAmount(normalizedClause: string): {
 
   // If the full clause had an explicit currency amount across segments, recover it
   if (amountInr === null && EXPLICIT_CURRENCY_REGEX.test(normalizedClause)) {
-    const whole = extractItemsAndAmountFromSegment(normalizedClause);
+    const whole = extractItemsAndAmountFromSegment(normalizedClause, shopContext);
     amountInr = whole.amount_inr;
   }
 
@@ -858,14 +996,45 @@ function extractPotentialCustomerName(clause: string): string | null {
   return null;
 }
 
-export function parseSingleClauseWithRules(rawClause: string): {
+function extractNewCustomerName(clause: string): string | null {
+  const { nonNameWords } = getLexiconLookups();
+  const afterKeyword = clause.match(
+    /(?:(?:pudhu|puthu|new)\s*customer(?:\s+add)?(?:\s+pannu|\s+pannunga)?|add\s+(?:new\s+)?customer|புதிய\s*வாடிக்கையாளர்(?:\s*சேர்)?)[,:\s-]+(.+)/i
+  );
+  const candidatePool = afterKeyword ? afterKeyword[1] : clause;
+  const firstSegment = candidatePool.split(/[,;]/)[0] || candidatePool;
+  const tokens = firstSegment.trim().split(/\s+/);
+  const nameTokens: string[] = [];
+
+  for (const tok of tokens) {
+    const cleaned = tok.replace(/^[₹.,;!?]+|[.,;!?]+$/g, '');
+    if (!cleaned) continue;
+    if (/^\d+(?:\.\d+)?$/.test(cleaned)) break;
+    const stripped = stripCustomerSuffixes(cleaned);
+    if (!stripped) continue;
+    const norm = normalizeAscii(stripped);
+    if (nonNameWords.has(norm) || nonNameWords.has(stripped)) {
+      if (nameTokens.length > 0) break;
+      continue;
+    }
+    nameTokens.push(stripped);
+    if (nameTokens.length >= 2) break;
+  }
+
+  return nameTokens.length > 0 ? nameTokens.join(' ') : null;
+}
+
+export function parseSingleClauseWithRules(
+  rawClause: string,
+  shopContext?: ShopParseContext
+): {
   draft: ParsedActionDraft;
   cancellations: VoiceParsedCancellation[];
   strictItems: VoiceParsedItem[];
 } {
   const normalizedClause = convertSpokenNumbersToDigits(rawClause);
   const { items: rawExtractedItems, cancellations, amount_inr } =
-    extractItemsCancellationsAndAmount(normalizedClause);
+    extractItemsCancellationsAndAmount(normalizedClause, shopContext);
   const payment_mode = detectPaymentMode(normalizedClause);
   const areaHint = extractAreaHint(rawClause);
 
@@ -888,6 +1057,11 @@ export function parseSingleClauseWithRules(rawClause: string): {
     rawExtractedItems.length === 0 &&
     cancellations.length === 0;
 
+  const isNewCustomerCue =
+    /\b(?:pudhu|puthu|new)\s*customer\b|\badd\s+(?:new\s+)?customer\b|புதிய\s*வாடிக்கையாளர்/i.test(
+      normalizedClause
+    );
+
   const hasReminder =
     /\b(reminder|whatsapp|remind)\b|ரிமைண்டர்|வாட்ஸ்அப்|நினைவூட்டல்/i.test(normalizedClause);
   const hasBalance =
@@ -903,19 +1077,33 @@ export function parseSingleClauseWithRules(rawClause: string): {
       normalizedClause
     );
   const hasCreditCue =
-    /\b(credit|udhar|udhaar|kadan|khata|account[-\s]*la|accountla|podu|eludhu|eludhiko)\b|கடன்|எழுதிக்கோ|கணக்கில்|கணக்கு|போடு|எழுது|உதார்/i.test(
+    /\b(credit|udhar|udhaar|kadan|khata|kanakla|kanakkula|kanak|pathipode|pathipodu|account[-\s]*la|accountla|podu|eludhu|eludhiko)\b|கடன்|எழுதிக்கோ|கணக்கில்|கணக்கு|போடு|எழுது|உதார்/i.test(
       normalizedClause
     );
   const hasBaakkiOnly = /பாக்கி/.test(normalizedClause) && !hasBalance;
 
   let intent: ParsedIntent;
   let customer_name: string | null = null;
+  let is_new_customer = false;
   let ambiguous_khata_type = false;
   let confidence = 0.9;
 
   if (isWholeEntryUndo) {
     intent = 'undo';
     confidence = 0.94;
+  } else if (isNewCustomerCue) {
+    is_new_customer = true;
+    customer_name = extractNewCustomerName(rawClause) ?? extractPotentialCustomerName(rawClause);
+    if (netItems.length === 0 && !amount_inr) {
+      intent = 'add_customer';
+      confidence = customer_name ? 0.92 : 0.72;
+    } else if ((payment_mode === 'cash' || payment_mode === 'upi') && !hasCreditCue) {
+      intent = 'general_sale';
+      confidence = 0.9;
+    } else {
+      intent = 'khata_credit';
+      confidence = customer_name ? 0.92 : 0.75;
+    }
   } else if (hasReminder) {
     intent = 'whatsapp_reminder';
     customer_name = extractPotentialCustomerName(rawClause);
@@ -953,6 +1141,7 @@ export function parseSingleClauseWithRules(rawClause: string): {
       intent,
       customer_name,
       customer_area_hint: areaHint,
+      is_new_customer,
       items:
         netItems.length > 0
           ? netItems
@@ -967,6 +1156,7 @@ export function parseSingleClauseWithRules(rawClause: string): {
             ? payment_mode
             : null,
       ambiguous_khata_type,
+      clarification_question: null,
       confidence,
       raw_clause: rawClause,
     },
@@ -975,13 +1165,16 @@ export function parseSingleClauseWithRules(rawClause: string): {
   };
 }
 
-export function parseWithRules(rawText: string): ParsedActionDraft[] {
+export function parseWithRules(rawText: string, shopContext?: ShopParseContext): ParsedActionDraft[] {
   const clauses = splitMultiCommands(rawText);
   if (clauses.length === 0) return [];
-  return clauses.map((c) => parseSingleClauseWithRules(c).draft);
+  return clauses.map((c) => parseSingleClauseWithRules(c, shopContext).draft);
 }
 
-export function parseStrictVoiceWithRules(rawText: string): {
+export function parseStrictVoiceWithRules(
+  rawText: string,
+  shopContext?: ShopParseContext
+): {
   strict: StrictVoiceParseJson;
   drafts: ParsedActionDraft[];
 } {
@@ -990,24 +1183,29 @@ export function parseStrictVoiceWithRules(rawText: string): {
     return {
       strict: {
         customer_name: null,
+        is_new_customer: false,
         items: [],
         cancellations: [],
         payment_type: null,
         intent: 'sale',
+        clarification_question: null,
+        confidence: 0.4,
       },
       drafts: [],
     };
   }
 
-  const parsedClauses = clauses.map((c) => parseSingleClauseWithRules(c));
+  const parsedClauses = clauses.map((c) => parseSingleClauseWithRules(c, shopContext));
   const primary = parsedClauses[0].draft;
 
   const intent: VoiceParseIntent =
-    primary.intent === 'balance_query'
-      ? 'balance_query'
-      : primary.intent === 'khata_repayment'
-        ? 'khata_payment'
-        : 'sale';
+    primary.intent === 'add_customer'
+      ? 'add_customer'
+      : primary.intent === 'balance_query'
+        ? 'balance_query'
+        : primary.intent === 'khata_repayment'
+          ? 'khata_payment'
+          : 'sale';
 
   const payment_type: VoiceParsePaymentType =
     primary.intent === 'khata_credit'
@@ -1022,16 +1220,23 @@ export function parseStrictVoiceWithRules(rawText: string): {
   return {
     strict: {
       customer_name: primary.customer_name ?? null,
+      is_new_customer: Boolean(primary.is_new_customer),
       items: allStrictItems,
       cancellations: allCancellations,
       payment_type,
       intent,
+      clarification_question: primary.clarification_question ?? null,
+      confidence: primary.confidence,
     },
     drafts: parsedClauses.map((p) => p.draft),
   };
 }
 
-function strictVoiceJsonToDraft(strict: StrictVoiceParseJson, rawText: string): ParsedActionDraft {
+function strictVoiceJsonToDraft(
+  strict: StrictVoiceParseJson,
+  rawText: string,
+  shopContext?: ShopParseContext
+): ParsedActionDraft {
   const netItems = applyCancellationsToItems(
     strict.items.map((it) => ({
       item: it.canonical_item,
@@ -1044,20 +1249,28 @@ function strictVoiceJsonToDraft(strict: StrictVoiceParseJson, rawText: string): 
   // Extract explicit currency-marked amount (e.g. "200 ரூபா") if spoken
   const normalized = convertSpokenNumbersToDigits(rawText);
   let explicitAmount: number | null = null;
-  if (EXPLICIT_CURRENCY_REGEX.test(normalized)) {
-    const seg = extractItemsAndAmountFromSegment(normalized);
-    explicitAmount = seg.amount_inr;
-  } else if (netItems.length === 0) {
-    const seg = extractItemsAndAmountFromSegment(normalized);
-    explicitAmount = seg.amount_inr;
+  if (normalized) {
+    if (EXPLICIT_CURRENCY_REGEX.test(normalized)) {
+      const seg = extractItemsAndAmountFromSegment(normalized, shopContext);
+      explicitAmount = seg.amount_inr;
+    } else if (netItems.length === 0) {
+      const seg = extractItemsAndAmountFromSegment(normalized, shopContext);
+      explicitAmount = seg.amount_inr;
+    }
   }
 
   let intent: ParsedIntent = 'general_sale';
-  if (strict.intent === 'balance_query') {
+  if (strict.intent === 'add_customer') {
+    intent = 'add_customer';
+  } else if (strict.intent === 'balance_query') {
     intent = 'balance_query';
   } else if (strict.intent === 'khata_payment') {
     intent = 'khata_repayment';
-  } else if (strict.payment_type === 'credit' || (strict.customer_name && strict.payment_type === null && netItems.length === 0)) {
+  } else if (
+    strict.payment_type === 'credit' ||
+    (strict.customer_name && strict.payment_type === null && netItems.length === 0) ||
+    (strict.is_new_customer && strict.customer_name && strict.payment_type !== 'cash' && strict.payment_type !== 'upi')
+  ) {
     intent = 'khata_credit';
   } else {
     intent = 'general_sale';
@@ -1069,10 +1282,11 @@ function strictVoiceJsonToDraft(strict: StrictVoiceParseJson, rawText: string): 
     intent,
     customer_name: strict.customer_name,
     customer_area_hint: areaHint,
+    is_new_customer: Boolean(strict.is_new_customer),
     items:
       netItems.length > 0
         ? netItems
-        : intent === 'general_sale' && strict.cancellations.length === 0
+        : intent === 'general_sale' && strict.cancellations.length === 0 && !strict.clarification_question
           ? [{ item: 'groceries', qty: 1, unit: 'unit' }]
           : [],
     amount_inr: explicitAmount,
@@ -1082,7 +1296,8 @@ function strictVoiceJsonToDraft(strict: StrictVoiceParseJson, rawText: string): 
         : strict.payment_type === 'cash' || strict.payment_type === 'upi'
           ? strict.payment_type
           : null,
-    confidence: 0.92,
+    clarification_question: strict.clarification_question ?? null,
+    confidence: typeof strict.confidence === 'number' ? strict.confidence : 0.92,
     raw_clause: rawText,
   };
 }
@@ -1090,16 +1305,18 @@ function strictVoiceJsonToDraft(strict: StrictVoiceParseJson, rawText: string): 
 export async function parseVoiceTranscriptStrict(
   text: string,
   config: Pick<AppConfig, 'geminiApiKey' | 'geminiModel'>,
-  fetchImpl?: typeof fetch
+  fetchImpl?: typeof fetch,
+  extras?: VoiceParseExtras
 ): Promise<{
   strict: StrictVoiceParseJson;
   parser_mode: 'gemini' | 'rules';
   notice: string | null;
 }> {
   const trimmed = text.trim();
+  const hasAudio = Boolean(extras?.audioBase64 && extras?.audioMimeType);
 
-  if (!trimmed || !config.geminiApiKey) {
-    const fallback = parseStrictVoiceWithRules(trimmed);
+  if ((!trimmed && !hasAudio) || !config.geminiApiKey) {
+    const fallback = parseStrictVoiceWithRules(trimmed, extras?.shopContext);
     return {
       strict: fallback.strict,
       parser_mode: 'rules',
@@ -1125,6 +1342,17 @@ export async function parseVoiceTranscriptStrict(
         }, GEMINI_TIMEOUT_MS);
       });
 
+      const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+      if (extras?.audioBase64 && extras?.audioMimeType) {
+        parts.push({
+          inlineData: {
+            mimeType: extras.audioMimeType,
+            data: extras.audioBase64,
+          },
+        });
+      }
+      parts.push({ text: buildContextualPromptText(trimmed, extras?.shopContext) });
+
       try {
         const res = await Promise.race([
           fetchImpl(endpoint, {
@@ -1133,9 +1361,10 @@ export async function parseVoiceTranscriptStrict(
             signal: controller.signal,
             body: JSON.stringify({
               systemInstruction: { parts: [{ text: systemInstruction }] },
-              contents: [{ role: 'user', parts: [{ text: trimmed }] }],
+              contents: [{ role: 'user', parts }],
               generationConfig: {
                 responseMimeType: 'application/json',
+                responseSchema: VOICE_PARSE_RESPONSE_SCHEMA,
                 thinkingConfig: buildThinkingConfig(model),
               },
             }),
@@ -1143,7 +1372,7 @@ export async function parseVoiceTranscriptStrict(
           timeoutPromise,
         ]);
         if (!res.ok) {
-          const fallback = parseStrictVoiceWithRules(trimmed);
+          const fallback = parseStrictVoiceWithRules(trimmed, extras?.shopContext);
           return {
             strict: fallback.strict,
             parser_mode: 'rules',
@@ -1166,12 +1395,15 @@ export async function parseVoiceTranscriptStrict(
         model,
         systemInstruction,
         transcript: trimmed,
+        audioBase64: extras?.audioBase64,
+        audioMimeType: extras?.audioMimeType,
+        shopContext: extras?.shopContext,
         timeoutMs: GEMINI_TIMEOUT_MS,
       });
     }
 
     if (!rawJsonText) {
-      const fallback = parseStrictVoiceWithRules(trimmed);
+      const fallback = parseStrictVoiceWithRules(trimmed, extras?.shopContext);
       return {
         strict: fallback.strict,
         parser_mode: 'rules',
@@ -1180,9 +1412,9 @@ export async function parseVoiceTranscriptStrict(
     }
 
     const parsedRaw = JSON.parse(rawJsonText);
-    const validated = validateStrictVoiceParseOutput(parsedRaw);
+    const validated = validateStrictVoiceParseOutput(parsedRaw, extras?.shopContext);
     if (!validated) {
-      const fallback = parseStrictVoiceWithRules(trimmed);
+      const fallback = parseStrictVoiceWithRules(trimmed, extras?.shopContext);
       return {
         strict: fallback.strict,
         parser_mode: 'rules',
@@ -1196,7 +1428,7 @@ export async function parseVoiceTranscriptStrict(
       notice: null,
     };
   } catch {
-    const fallback = parseStrictVoiceWithRules(trimmed);
+    const fallback = parseStrictVoiceWithRules(trimmed, extras?.shopContext);
     return {
       strict: fallback.strict,
       parser_mode: 'rules',
@@ -1208,10 +1440,12 @@ export async function parseVoiceTranscriptStrict(
 export async function extractActions(
   text: string,
   config: Pick<AppConfig, 'geminiApiKey' | 'geminiModel'>,
-  fetchImpl?: typeof fetch
+  fetchImpl?: typeof fetch,
+  extras?: VoiceParseExtras
 ): Promise<ParseExtractionResult> {
   const trimmed = text.trim();
-  if (!trimmed) {
+  const hasAudio = Boolean(extras?.audioBase64 && extras?.audioMimeType);
+  if (!trimmed && !hasAudio) {
     return {
       actions: [],
       cancellations: [],
@@ -1221,7 +1455,7 @@ export async function extractActions(
   }
 
   if (!config.geminiApiKey) {
-    const ruleFallback = parseStrictVoiceWithRules(trimmed);
+    const ruleFallback = parseStrictVoiceWithRules(trimmed, extras?.shopContext);
     return {
       actions: ruleFallback.drafts,
       cancellations: ruleFallback.strict.cancellations,
@@ -1231,9 +1465,9 @@ export async function extractActions(
     };
   }
 
-  const geminiResult = await parseVoiceTranscriptStrict(trimmed, config, fetchImpl);
+  const geminiResult = await parseVoiceTranscriptStrict(trimmed, config, fetchImpl, extras);
   if (geminiResult.parser_mode === 'rules') {
-    const ruleFallback = parseStrictVoiceWithRules(trimmed);
+    const ruleFallback = parseStrictVoiceWithRules(trimmed, extras?.shopContext);
     return {
       actions: ruleFallback.drafts,
       cancellations: ruleFallback.strict.cancellations,
@@ -1244,7 +1478,7 @@ export async function extractActions(
   }
 
   return {
-    actions: [strictVoiceJsonToDraft(geminiResult.strict, trimmed)],
+    actions: [strictVoiceJsonToDraft(geminiResult.strict, trimmed, extras?.shopContext)],
     cancellations: geminiResult.strict.cancellations,
     strict: geminiResult.strict,
     parser_mode: 'gemini',

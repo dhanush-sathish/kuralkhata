@@ -65,6 +65,7 @@ export type ParsedIntent =
   | 'khata_repayment'
   | 'balance_query'
   | 'whatsapp_reminder'
+  | 'add_customer'
   | 'undo';
 
 export interface QuickReplyOption {
@@ -89,6 +90,7 @@ export interface ResolvedAction {
   customer_name?: string | null;
   customer_name_ta?: string | null;
   customer_area?: string | null;
+  is_new_customer?: boolean;
   current_balance_inr?: number | null;
   items: LedgerItem[];
   amount_inr?: number | null;
@@ -111,6 +113,7 @@ export interface PendingDraftPreview {
   intent?: ParsedIntent;
   customer_name?: string | null;
   customer_area_hint?: string | null;
+  is_new_customer?: boolean;
   items?: LedgerItem[];
   amount_inr?: number | null;
   payment_mode?: PaymentMode | null;
@@ -141,12 +144,20 @@ export interface VoiceParsedCancellation {
   quantity_to_remove: number | null;
 }
 
+export interface AudioCapturePayload {
+  base64: string;
+  mimeType: string;
+}
+
 export interface StrictVoiceParseResponse {
   customer_name: string | null;
+  is_new_customer: boolean;
   items: VoiceParsedItem[];
   cancellations: VoiceParsedCancellation[];
   payment_type: 'cash' | 'upi' | 'credit' | null;
-  intent: 'sale' | 'khata_payment' | 'balance_query';
+  intent: 'sale' | 'khata_payment' | 'balance_query' | 'add_customer';
+  clarification_question: string | null;
+  confidence: number;
   parser_mode: 'gemini' | 'rules';
   notice: string | null;
 }

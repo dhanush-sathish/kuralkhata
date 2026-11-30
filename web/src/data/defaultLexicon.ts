@@ -48,11 +48,11 @@ export const DEFAULT_LEXICON: TamilShopLexicon = {
     மூட்டை: 'bag',
   },
   items: [
-    { canonical: 'rice', tamil: 'அரிசி', defaultUnit: 'kg', defaultPriceInr: 65, synonyms: ['அரிசி', 'arisi', 'rice'] },
-    { canonical: 'toor dal', tamil: 'பருப்பு', defaultUnit: 'kg', defaultPriceInr: 160, synonyms: ['பருப்பு', 'paruppu', 'toor dal', 'dal'] },
+    { canonical: 'rice', tamil: 'அரிசி', defaultUnit: 'kg', defaultPriceInr: 65, synonyms: ['அரிசி', 'arisi', 'arici', 'rice'] },
+    { canonical: 'toor dal', tamil: 'பருப்பு', defaultUnit: 'kg', defaultPriceInr: 160, synonyms: ['பருப்பு', 'paruppu', 'parupu', 'parppu', 'perppu', 'tur dal', 'toor dal', 'dal'] },
     { canonical: 'onion', tamil: 'வெங்காயம்', defaultUnit: 'kg', defaultPriceInr: 45, synonyms: ['வெங்காயம்', 'vengayam', 'onion'] },
-    { canonical: 'tomato', tamil: 'தக்காளி', defaultUnit: 'kg', defaultPriceInr: 40, synonyms: ['தக்காளி', 'thakkali', 'tomato'] },
-    { canonical: 'cooking oil', tamil: 'எண்ணெய்', defaultUnit: 'litre', defaultPriceInr: 185, synonyms: ['எண்ணெய்', 'ennai', 'cooking oil', 'oil'] },
+    { canonical: 'tomato', tamil: 'தக்காளி', defaultUnit: 'kg', defaultPriceInr: 40, synonyms: ['தக்காளி', 'thakkali', 'thakali', 'tomato'] },
+    { canonical: 'cooking oil', tamil: 'எண்ணெய்', defaultUnit: 'litre', defaultPriceInr: 185, synonyms: ['எண்ணெய்', 'ennai', 'enai', 'cooking oil', 'oil'] },
     { canonical: 'sugar', tamil: 'சீனி', defaultUnit: 'kg', defaultPriceInr: 48, synonyms: ['சீனி', 'சர்க்கரை', 'seeni', 'sakkarai', 'cheeni', 'sugar'] },
     { canonical: 'salt', tamil: 'உப்பு', defaultUnit: 'packet', defaultPriceInr: 25, synonyms: ['உப்பு', 'uppu', 'salt'] },
     { canonical: 'milk', tamil: 'பால்', defaultUnit: 'packet', defaultPriceInr: 45, synonyms: ['பால்', 'paal', 'milk'] },
@@ -70,7 +70,7 @@ export const DEFAULT_LEXICON: TamilShopLexicon = {
   ],
   money_words: ['ரூபா', 'ரூவா', 'ரூபாய்', 'rupees', 'rs'],
   intents: {
-    credit: ['கடன்', 'பாக்கி', 'எழுதிக்கோ', 'போடு', 'credit'],
+    credit: ['கடன்', 'பாக்கி', 'எழுதிக்கோ', 'போடு', 'credit', 'kanakla', 'kanakkula', 'pathipode'],
     repayment: ['குடுத்தாங்க', 'வந்துச்சு', 'கட்டிட்டாங்க', 'paid'],
     cash: ['கேஷ்', 'ரொக்கம்', 'cash'],
     upi: ['யுபிஐ', 'ஜிபே', 'upi'],
@@ -181,6 +181,20 @@ export function getTamilUnitLabel(unit: string): string {
   }
 }
 
+function levenshtein(a: string, b: string): number {
+  const prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let diag = prev[0];
+    prev[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const temp = prev[j];
+      prev[j] = Math.min(prev[j] + 1, prev[j - 1] + 1, diag + (a[i - 1] === b[j - 1] ? 0 : 1));
+      diag = temp;
+    }
+  }
+  return prev[b.length];
+}
+
 export function resolvePriceEntry(
   itemName: string,
   priceList: PriceListMap,
@@ -210,6 +224,32 @@ export function resolvePriceEntry(
       unit: lexMatch.defaultUnit,
       tamil: lexMatch.tamil,
     };
+  }
+  if (/^[a-z]{4,}$/.test(clean)) {
+    const maxDist = clean.length >= 6 ? 2 : 1;
+    let best: { item: (typeof lexicon.items)[number]; dist: number } | null = null;
+    for (const it of lexicon.items) {
+      for (const syn of [it.canonical, ...it.synonyms]) {
+        const s = syn.toLowerCase();
+        if (!/^[a-z]{4,}$/.test(s)) continue;
+        const d = levenshtein(clean, s);
+        if (d <= maxDist && (!best || d < best.dist)) {
+          best = { item: it, dist: d };
+        }
+      }
+    }
+    if (best) {
+      const fromPrice = priceList[best.item.canonical];
+      if (fromPrice) {
+        return { canonical: best.item.canonical, ...fromPrice };
+      }
+      return {
+        canonical: best.item.canonical,
+        unitPrice: best.item.defaultPriceInr,
+        unit: best.item.defaultUnit,
+        tamil: best.item.tamil,
+      };
+    }
   }
   return { canonical: itemName, unitPrice: 50, unit: 'unit', tamil: itemName };
 }

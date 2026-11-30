@@ -61,13 +61,33 @@ export function ConfirmSheet({
             {actions.map((action) => (
               <div
                 key={action.idempotency_key}
-                className="rounded-xl border border-[#DFD3B8] bg-[#FAF5E6] p-3.5 space-y-1"
+                className="rounded-xl border border-[#DFD3B8] bg-[#FAF5E6] p-3.5 space-y-1.5"
               >
                 {action.customer_name && (
                   <div className="text-[17px] font-extrabold text-[#1C1917]">
+                    {action.is_new_customer ? 'புதிய வாடிக்கையாளர் · ' : ''}
                     {action.customer_name_ta || action.customer_name} ({action.customer_name}
                     {action.customer_area ? ` · ${action.customer_area}` : ''})
                   </div>
+                )}
+                {action.items && action.items.filter((it) => it.item !== 'groceries' && it.item !== 'repayment').length > 0 && (
+                  <ul className="space-y-1 border-t border-dashed border-[#DFD3B8] pt-1.5">
+                    {action.items
+                      .filter((it) => it.item !== 'groceries' && it.item !== 'repayment')
+                      .map((it, idx) => (
+                        <li
+                          key={`${action.idempotency_key}-item-${idx}`}
+                          className="flex items-baseline justify-between gap-2 text-[14px] font-bold text-[#1C1917]"
+                        >
+                          <span>
+                            {it.item} ({it.qty} {it.unit})
+                          </span>
+                          {typeof it.amount_inr === 'number' && (
+                            <span className="font-slab tabular-nums">₹{formatInr(it.amount_inr)}</span>
+                          )}
+                        </li>
+                      ))}
+                  </ul>
                 )}
                 <p className="text-[17px] font-bold text-[#1C1917]">{action.summary_ta}</p>
                 <p className="text-[13px] font-medium text-[#574C3F]">{action.summary_en}</p>

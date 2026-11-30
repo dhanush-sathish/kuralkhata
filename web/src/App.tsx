@@ -36,6 +36,7 @@ import {
 import { type SpeechLang, useLiveVoiceConversation } from './hooks/useSpeech';
 import type {
   ApiMeta,
+  AudioCapturePayload,
   CustomerWithBalance,
   LedgerEntryRecord,
   LedgerItem,
@@ -196,6 +197,7 @@ export function App() {
   const [liveBillRows, setLiveBillRows] = useState<LiveBillRow[]>([]);
   const [liveBillPaymentMode, setLiveBillPaymentMode] = useState<PaymentMode>('cash');
   const [liveBillCustomerId, setLiveBillCustomerId] = useState<number | null>(null);
+  const [liveBillNewCustomerName, setLiveBillNewCustomerName] = useState<string | null>(null);
   const [savingBill, setSavingBill] = useState(false);
 
   // Clarification & Confirmation states
@@ -330,15 +332,15 @@ export function App() {
   );
 
   // Voice hook ref wrapper so callbacks always see latest state
-  const submitCommandRef = useRef<(rawText: string, sttConfidence?: number) => Promise<void>>(
-    async () => {}
-  );
+  const submitCommandRef = useRef<
+    (rawText: string, sttConfidence?: number, audio?: AudioCapturePayload) => Promise<void>
+  >(async () => {});
 
   const voice = useLiveVoiceConversation({
     lang,
     voiceEnabled,
-    onFinalUtterance: (transcript, confidence) => {
-      void submitCommandRef.current(transcript, confidence);
+    onFinalUtterance: (transcript, confidence, audio) => {
+      void submitCommandRef.current(transcript, confidence, audio);
     },
   });
 
@@ -354,11 +356,12 @@ export function App() {
     async (
       rowsToSave: LiveBillRow[] = liveBillRows,
       mode: PaymentMode = liveBillPaymentMode,
-      customerId: number | null = liveBillCustomerId
+      customerId: number | null = liveBillCustomerId,
+      newCustName: string | null = liveBillNewCustomerName
     ) => {
       if (rowsToSave.length === 0) return;
 
-      if (mode === 'credit' && !customerId) {
+      if (mode === 'credit' && !customerId && !newCustName) {
         await deliverShortReply('எந்த வாடிக்கையாளர் கணக்கு?', 'Which customer for credit?');
         return;
       }
@@ -392,19 +395,38 @@ export function App() {
               summary_en: `${customer.name} Rs ${formatInr(totalAmount)} credit`,
               summary_ta: `${customer.name_ta} ₹${formatInr(totalAmount)} கடன்`,
             }
-          : {
-              action_index: 0,
-              intent: 'general_sale',
-              idempotency_key: generateKey(),
-              items: ledgerItems,
-              amount_inr: totalAmount,
-              payment_mode: mode === 'upi' ? 'upi' : 'cash',
-              confidence: 1,
-              low_confidence: false,
-              requires_confirmation: true,
-              summary_en: `Bill Rs ${formatInr(totalAmount)} (${mode.toUpperCase()})`,
-              summary_ta: `பில் ₹${formatInr(totalAmount)}`,
-            };
+          : mode === 'credit' && newCustName
+            ? {
+                action_index: 0,
+                intent: 'khata_credit',
+                idempotency_key: generateKey(),
+                customer_id: null,
+                customer_name: newCustName,
+                customer_name_ta: newCustName,
+                customer_area: 'Local',
+                is_new_customer: true,
+                items: ledgerItems,
+                amount_inr: totalAmount,
+                payment_mode: 'credit',
+                confidence: 1,
+                low_confidence: false,
+                requires_confirmation: true,
+                summary_en: `New customer ${newCustName} Rs ${formatInr(totalAmount)} credit`,
+                summary_ta: `புதிய வாடிக்கையாளர் ${newCustName} ₹${formatInr(totalAmount)} கடன்`,
+              }
+            : {
+                action_index: 0,
+                intent: 'general_sale',
+                idempotency_key: generateKey(),
+                items: ledgerItems,
+                amount_inr: totalAmount,
+                payment_mode: mode === 'upi' ? 'upi' : 'cash',
+                confidence: 1,
+                low_confidence: false,
+                requires_confirmation: true,
+                summary_en: `Bill Rs ${formatInr(totalAmount)} (${mode.toUpperCase()})`,
+                summary_ta: `பில் ₹${formatInr(totalAmount)}`,
+              };
 
       setSavingBill(true);
       try {
@@ -416,21 +438,29 @@ export function App() {
         }
         setLiveBillRows([]);
         setLiveBillCustomerId(null);
+        setLiveBillNewCustomerName(null);
         setPendingClarification(null);
         voice.setTapeWords([]);
 
-        const detail = customer
-          ? `${customer.name_ta} (${customer.name}) · ₹${formatInr(totalAmount)}`
+        const customerDisplay = customer
+          ? `${customer.name_ta} (${customer.name})`
+          : newCustName;
+        const detail = customerDisplay
+          ? `${customerDisplay} · ₹${formatInr(totalAmount)}`
           : `₹${formatInr(totalAmount)} · ${mode === 'upi' ? 'UPI' : 'ரொக்கம்'}`;
         showSavedToast(detail, true);
         await loadAll();
 
         const shortTa = customer
           ? `${customer.name_ta} கணக்கில் ₹${formatInr(totalAmount)} சேமிக்கப்பட்டது.`
-          : `₹${formatInr(totalAmount)} பில் சேமிக்கப்பட்டது.`;
+          : newCustName
+            ? `${newCustName} கணக்கில் ₹${formatInr(totalAmount)} சேமிக்கப்பட்டது.`
+            : `₹${formatInr(totalAmount)} பில் சேமிக்கப்பட்டது.`;
         const shortEn = customer
           ? `Saved Rs ${formatInr(totalAmount)} to ${customer.name}.`
-          : `Saved Rs ${formatInr(totalAmount)} bill.`;
+          : newCustName
+            ? `Saved Rs ${formatInr(totalAmount)} to ${newCustName}.`
+            : `Saved Rs ${formatInr(totalAmount)} bill.`;
         await deliverShortReply(shortTa, shortEn);
       } catch (err) {
         await deliverShortReply(
@@ -445,6 +475,7 @@ export function App() {
       customers,
       deliverShortReply,
       liveBillCustomerId,
+      liveBillNewCustomerName,
       liveBillPaymentMode,
       liveBillRows,
       loadAll,
@@ -471,23 +502,29 @@ export function App() {
         const totalAmt = actionsToSave.reduce((sum, a) => sum + (a.amount_inr || 0), 0);
         const detail = wasUndo
           ? 'கடைசி பதிவு ரத்து செய்யப்பட்டது'
-          : firstAction.customer_name_ta
-            ? `${firstAction.customer_name_ta} · ₹${formatInr(totalAmt)}`
-            : `₹${formatInr(totalAmt)}`;
+          : firstAction.intent === 'add_customer'
+            ? `புதிய வாடிக்கையாளர்: ${firstAction.customer_name || ''}`
+            : firstAction.customer_name_ta
+              ? `${firstAction.customer_name_ta} · ₹${formatInr(totalAmt)}`
+              : `₹${formatInr(totalAmt)}`;
 
         setConfirmActions([]);
         setConfirmError(null);
         setPendingClarification(null);
         setLiveBillRows([]);
+        setLiveBillCustomerId(null);
+        setLiveBillNewCustomerName(null);
         voice.setTapeWords([]);
-        showSavedToast(detail, !wasUndo);
+        showSavedToast(detail, !wasUndo && firstAction.intent !== 'add_customer');
         await loadAll();
 
         const shortTa = wasUndo
           ? 'கடைசி பதிவு ரத்து செய்யப்பட்டது.'
-          : firstAction.customer_name_ta
-            ? `${firstAction.customer_name_ta} ₹${formatInr(totalAmt)} சேமிக்கப்பட்டது.`
-            : `₹${formatInr(totalAmt)} சேமிக்கப்பட்டது.`;
+          : firstAction.intent === 'add_customer'
+            ? `புதிய வாடிக்கையாளர் ${firstAction.customer_name || ''} சேர்க்கப்பட்டார்.`
+            : firstAction.customer_name_ta
+              ? `${firstAction.customer_name_ta} ₹${formatInr(totalAmt)} சேமிக்கப்பட்டது.`
+              : `₹${formatInr(totalAmt)} சேமிக்கப்பட்டது.`;
         await deliverShortReply(shortTa, res.message_en);
       } catch (err) {
         setConfirmError(err instanceof Error ? err.message : 'Network error');
@@ -499,12 +536,12 @@ export function App() {
   );
 
   const submitCommandText = useCallback(
-    async (rawText: string, sttConfidence?: number) => {
+    async (rawText: string, sttConfidence?: number, audio?: AudioCapturePayload) => {
       const trimmed = rawText.trim();
-      if (!trimmed) return;
+      if (!trimmed && !audio) return;
 
       // 1. Voice confirmation / cancellation when ConfirmSheet is open
-      if (confirmActions.length > 0) {
+      if (confirmActions.length > 0 && trimmed) {
         if (isVoiceYes(trimmed)) {
           setInputText('');
           await executeConfirmedActions(confirmActions);
@@ -520,16 +557,18 @@ export function App() {
       }
 
       // 2. Voice confirmation / payment selection when Live Bill is active
-      if (liveBillRows.length > 0 && !pendingClarification) {
+      if (liveBillRows.length > 0 && !pendingClarification && trimmed) {
         const lower = trimmed.toLowerCase();
         if (isVoiceYes(trimmed)) {
           setInputText('');
-          await saveLiveBill(liveBillRows, liveBillPaymentMode, liveBillCustomerId);
+          await saveLiveBill(liveBillRows, liveBillPaymentMode, liveBillCustomerId, liveBillNewCustomerName);
           return;
         }
         if (isVoiceNo(trimmed)) {
           setInputText('');
           setLiveBillRows([]);
+          setLiveBillCustomerId(null);
+          setLiveBillNewCustomerName(null);
           voice.setTapeWords([]);
           await deliverShortReply('பில் நீக்கப்பட்டது.', 'Bill discarded.', null, 3000);
           return;
@@ -537,13 +576,13 @@ export function App() {
         if (/^(கேஷ்|ரொக்கம்|cash|rokkam)$/i.test(lower)) {
           setInputText('');
           setLiveBillPaymentMode('cash');
-          await saveLiveBill(liveBillRows, 'cash', null);
+          await saveLiveBill(liveBillRows, 'cash', null, null);
           return;
         }
         if (/^(யுபிஐ|ஜிபே|upi|gpay)$/i.test(lower)) {
           setInputText('');
           setLiveBillPaymentMode('upi');
-          await saveLiveBill(liveBillRows, 'upi', null);
+          await saveLiveBill(liveBillRows, 'upi', null, null);
           return;
         }
         // Check if user said a single unambiguous customer's name for credit
@@ -555,41 +594,53 @@ export function App() {
         );
         if (
           matchingCustomers.length === 1 &&
-          (/கடன்|பாக்கி|credit|khata/i.test(trimmed) || liveBillPaymentMode === 'credit')
+          (/கடன்|பாக்கி|credit|khata|kanakla|kanakkula/i.test(trimmed) || liveBillPaymentMode === 'credit')
         ) {
           setInputText('');
           setLiveBillPaymentMode('credit');
+          setLiveBillNewCustomerName(null);
           setLiveBillCustomerId(matchingCustomers[0].id);
-          await saveLiveBill(liveBillRows, 'credit', matchingCustomers[0].id);
+          await saveLiveBill(liveBillRows, 'credit', matchingCustomers[0].id, null);
           return;
         }
       }
 
-      // Normalize fillers with active user-editable lexicon before sending to /api/parse
-      const normalizedForParse = normalizeTranscriptWithLexicon(trimmed, lexicon);
+      // Normalize fillers with active user-editable lexicon before sending
+      const normalized = trimmed ? normalizeTranscriptWithLexicon(trimmed, lexicon) : '';
+      const priceItems = Object.entries(priceList).map(([canonical, info]) => ({
+        canonical,
+        tamil: info.tamil,
+        unit: info.unit,
+        price_inr: info.unitPrice,
+      }));
       setParsing(true);
       voice.setState('thinking');
 
       try {
-        const parsed = await api.parseCommand(
-          normalizedForParse || trimmed,
+        const result = await api.parseCommand(
+          normalized || trimmed,
           sttConfidence,
-          pendingClarification
+          pendingClarification,
+          {
+            audioBase64: audio?.base64,
+            audioMimeType: audio?.mimeType,
+            priceItems,
+          }
         );
         setInputText('');
 
-        if (parsed.notice) {
-          setBasicModeNotice(parsed.notice);
-        } else if (parsed.parser_mode === 'gemini') {
+        if (result.notice) {
+          setBasicModeNotice(result.notice);
+        } else if (result.parser_mode === 'gemini') {
           setBasicModeNotice(null);
         }
 
         // Apply any mid-sentence / follow-up cancellations to existing live bill rows
         const updatedExistingRows =
-          parsed.cancellations && parsed.cancellations.length > 0
-            ? applyCancellationsToBillRows(liveBillRows, parsed.cancellations, priceList, lexicon)
+          result.cancellations && result.cancellations.length > 0
+            ? applyCancellationsToBillRows(liveBillRows, result.cancellations, priceList, lexicon)
             : liveBillRows;
-        if (parsed.cancellations && parsed.cancellations.length > 0) {
+        if (result.cancellations && result.cancellations.length > 0) {
           setLiveBillRows(updatedExistingRows);
         }
 
@@ -597,8 +648,8 @@ export function App() {
         if (
           pendingClarification?.reason === 'disambiguate_customer' &&
           updatedExistingRows.length > 0 &&
-          ((parsed.status === 'ready' && parsed.actions[0]?.customer_id) ||
-            (parsed.status === 'needs_clarification' && parsed.pending?.reason === 'missing_amount'))
+          ((result.status === 'ready' && result.actions[0]?.customer_id) ||
+            (result.status === 'needs_clarification' && result.pending?.reason === 'missing_amount'))
         ) {
           const hashMatch = trimmed.match(/#(\d+)/);
           const candidateByHash = hashMatch
@@ -610,12 +661,13 @@ export function App() {
           const chosenCust =
             candidateByHash ||
             candidateByArea ||
-            (parsed.actions[0]?.customer_id
-              ? pendingClarification.candidates?.find((c) => c.id === parsed.actions[0].customer_id)
+            (result.actions[0]?.customer_id
+              ? pendingClarification.candidates?.find((c) => c.id === result.actions[0].customer_id)
               : undefined);
 
           if (chosenCust) {
             setLiveBillCustomerId(chosenCust.id);
+            setLiveBillNewCustomerName(null);
             setLiveBillPaymentMode('credit');
             setPendingClarification(null);
             const runningTotal = updatedExistingRows.reduce((s, r) => s + r.lineTotal, 0);
@@ -627,12 +679,12 @@ export function App() {
           }
         }
 
-        // Check if parsed output contains grocery items (even when amount/payment/customer is pending)
+        // Check if response contains grocery items (even when amount/payment/customer is pending)
         const draftItems: LedgerItem[] =
-          parsed.pending?.draft?.items && parsed.pending.draft.items.length > 0
-            ? parsed.pending.draft.items
-            : parsed.actions[0]?.items && parsed.actions[0].items.length > 0
-              ? parsed.actions[0].items
+          result.pending?.draft?.items && result.pending.draft.items.length > 0
+            ? result.pending.draft.items
+            : result.actions[0]?.items && result.actions[0].items.length > 0
+              ? result.actions[0].items
               : [];
 
         const realGroceryItems = draftItems.filter((it) => it.item !== 'groceries');
@@ -641,8 +693,8 @@ export function App() {
         if (
           !pendingClarification &&
           realGroceryItems.length > 0 &&
-          (parsed.status === 'needs_clarification' ||
-            (parsed.status === 'ready' && parsed.actions.length === 1 && parsed.actions[0].intent === 'general_sale'))
+          (result.status === 'needs_clarification' ||
+            (result.status === 'ready' && result.actions.length === 1 && result.actions[0].intent === 'general_sale'))
         ) {
           const newRows = buildBillRowsFromItems(realGroceryItems);
 
@@ -651,75 +703,105 @@ export function App() {
             const mergedRows = [...updatedExistingRows, ...newRows];
             setLiveBillRows(mergedRows);
 
-            const modeFromParse =
-              parsed.actions[0]?.payment_mode ?? parsed.pending?.draft?.payment_mode ?? null;
-            if (modeFromParse === 'upi' || modeFromParse === 'cash' || modeFromParse === 'credit') {
-              setLiveBillPaymentMode(modeFromParse);
-            }
-            if (parsed.actions[0]?.customer_id) {
-              setLiveBillCustomerId(parsed.actions[0].customer_id);
+            const modeFromAction =
+              result.actions[0]?.payment_mode ?? result.pending?.draft?.payment_mode ?? null;
+            if (modeFromAction === 'upi' || modeFromAction === 'cash' || modeFromAction === 'credit') {
+              setLiveBillPaymentMode(modeFromAction);
             }
 
-            // Preserve customer disambiguation / missing customer clarification card even when items exist
+            const matchedCustId =
+              result.actions[0]?.customer_id ??
+              (result.pending?.reason === 'missing_amount' ? result.pending.candidates?.[0]?.id : undefined);
+            const newCustName =
+              result.actions[0]?.is_new_customer || result.pending?.draft?.is_new_customer
+                ? (result.actions[0]?.customer_name || result.pending?.draft?.customer_name || null)
+                : null;
+
+            if (newCustName) {
+              setLiveBillNewCustomerName(newCustName);
+              setLiveBillCustomerId(null);
+              if (!modeFromAction) setLiveBillPaymentMode('credit');
+            } else if (matchedCustId) {
+              setLiveBillCustomerId(matchedCustId);
+              setLiveBillNewCustomerName(null);
+            }
+
+            // Preserve customer disambiguation / missing customer / AI clarification card even when items exist
             if (
-              parsed.status === 'needs_clarification' &&
-              parsed.pending &&
-              (parsed.pending.reason === 'disambiguate_customer' ||
-                parsed.pending.reason === 'missing_customer')
+              result.status === 'needs_clarification' &&
+              result.pending &&
+              (result.pending.reason === 'disambiguate_customer' ||
+                result.pending.reason === 'missing_customer' ||
+                result.pending.reason === 'gemini_clarification')
             ) {
-              setPendingClarification(parsed.pending);
-              await deliverShortReply(parsed.pending.question_ta, parsed.pending.question_en);
+              setPendingClarification(result.pending);
+              await deliverShortReply(result.pending.question_ta, result.pending.question_en);
               return;
             }
 
             setPendingClarification(null);
             const runningTotal = mergedRows.reduce((s, r) => s + r.lineTotal, 0);
 
-            const replyTa = modeFromParse
-              ? `${mergedRows.length} பொருட்கள், ₹${formatInr(runningTotal)}. சேமிக்கவா?`
-              : `${mergedRows.length} பொருட்கள், மொத்தம் ₹${formatInr(runningTotal)}. கேஷா, கடனா?`;
-            const replyEn = modeFromParse
-              ? `${mergedRows.length} items, Rs ${formatInr(runningTotal)}. Save now?`
-              : `${mergedRows.length} items, total Rs ${formatInr(runningTotal)}. Cash or credit?`;
+            const replyTa = newCustName
+              ? `புதிய வாடிக்கையாளர் ${newCustName}, மொத்தம் ₹${formatInr(runningTotal)}. சேமிக்கவா?`
+              : modeFromAction
+                ? `${mergedRows.length} பொருட்கள், ₹${formatInr(runningTotal)}. சேமிக்கவா?`
+                : `${mergedRows.length} பொருட்கள், மொத்தம் ₹${formatInr(runningTotal)}. கேஷா, கடனா?`;
+            const replyEn = newCustName
+              ? `New customer ${newCustName}, total Rs ${formatInr(runningTotal)}. Save now?`
+              : modeFromAction
+                ? `${mergedRows.length} items, Rs ${formatInr(runningTotal)}. Save now?`
+                : `${mergedRows.length} items, total Rs ${formatInr(runningTotal)}. Cash or credit?`;
 
             await deliverShortReply(replyTa, replyEn);
             return;
           }
         }
 
-        if (parsed.status === 'needs_repeat') {
+        if (result.status === 'needs_repeat') {
           setPendingClarification(null);
           await deliverShortReply('தெளிவாகக் கேட்கவில்லை. மீண்டும் சொல்லுங்கள்.', 'Please repeat clearly.');
           return;
         }
 
-        if (parsed.status === 'needs_clarification' && parsed.pending) {
-          setPendingClarification(parsed.pending);
-          await deliverShortReply(parsed.pending.question_ta, parsed.pending.question_en);
+        if (result.status === 'needs_clarification' && result.pending) {
+          setPendingClarification(result.pending);
+          await deliverShortReply(result.pending.question_ta, result.pending.question_en);
           return;
         }
 
         setPendingClarification(null);
 
-        if (parsed.status === 'completed_readonly') {
-          const reminderAction = parsed.actions.find(
+        if (result.status === 'completed_readonly') {
+          const reminderAction = result.actions.find(
             (a) => a.intent === 'whatsapp_reminder' && a.read_only_result
           );
           const waUrl = reminderAction?.read_only_result?.whatsapp_url ?? null;
-          const isPureCancel = Boolean(parsed.cancellations && parsed.cancellations.length > 0 && parsed.actions.length === 0);
-          await deliverShortReply(parsed.message_ta, parsed.message_en, waUrl, isPureCancel ? 3000 : undefined);
+          const isPureCancel = Boolean(result.cancellations && result.cancellations.length > 0 && result.actions.length === 0);
+          await deliverShortReply(result.message_ta, result.message_en, waUrl, isPureCancel ? 3000 : undefined);
           return;
         }
 
-        if (parsed.status === 'ready' && parsed.actions.length > 0) {
+        if (result.status === 'ready' && result.actions.length > 0) {
+          const enrichedActions = result.actions.map((act) => {
+            if (!act.items || act.items.length === 0) return act;
+            const pricedItems = act.items.map((it) => {
+              if (it.item === 'groceries' || it.item === 'repayment' || typeof it.amount_inr === 'number') {
+                return it;
+              }
+              const calc = calculateRowPrice(it.item, it.qty, it.unit, priceList, lexicon);
+              return { ...it, amount_inr: calc.lineTotal };
+            });
+            return { ...act, items: pricedItems };
+          });
           setConfirmError(null);
-          setConfirmActions(parsed.actions);
-          await deliverShortReply(parsed.message_ta, parsed.message_en);
+          setConfirmActions(enrichedActions);
+          await deliverShortReply(result.message_ta, result.message_en);
         }
       } catch (err) {
         await deliverShortReply(
           'புரிந்துகொள்ள முடியவில்லை. மீண்டும் சொல்லுங்கள்.',
-          err instanceof Error ? err.message : 'Failed to parse command'
+          err instanceof Error ? err.message : 'Could not understand speech'
         );
       } finally {
         setParsing(false);
@@ -733,6 +815,7 @@ export function App() {
       executeConfirmedActions,
       lexicon,
       liveBillCustomerId,
+      liveBillNewCustomerName,
       liveBillPaymentMode,
       liveBillRows,
       pendingClarification,
@@ -770,24 +853,28 @@ export function App() {
   const handlePillCancel = () => {
     voice.discardUtterance();
     setLiveBillRows([]);
+    setLiveBillCustomerId(null);
+    setLiveBillNewCustomerName(null);
     setPendingClarification(null);
     setConfirmActions([]);
     showAssistantReply({ ta: 'நீக்கப்பட்டது.', en: 'Discarded.' }, 3000);
   };
 
   const handlePillConfirmNow = () => {
-    const flushed = voice.flushCurrentUtterance();
-    if (flushed) {
-      void submitCommandText(flushed, 0.92);
-      return;
-    }
-    if (confirmActions.length > 0) {
-      void executeConfirmedActions(confirmActions);
-      return;
-    }
-    if (liveBillRows.length > 0) {
-      void saveLiveBill();
-    }
+    void (async () => {
+      const flushed = await voice.flushCurrentUtteranceWithAudio();
+      if (flushed) {
+        await submitCommandText(flushed.text, 0.92, flushed.audio);
+        return;
+      }
+      if (confirmActions.length > 0) {
+        await executeConfirmedActions(confirmActions);
+        return;
+      }
+      if (liveBillRows.length > 0) {
+        await saveLiveBill();
+      }
+    })();
   };
 
   const handleUpdateBillRow = (rowId: string, patch: { qty?: number; lineTotal?: number }) => {
@@ -1046,13 +1133,21 @@ export function App() {
                   rows={liveBillRows}
                   paymentMode={liveBillPaymentMode}
                   selectedCustomerId={liveBillCustomerId}
+                  newCustomerName={liveBillNewCustomerName}
                   customers={customers}
                   saving={savingBill}
                   onPaymentModeChange={setLiveBillPaymentMode}
-                  onCustomerChange={setLiveBillCustomerId}
+                  onCustomerChange={(id) => {
+                    setLiveBillCustomerId(id);
+                    if (id) setLiveBillNewCustomerName(null);
+                  }}
                   onUpdateRow={handleUpdateBillRow}
                   onRemoveRow={handleRemoveBillRow}
-                  onClearBill={() => setLiveBillRows([])}
+                  onClearBill={() => {
+                    setLiveBillRows([]);
+                    setLiveBillCustomerId(null);
+                    setLiveBillNewCustomerName(null);
+                  }}
                   onSaveBill={() => void saveLiveBill()}
                 />
               </div>
@@ -1121,7 +1216,7 @@ export function App() {
                   data-testid="home-key-status"
                   className="px-1 text-[13px] font-semibold text-[#574C3F]"
                 >
-                  {basicModeNotice || 'Basic mode (no internet or key)'}
+                  {basicModeNotice || 'Basic mode'}
                 </p>
               )}
             </div>
@@ -1133,13 +1228,21 @@ export function App() {
                   rows={liveBillRows}
                   paymentMode={liveBillPaymentMode}
                   selectedCustomerId={liveBillCustomerId}
+                  newCustomerName={liveBillNewCustomerName}
                   customers={customers}
                   saving={savingBill}
                   onPaymentModeChange={setLiveBillPaymentMode}
-                  onCustomerChange={setLiveBillCustomerId}
+                  onCustomerChange={(id) => {
+                    setLiveBillCustomerId(id);
+                    if (id) setLiveBillNewCustomerName(null);
+                  }}
                   onUpdateRow={handleUpdateBillRow}
                   onRemoveRow={handleRemoveBillRow}
-                  onClearBill={() => setLiveBillRows([])}
+                  onClearBill={() => {
+                    setLiveBillRows([]);
+                    setLiveBillCustomerId(null);
+                    setLiveBillNewCustomerName(null);
+                  }}
                   onSaveBill={() => void saveLiveBill()}
                 />
               ) : (

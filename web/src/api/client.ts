@@ -52,18 +52,44 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ content }),
     }),
-  voiceParse: (text: string) =>
+  voiceParse: (
+    text: string,
+    opts?: {
+      audioBase64?: string;
+      audioMimeType?: string;
+      priceItems?: Array<{ canonical: string; tamil: string; unit: string; price_inr: number }>;
+    }
+  ) =>
     requestJson<StrictVoiceParseResponse>('/api/voice-parse', {
       method: 'POST',
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({
+        text,
+        ...(opts?.audioBase64 && opts?.audioMimeType
+          ? { audio_base64: opts.audioBase64, audio_mime_type: opts.audioMimeType }
+          : {}),
+        ...(opts?.priceItems ? { price_items: opts.priceItems } : {}),
+      }),
     }),
-  parseCommand: (text: string, sttConfidence?: number, pending?: PendingClarification | null) =>
+  parseCommand: (
+    text: string,
+    sttConfidence?: number,
+    pending?: PendingClarification | null,
+    opts?: {
+      audioBase64?: string;
+      audioMimeType?: string;
+      priceItems?: Array<{ canonical: string; tamil: string; unit: string; price_inr: number }>;
+    }
+  ) =>
     requestJson<ParseResponse>('/api/parse', {
       method: 'POST',
       body: JSON.stringify({
         text,
         ...(typeof sttConfidence === 'number' ? { stt_confidence: sttConfidence } : {}),
         ...(pending ? { context: { pending } } : {}),
+        ...(opts?.audioBase64 && opts?.audioMimeType
+          ? { audio_base64: opts.audioBase64, audio_mime_type: opts.audioMimeType }
+          : {}),
+        ...(opts?.priceItems ? { price_items: opts.priceItems } : {}),
       }),
     }),
   executeActions: (actions: ResolvedAction[]) =>

@@ -7,6 +7,7 @@ interface LiveBillLedgerProps {
   rows: LiveBillRow[];
   paymentMode: PaymentMode;
   selectedCustomerId: number | null;
+  newCustomerName?: string | null;
   customers: CustomerWithBalance[];
   saving: boolean;
   onPaymentModeChange: (mode: PaymentMode) => void;
@@ -25,6 +26,7 @@ export function LiveBillLedger({
   rows,
   paymentMode,
   selectedCustomerId,
+  newCustomerName,
   customers,
   saving,
   onPaymentModeChange,
@@ -40,7 +42,7 @@ export function LiveBillLedger({
   if (rows.length === 0) return null;
 
   const runningTotal = rows.reduce((sum, r) => sum + r.lineTotal, 0);
-  const needsCustomer = paymentMode === 'credit' && !selectedCustomerId;
+  const needsCustomer = paymentMode === 'credit' && !selectedCustomerId && !newCustomerName;
 
   const beginEditRow = (row: LiveBillRow) => {
     if (editingRowId === row.id) {
@@ -231,6 +233,11 @@ export function LiveBillLedger({
 
         {paymentMode === 'credit' && (
           <div>
+            {newCustomerName && !selectedCustomerId && (
+              <div className="mb-2 rounded-xl border border-[#D99B00] bg-[#FEF9E7] px-3 py-2 text-[15px] font-extrabold text-[#1C1917]">
+                புதிய வாடிக்கையாளர் · New customer: {newCustomerName}
+              </div>
+            )}
             <label
               htmlFor="live-bill-customer"
               className="block text-[14px] font-bold text-[#1C1917] mb-1"
@@ -243,7 +250,11 @@ export function LiveBillLedger({
               onChange={(e) => onCustomerChange(e.target.value ? Number(e.target.value) : null)}
               className="w-full min-h-[56px] rounded-xl border border-[#C7B797] bg-[#FFFDF5] px-3 py-2 text-[17px] font-bold text-[#1C1917]"
             >
-              <option value="">-- தேர்ந்தெடு / Choose customer --</option>
+              <option value="">
+                {newCustomerName
+                  ? `-- புதிய வாடிக்கையாளர்: ${newCustomerName} --`
+                  : '-- தேர்ந்தெடு / Choose customer --'}
+              </option>
               {customers.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name_ta} ({c.name} · {c.area}) — ₹{formatInr(c.balance_inr)}

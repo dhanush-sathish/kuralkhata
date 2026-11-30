@@ -116,16 +116,19 @@ export type ParsedIntent =
   | 'khata_repayment'
   | 'balance_query'
   | 'whatsapp_reminder'
+  | 'add_customer'
   | 'undo';
 
 export interface ParsedActionDraft {
   intent: ParsedIntent;
   customer_name?: string | null;
   customer_area_hint?: string | null;
+  is_new_customer?: boolean;
   items: LedgerItem[];
   amount_inr?: number | null;
   payment_mode?: PaymentMode | null;
   ambiguous_khata_type?: boolean;
+  clarification_question?: string | null;
   confidence: number;
   raw_clause: string;
 }
@@ -152,6 +155,7 @@ export interface ResolvedAction {
   customer_name?: string | null;
   customer_name_ta?: string | null;
   customer_area?: string | null;
+  is_new_customer?: boolean;
   current_balance_inr?: number | null;
   items: LedgerItem[];
   amount_inr?: number | null;
@@ -177,7 +181,8 @@ export interface PendingClarification {
     | 'missing_amount'
     | 'missing_payment_mode'
     | 'missing_credit_or_repayment'
-    | 'repayment_exceeds_due';
+    | 'repayment_exceeds_due'
+    | 'gemini_clarification';
   draft: ParsedActionDraft;
   remaining_drafts: ParsedActionDraft[];
   resolved_actions: ResolvedAction[];
@@ -201,12 +206,27 @@ export interface VoiceParsedCancellation {
 }
 
 export type VoiceParsePaymentType = 'cash' | 'upi' | 'credit' | null;
-export type VoiceParseIntent = 'sale' | 'khata_payment' | 'balance_query';
+export type VoiceParseIntent = 'sale' | 'khata_payment' | 'balance_query' | 'add_customer';
 
 export interface StrictVoiceParseJson {
   customer_name: string | null;
+  is_new_customer: boolean;
   items: VoiceParsedItem[];
   cancellations: VoiceParsedCancellation[];
   payment_type: VoiceParsePaymentType;
   intent: VoiceParseIntent;
+  clarification_question: string | null;
+  confidence: number;
+}
+
+export interface ShopPriceListContextItem {
+  canonical: string;
+  tamil: string;
+  unit: string;
+  price_inr: number;
+}
+
+export interface ShopParseContext {
+  priceListItems: ShopPriceListContextItem[];
+  customerNames: Array<{ name: string; name_ta: string; area: string }>;
 }

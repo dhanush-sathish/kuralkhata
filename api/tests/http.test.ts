@@ -72,7 +72,7 @@ test('POST /api/voice-parse returns strict JSON contract and falls back with bas
 
   assert.equal(res.status, 200);
   assert.equal(res.body.parser_mode, 'rules');
-  assert.equal(res.body.notice, 'Basic mode (no internet or key)');
+  assert.equal(res.body.notice, 'Basic mode');
   assert.equal(res.body.intent, 'sale');
   assert.equal(res.body.items.length, 2);
   assert.equal(res.body.items[0].canonical_item, 'wheat flour');
@@ -109,7 +109,7 @@ test('POST /api/parse handles Murugan disambiguation with items and street-name 
   // Follow-up in Tamil street name ("குமரன்") narrows to Murugan (Kumaran Road)
   const step2 = await apiJson<{
     status: string;
-    pending: { reason: string } | null;
+    pending: { reason: string; candidates?: Array<{ id: number; name: string; area: string }> } | null;
   }>('/api/parse', {
     method: 'POST',
     body: JSON.stringify({
@@ -119,6 +119,147 @@ test('POST /api/parse handles Murugan disambiguation with items and street-name 
   });
   assert.equal(step2.status, 200);
   assert.equal(step2.body.pending?.reason, 'missing_amount');
+  assert.equal(step2.body.pending?.candidates?.[0]?.area, 'Kumaran Road');
+});
+
+test('POST /api/parse & /api/voice-parse recognize "1 kilo perppu" as 1 kg toor dal in Basic mode', async () => {
+  const vp = await apiJson<{
+    items: Array<{ canonical_item: string; quantity: number; unit: string }>;
+    parser_mode: string;
+    notice: string | null;
+  }>('/api/voice-parse', {
+    method: 'POST',
+    body: JSON.stringify({ text: '1 kilo perppu' }),
+  });
+  assert.equal(vp.status, 200);
+  assert.equal(vp.body.parser_mode, 'rules');
+  assert.equal(vp.body.notice, 'Basic mode');
+  assert.deepEqual(vp.body.items, [
+    { canonical_item: 'toor dal', spoken_alias: 'perppu', quantity: 1, unit: 'kg' },
+  ]);
+
+  const parsed = await apiJson<{
+    status: string;
+    pending: { draft: { items: Array<{ item: string; qty: number; unit: string }> } } | null;
+  }>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({ text: '1 kilo perppu' }),
+  });
+  assert.equal(parsed.status, 200);
+  assert.deepEqual(parsed.body.pending?.draft.items, [{ item: 'toor dal', qty: 1, unit: 'kg' }]);
+});
+
+test('Murugan kanakla pathipode disambiguates duplicate Murugan and adds credit to selected customer khata', async () => {
+  const ambig = await apiJson<{
+    status: string;
+    pending: {
+      reason: string;
+      candidates: Array<{ id: number; name: string; area: string; balance_inr: number }>;
+    };
+  }>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({ text: 'Murugan kanakla pathipode 2 kg rice' }),
+  });
+  assert.equal(ambig.status, 200);
+  assert.equal(ambig.body.status, 'needs_clarification');
+  assert.equal(ambig.body.pending.reason, 'disambiguate_customer');
+  assert.equal(ambig.body.pending.candidates.length, 2);
+
+  const uniqueMatch = await apiJson<{
+    status: string;
+    actions: Array<{
+      action_index: number;
+      intent: string;
+      idempotency_key: string;
+      customer_id: number;
+      customer_name: string;
+      customer_area: string;
+      items: Array<{ item: string; qty: number; unit: string }>;
+      amount_inr: number;
+      payment_mode: string;
+    }>;
+  }>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({ text: 'Murugan Kumaran kanakla pathipode 2 kg rice 130 rupees' }),
+  });
+  assert.equal(uniqueMatch.status, 200);
+  assert.equal(uniqueMatch.body.status, 'ready');
+  assert.equal(uniqueMatch.body.actions[0].intent, 'khata_credit');
+  assert.equal(uniqueMatch.body.actions[0].customer_area, 'Kumaran Road');
+
+  const exec = await apiJson<{ ok: boolean; results: Array<{ balance_inr: number }> }>('/api/execute', {
+    method: 'POST',
+    body: JSON.stringify({ actions: uniqueMatch.body.actions }),
+  });
+  assert.equal(exec.status, 200);
+  assert.equal(exec.body.ok, true);
+  assert.equal(exec.body.results[0].balance_inr, 1380);
+});
+
+test('New customer spoken commands create customers and credit their new khata via /api/parse -> /api/execute', async () => {
+  const addParsed = await apiJson<{
+    status: string;
+    actions: Array<{
+      action_index: number;
+      intent: string;
+      idempotency_key: string;
+      customer_name: string;
+      is_new_customer: boolean;
+      items: Array<{ item: string; qty: number; unit: string }>;
+    }>;
+  }>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({ text: 'pudhu customer add pannu, Ragu' }),
+  });
+  assert.equal(addParsed.status, 200);
+  assert.equal(addParsed.body.status, 'ready');
+  assert.equal(addParsed.body.actions[0].intent, 'add_customer');
+  assert.equal(addParsed.body.actions[0].customer_name, 'Ragu');
+
+  const addExec = await apiJson<{ ok: boolean }>('/api/execute', {
+    method: 'POST',
+    body: JSON.stringify({ actions: addParsed.body.actions }),
+  });
+  assert.equal(addExec.status, 200);
+  assert.equal(addExec.body.ok, true);
+
+  const creditParsed = await apiJson<{
+    status: string;
+    actions: Array<{
+      action_index: number;
+      intent: string;
+      idempotency_key: string;
+      customer_id: number | null;
+      customer_name: string;
+      is_new_customer: boolean;
+      items: Array<{ item: string; qty: number; unit: string }>;
+      amount_inr: number;
+    }>;
+  }>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({ text: 'new customer Ramesh, 1 kilo perppu credit podu 160 rupees' }),
+  });
+  assert.equal(creditParsed.status, 200);
+  assert.equal(creditParsed.body.status, 'ready');
+  assert.equal(creditParsed.body.actions[0].intent, 'khata_credit');
+  assert.equal(creditParsed.body.actions[0].is_new_customer, true);
+  assert.equal(creditParsed.body.actions[0].customer_name, 'Ramesh');
+
+  const creditExec = await apiJson<{ ok: boolean; results: Array<{ balance_inr: number }> }>('/api/execute', {
+    method: 'POST',
+    body: JSON.stringify({ actions: creditParsed.body.actions }),
+  });
+  assert.equal(creditExec.status, 200);
+  assert.equal(creditExec.body.ok, true);
+  assert.equal(creditExec.body.results[0].balance_inr, 160);
+
+  const listRes = await apiJson<{ customers: Array<{ name: string; balance_inr: number }> }>('/api/customers');
+  const ragu = listRes.body.customers.find((c) => c.name === 'Ragu');
+  const ramesh = listRes.body.customers.find((c) => c.name === 'Ramesh');
+  assert.ok(ragu);
+  assert.equal(ragu.balance_inr, 0);
+  assert.ok(ramesh);
+  assert.equal(ramesh.balance_inr, 160);
 });
 
 test('POST /api/parse parses "10 kg rice, 1 kg dal, 1 kg tomato" with null explicit amount so Price List multiplies cleanly', async () => {
