@@ -15,6 +15,7 @@ import {
   list_customers,
   log_customer_khata,
   log_general_ledger,
+  log_new_customer_and_khata_credit,
   query_customer_balance,
   undo_entry,
 } from '../src/services/ledger.js';
@@ -333,3 +334,40 @@ test('WhatsApp reminder returns wa.me link for due > 0 and no link for Rs 0 due'
   assert.equal(kReminder.whatsapp_url, null);
   assert.match(kReminder.message_en, /no dues/i);
 });
+
+test('log_new_customer_and_khata_credit rolls back new customer if ledger insert fails inside transaction', async () => {
+  const beforeCustomers = await list_customers('RollbackAtomic', { pool });
+  assert.equal(beforeCustomers.length, 0);
+
+  const failingPoolProxy = {
+    connect: async () => {
+      const realClient = await pool.connect();
+      const origQuery = realClient.query.bind(realClient);
+      const wrappedClient = {
+        query: (text: unknown, params?: unknown[]) => {
+          if (typeof text === 'string' && text.includes('INSERT INTO ledger_entries')) {
+            return Promise.reject(new Error('Simulated ledger write failure'));
+          }
+          return origQuery(text as string, params);
+        },
+        release: () => realClient.release(),
+      };
+      return wrappedClient;
+    },
+  } as unknown as pg.Pool;
+
+  await assert.rejects(
+    () =>
+      log_new_customer_and_khata_credit(
+        { name: 'RollbackAtomic', area: 'Test Street' },
+        [{ item: 'rice', qty: 2, unit: 'kg' }],
+        130,
+        { pool: failingPoolProxy, idempotency_key: 'atomic-rollback-test-1' }
+      ),
+    /Simulated ledger write failure/
+  );
+
+  const afterCustomers = await list_customers('RollbackAtomic', { pool });
+  assert.equal(afterCustomers.length, 0);
+});
+

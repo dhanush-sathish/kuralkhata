@@ -23,16 +23,25 @@ services:
       db:
         condition: service_healthy
     environment:
+      NODE_ENV: ${NODE_ENV:-development}
       PORT: 4000
       DB_PROVIDER: ${DB_PROVIDER:-local}
       DATABASE_URL: ${DATABASE_URL:-postgres://kuralkhata:kuralkhata@db:5432/kuralkhata}
+      DEMO_MODE: ${DEMO_MODE:-off}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GEMINI_MODEL: ${GEMINI_MODEL:-}
-      GEMINI_LIVE_MODEL: ${GEMINI_LIVE_MODEL:-}
+      GEMINI_PARSE_MODEL: ${GEMINI_PARSE_MODEL:-gemini-2.5-flash}
+      GEMINI_TRANSCRIBE_MODEL: ${GEMINI_TRANSCRIBE_MODEL:-gemini-2.5-flash}
+      GEMINI_LIVE_MODEL: ${GEMINI_LIVE_MODEL:-gemini-2.5-flash-native-audio-preview-12-2025}
+      SHOP_ID: ${SHOP_ID:-sri-murugan-maligai}
+      SHOP_CODE: ${SHOP_CODE:-MURUGAN01}
       SHOP_NAME: ${SHOP_NAME:-Sri Murugan Maligai}
       SHOP_TIMEZONE: ${SHOP_TIMEZONE:-Asia/Kolkata}
-      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}
-      ENABLE_DEMO_RESET: ${ENABLE_DEMO_RESET:-true}
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-false}
+      ENABLE_DEMO_RESET: ${ENABLE_DEMO_RESET:-false}
+      PUBLIC_SHOP_MODE: ${PUBLIC_SHOP_MODE:-false}
+      SHOP_PIN: ${SHOP_PIN:-}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4000/api/health >/dev/null 2>&1 || exit 1"]
       interval: 5s
@@ -67,9 +76,12 @@ services:
       db:
         condition: service_healthy
     environment:
+      NODE_ENV: test
       DB_PROVIDER: ${DB_PROVIDER:-local}
       DATABASE_URL: ${TEST_DATABASE_URL:-postgres://kuralkhata:kuralkhata@db:5432/kuralkhata_test}
       ADMIN_DATABASE_URL: ${DATABASE_URL:-postgres://kuralkhata:kuralkhata@db:5432/kuralkhata}
+      SHOP_ID: ${SHOP_ID:-sri-murugan-maligai}
+      SHOP_CODE: ${SHOP_CODE:-MURUGAN01}
       SHOP_NAME: ${SHOP_NAME:-Sri Murugan Maligai}
       SHOP_TIMEZONE: ${SHOP_TIMEZONE:-Asia/Kolkata}
       SEED_DEMO_DATA: "true"

@@ -16,6 +16,7 @@ import type {
   TamilShopLexicon,
   WhatsAppReminderResponse,
 } from '../types';
+import { formatPaiseDisplay } from './ConfirmSheet';
 import { TransactionCard } from './TransactionCard';
 
 interface KhataTabProps {
@@ -29,10 +30,6 @@ interface KhataTabProps {
   onQuickCommand: (text: string) => void;
   onUndoEntry: (entry: LedgerEntryRecord) => void;
   onRetry: () => void;
-}
-
-function formatInr(amount: number): string {
-  return new Intl.NumberFormat('en-IN', { maximumFractionDigits: 0 }).format(amount);
 }
 
 function formatDateShort(iso: string, timezone: string): string {
@@ -203,7 +200,11 @@ export function KhataTab({
         <div className="space-y-3" data-testid="customer-list">
           {filtered.map((cust) => {
             const isExpanded = selectedId === cust.id;
-            const hasDue = cust.balance_inr > 0;
+            const balPaise =
+              typeof cust.balance_paise === 'number'
+                ? cust.balance_paise
+                : Math.round(cust.balance_inr * 100);
+            const hasDue = balPaise > 0;
             const lastPaidDate = lastPaymentByCustomer.get(cust.id);
 
             return (
@@ -231,7 +232,7 @@ export function KhataTab({
                         )}
                       </div>
                       <p className="text-[14px] font-semibold text-[#574C3F] truncate">
-                        {cust.name} · {cust.area}
+                        #{cust.id} · {cust.name} · {cust.area}
                       </p>
                       <p className="text-[13px] font-semibold text-[#574C3F] mt-1">
                         {lastPaidDate
@@ -247,14 +248,14 @@ export function KhataTab({
                           hasDue ? 'text-[#B91C1C]' : 'text-[#15803D]'
                         }`}
                       >
-                        ₹{formatInr(cust.balance_inr)}
+                        {error ? 'unavailable' : `₹${formatPaiseDisplay(balPaise)}`}
                       </div>
                       <div
                         className={`mt-1 text-[13px] font-extrabold ${
                           hasDue ? 'text-[#B91C1C]' : 'text-[#15803D]'
                         }`}
                       >
-                        {hasDue ? 'பாக்கி · Due' : 'முடிந்தது · Paid'}
+                        {error ? '' : hasDue ? 'பாக்கி · Due' : 'முடிந்தது · Paid'}
                       </div>
                     </div>
                   </button>

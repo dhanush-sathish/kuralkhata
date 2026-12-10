@@ -1,0 +1,160 @@
+You are the build agent for KuralKhata, working inside the imported repository (https://github.com/dhanush-sathish/kuralkhata, branch main, or the newer source export supplied with this prompt). Make real, runnable edits in place. Do not rewrite the app from scratch. Reuse the existing mobile UI and components.
+
+PRODUCT GOAL
+KuralKhata is a voice-first till and customer credit ledger (khata) for maligai shops in Tamil Nadu, used on cheap Android phones. It must feel like a friendly Tamil-speaking helper at the counter: it listens to the shopkeeper and customer in Tamil, Tanglish, English, Hindi (many Tiruppur customers and workers speak it) and mixed speech, builds the bill live, talks back briefly in the shopkeeper's language, adds new customers it has not seen before, and never loses or double-counts money.
+
+This build will be shown live to investors and judges and tested in real shops tomorrow morning. The #1 priority is that the one main flow NEVER breaks on stage: speak a bill, see it fill, fix it by voice, pick or add the customer, confirm once, see one saved receipt. Reliability beats new features. Anything that cannot be made reliable must be hidden or clearly labeled, never silently faked.
+
+Use Gemini 4 Neon (gemini-4-neon) as your own build model if the AI Studio UI offers it. The deployed app picks its parsing, transcription and Live model IDs from server env vars (not hard-coded) and verifies them at startup (see section 8).
+
+====================================================================
+0. BASELINE: CHECK FIRST, THEN EDIT
+====================================================================
+Before changing anything: state which revision you have, run the install, typecheck, build and existing tests, and report the results. Confirm each anchor below in the code before relying on it. Treat anything marked VERIFY as unconfirmed.
+
+Anchors seen in the reviewed export:
+- api/src/config.ts: DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen', DEFAULT_GEMINI_LIVE_MODEL = 'gemini-3.8-live'; seedDemoData and enableDemoReset default to true.
+- api/src/services/gemini.ts: GEMINI_TRANSCRIBE_MODEL is a hard-coded constant ('gemini-3.5-transcribe'); GEMINI_TIMEOUT_MS = 5000 for parse and transcribe. VERIFY these model IDs are actually available to the configured key and that the Live model supports tool calls plus audio.
+- api/src/db/pool.ts: if DATABASE_URL is missing or unreachable, resolveDatabasePool falls back to an in-memory pool; TLS uses rejectUnauthorized:false.
+- api/package.json: "build" ends with "|| true" and --noEmitOnError false, so type errors do not fail the build; test:unit and test:all do not include tests/ledger.test.ts. VERIFY whether npm ci fails on a missing @types/ws lockfile entry.
+- api/migrations/001_initial_schema.sql: no shop_id anywhere; customers.phone is TEXT NOT NULL; ledger_entries.amount_inr is INTEGER rupees; idempotency_key is globally UNIQUE; reversal uniqueness via reverses_entry_id UNIQUE; view effective_entries.
+- api/src/services/live.ts: tools add_items, cancel_items, select_customer, add_customer, request_save, confirm_save; confirm_save lets the model trigger a save. buildPriceContext falls back to a price of 50 for items without a valid price. VERIFY whether any path announces "saved" before the API returns a committed receipt.
+- api/src/services/parser.ts + skills/tamil-shop-speech/lexicon.json: deterministic Tamil fallback parser with fractions ஒன்றரை, இரண்டரை, முக்கால், அரை, கால் but NO compound forms such as ஒண்ணே முக்கால், ஒண்ணே கால், ரெண்டே முக்கால், மூணரை.
+- web/src/App.tsx, web/src/hooks/useSpeech.ts, web/src/hooks/useLiveTalk.ts, web/src/components/{BillTapeVoice,ConfirmSheet,ClarificationCard,LiveBillLedger,KhataTab,SalesTab,SettingsPanel}.tsx: client-side price list and price math (web/src/data/defaultLexicon.ts, localStorage) exist alongside server math; VERIFY every checkout path and whether client and Live totals can disagree.
+
+Preserve: React/Vite/TypeScript/Tailwind web app, Express API, Postgres + migrations, docker-compose.yml (must still start with no .env and no keys, showing the main screen with key-dependent features reading "key not set"), .env.example, the append-only ledger, effective_entries logic, Tamil lexicon + deterministic parser as fallback, push-to-talk and typed entry, Live support, ClarificationCard, the WhatsApp reminder preview, Playwright e2e, and Asia/Kolkata day boundaries.
+
+Priority tiers (work strictly in this order; stop and report if time runs out, leaving the app in a working state after each tier):
+- TIER A (must be done and tested): sections 1, 2, 3, 4, 5, 6, 8 and the demo script in section 10.
+- TIER B (only after A is green): section 7 and section 9.
+- DO NOT BUILD: full multi-tenant signup, wake word, offline ledger, payment-gateway integration, new tabs/screens beyond what is listed, inventory, GST, charts.
+
+====================================================================
+1. BUILD AND DATA SAFETY (TIER A)
+====================================================================
+1. Make the build reproducible: fix the lockfile so a clean `npm ci` works on Linux; pin Node/npm in "engines" and .nvmrc; remove "|| true" and the noEmitOnError override so tsc errors fail the build; add tests/ledger.test.ts to the test scripts; add root scripts: typecheck, test, build. Check clean installs of Vite/Rollup/esbuild optional native packages.
+2. Production must require durable Postgres. If DATABASE_URL is missing/unreachable and NODE_ENV=production (or DEMO_MODE is not explicitly "local"), the API must report not-ready and the UI must show "Database offline - cannot save" and disable every save. In-memory storage is allowed only behind an explicit DEMO_MODE=local flag and must show a visible "DEMO DATA - NOT SAVED" label. Default SEED_DEMO_DATA and ENABLE_DEMO_RESET to false (docker-compose and .env.example may enable them for local demos). Use verified TLS (no rejectUnauthorized:false) for remote Postgres.
+3. Lightweight shop access control (not a full auth platform): add a shops table and a nullable-then-enforced shop_id on customers, ledger_entries, catalog, drafts and operations via an additive, versioned migration that backfills all existing rows to one default shop and checks row counts, balances and audit history before adding NOT NULL. Add a simple shop sign-in (shop code + PIN, or the simplest established session approach you can ship safely) issuing a signed httpOnly, SameSite cookie. Enforce the session and shop_id on every HTTP route and on the /api/live WebSocket upgrade. Restrict CORS origins. Rate-limit voice endpoints; cap audio length, frame size and session lifetime. Disable or protect reset, debug and skill-prompt write routes in production. Redact API keys, connection strings, transcripts and customer details from logs and public errors. Keep health lightweight.
+
+====================================================================
+2. ONE SERVER-PRICED, SERVER-CONFIRMED COMMIT (TIER A)
+====================================================================
+1. Move the shop catalog and price rules to the server (editable in SettingsPanel, stored per shop). One deterministic server calculator prices every draft preview, voice correction, checkout and receipt. Gemini returns only candidate items, quantities, units and intent; it never decides totals. The client shows server-computed totals only.
+2. Remove the unknown-item default price of 50 everywhere (live.ts buildPriceContext, parser, client). An item without a catalog price must appear as a "price needed" line; the draft cannot be confirmed until the shopkeeper types a price or picks a catalog match. Offer an opt-in, previewed import of the old localStorage price list.
+3. Money: calculate in integer paise with fixed-precision quantities (store quantity in milli-units: 1.75 kg = 1750 g). Rule: price each line once, round half up to the nearest paise, then sum line amounts. Do not use floating-point currency math. Add an ADDITIVE migration: new *_paise columns backfilled as rupees x 100 (keep the old columns until readers are verified; document rollback), and expose paise explicitly at API boundaries (field names end in _paise). Verify historical totals, seed balances, reversal links and Asia/Kolkata day boundaries before switching readers.
+4. Units: normalize compatible units before arithmetic (g<->kg, ml<->litre). Reject dimension mismatches (kg vs litre vs piece) with a clear message. Pack sizes for bag/packet only when configured per product.
+5. Create a server-side confirmation draft (immutable per version) holding shop, action type, items, unit prices, total, customer, payment mode, expiry and an operation ID. Any edit creates a new version and invalidates the previous approval. Expired drafts, changed prices, missing/stale customers and invalid payment modes return actionable errors with NO mutation. Never fall through from credit to cash.
+6. Idempotency: the operation ID is assigned to the reviewed draft before the first commit and stored with a normalized request fingerprint and committed result under a shop-scoped unique key. Racing inserts are handled transactionally. Same key + same request returns the original result; same key + different request returns 409. The client keeps one in-flight guard; a lost response, refresh or repeated tap must reconcile with the same operation ID and never create a second entry. Voice and tap confirmations go through the same single API path.
+7. Atomicity: a new customer plus their first credit is one transaction (all or nothing). Validate payload shapes at runtime and reject partially accepted multi-action confirmations. Reversal requires an exact entry ID shown to the user, in the same shop; keep append-only history, one reversal per original entry, row locks on balance-changing operations, and the existing protection against negative due. Remove implicit "undo the latest entry".
+8. Preserve semantics: cash/UPI sale, credit sale, repayment counted as a collection (NOT as sales), customer balance, Asia/Kolkata reporting. UPI only records a payment mode; it does not initiate or verify payments.
+9. "Saved" appears in the UI and in speech ONLY after the API returns a committed result. Otherwise show Pending/Unknown with a Retry-check that uses the same operation ID.
+10. Gemini and the Live model may suggest and request review; they cannot authorize or execute a financial write. Remove the model's power to commit: confirm_save must not execute a save. Approval is either a tap on the existing accessible ConfirmSheet, or a deliberate spoken final acknowledgement (சரி, ஆமா, சேமி, save, ok, ठीक है) recognized by application-controlled logic ONLY after the review sheet is open, and bound to that specific draft version. If reliable voice approval cannot be verified, require a tap.
+
+====================================================================
+3. QUANTITY AND UNIT UNDERSTANDING (TIER A)
+====================================================================
+Implement ONE shared parsing grammar used by the deterministic fallback parser, by the post-validation of Gemini output, and in the Gemini system instruction. Units must be unambiguous. Always convert spoken amounts to a canonical (value, unit) and show both on the bill row (e.g. "1 3/4 kg = 1750 g").
+
+Tamil fractions and compounds (N = a number word; "ஏ" joins a whole number and a fraction):
+- கால் = 1/4, அரை = 1/2, முக்கால் = 3/4 (so "முக்கால் கிலோ" = 0.75 kg = 750 g)
+- ஒண்ணே கால் / ஒன்றே கால் = 1 1/4; ஒண்ணரை / ஒன்றரை / ஒன்னரை = 1 1/2; ஒண்ணே முக்கால் / ஒன்றே முக்கால் = 1 3/4 (= 1.75 kg = 1750 g, NOT 750 g)
+- ரெண்டே கால் = 2 1/4; ரெண்டரை / இரண்டரை = 2 1/2; ரெண்டே முக்கால் = 2 3/4
+- மூணே கால் = 3 1/4; மூணரை = 3 1/2; மூணே முக்கால் = 3 3/4; likewise நாலே கால் / நாலரை / நாலே முக்கால், அஞ்சே கால் / அஞ்சரை / அஞ்சே முக்கால், ஆறரை, ஏழரை, எட்டரை, ஒம்போதரை, பத்தரை
+- Tanglish/ASCII spellings: kaal, ara/arai, mukkaal/mukkal, onnae kaal, onnara/onnarai, onnae mukkaal, rendae kaal, rendara/rendarai, moonu mukkaal, etc.
+- Hindi: aadha/आधा = 1/2, paav/पाव = 1/4 (kg), pauna/पौना = 3/4, sawa/सवा = 1 1/4, derh/डेढ़ = 1 1/2, dhai/ढाई = 2 1/2
+- Whole numbers: Tamil words up to at least நூறு (100), including tens (பத்து, இருபது, முப்பது, நாற்பது, ஐம்பது, அறுபது, எழுபது, எண்பது, தொண்ணூறு) and hundreds (நூறு, இருநூறு, முன்னூறு, ஐநூறு, ஆயிரம்); combine "ஒரு/ரெண்டு/..." + unit.
+- Grams are spoken without "kilo": நூறு கிராம் = 100 g, இருநூறு கிராம் = 200 g, ஐநூறு கிராம் = 500 g, "250 gram". "அரை கிலோ" = 500 g.
+- Units: கிலோ/kilo/kg, கிராம்/gram/g, லிட்டர்/litre/L, மில்லி/ml, பாக்கெட்/packet, பீஸ்/piece, டஜன்/dozen, மூட்டை/bag, பாட்டில்/bottle.
+
+Rules:
+- Never treat a bare "ஒரு" as a rupee amount; rupees are recognized only with an explicit currency word/symbol next to a number.
+- Sanity limits per unit (configurable): a single line above roughly 50 kg, 100 litres, 200 pieces, or an implausible value such as "நூறு கிலோ சர்க்கரை" must be highlighted as "Check quantity" and need an explicit confirm of that line before the bill can be approved. Do not auto-correct it silently.
+- If a number has no unit (e.g. "பத்து அரிசி"), use the catalog item's default unit but mark the row "unit assumed" for a one-tap check.
+- Cancellations and corrections ("அரிசி 250 gram குறை", "தயிர் வேண்டாம", "cheeni नहीं") apply to the correct line after unit normalization, never as bare numbers; ambiguous or excessive removals must prompt, not silently clamp.
+- Add every example above to the deterministic parser tests, plus the Gemini system instruction (skills/tamil-shop-speech/SKILL.md and lexicon.json).
+
+====================================================================
+4. CONVERSATIONAL TAMIL HELPER (TIER A)
+====================================================================
+Persona: a polite, quick Tamil-speaking counter assistant ("account manager"). It addresses the shopkeeper as அண்ணா/அக்கா only if the shopkeeper does; otherwise it uses neutral polite Tamil.
+- Language handling: detect the language per utterance (Tamil, Tanglish, English, Hindi, or a mix; also tolerate Telugu/Kannada/Malayalam item names) and reply in the language the shopkeeper last used. Normalize all item names to the catalog's canonical name and show the Tamil label on the bill. Keep a "translation line" under the bill for the customer/shopkeeper (Tamil <-> English) only for the final bill summary, not for chatter.
+- Behavior: stay quiet while the shopkeeper and customer chat and items are being named; update the on-screen bill silently as each item is heard. Speak only for: a needed question (which Murugan, unclear item/quantity/price), reading back the total when the shopkeeper asks or finishes, balance answers, and the final "Saved" (only after commit). Replies under about 15 words, natural spoken Tamil.
+- Output speech: use Live audio out if the Live model is verified; otherwise use browser speechSynthesis (ta-IN / en-IN / hi-IN) as a fallback. The mic must pause while the agent speaks (or support barge-in) so it does not transcribe itself. Provide a mute toggle. If speech output is unavailable, show text and continue.
+- Tools (declared to the model; the server validates every call): add_items, update_item_quantity, remove_item, set_customer (existing, by exact ID), propose_new_customer, request_review (opens the ConfirmSheet), query_balance (read-only), propose_repayment, propose_reversal (needs exact entry ID), preview_whatsapp_reminder. NO tool may commit money.
+- Example that must work end to end: shopkeeper says "அண்ணா, எனக்கு பத்து kilo சர்க்கரை, அஞ்சு kilo பருப்பு, ரெண்டு kilo தக்காளி" - all three lines appear in the bill immediately with server-calculated prices; the agent stays quiet (or briefly says the total if asked).
+- Misheard words (e.g. "perppu" -> toor dal, "இச்சு"/"kichu" heard for "kilo") must be repaired using the catalog and unit grammar; if confidence is low, ask one short Tamil question and keep the draft.
+- Unknown spoken items: do not free-transcribe a guess into the bill. Offer the closest catalog matches as tappable chips, or "Add as new item" with a required price. Never invent a price.
+
+====================================================================
+5. AUTOMATIC NEW CUSTOMER NAMES (TIER A)
+====================================================================
+- When the shopkeeper asks the customer's name ("என்ன பேரு?") and the answer ("Arjun", "அர்ஜுன்") does not match an existing customer, the app proposes a NEW customer automatically: show a chip with the name in Tamil script AND English spelling (both editable), optional area, NO phone required (migrate customers.phone to nullable/default empty). Match against existing customers with fuzzy and phonetic matching across Tamil and Latin scripts first, so "Murugan/முருகன்/Murugn" does not create a duplicate.
+- A proposed customer is a DRAFT. It is created only inside the same transaction as the first reviewed credit (or on one explicit "Add customer" confirmation if there is no bill). If the transaction fails, no customer remains.
+- Same-name customers: show cards with the name, area and current due; require selection by exact customer ID; never guess. The agent asks "எந்த முருகன்? குமரன் ரோடா, அவிநாசி ரோடா?" and the chosen ID is shown on the review sheet.
+- The app must work with zero predefined customers (production start state). Demo fixtures (Murugan x2 etc.) exist only in a labeled synthetic fixture shop.
+
+====================================================================
+6. MOBILE JOURNEY AND RECOVERY (TIER A)
+====================================================================
+- Distinct, labeled states: Listening, Processing, Review, Saving, Pending/Unknown, Saved. Large touch targets, readable Tamil + English labels, one-handed use on a small Android screen.
+- Typed and structured manual entry (item, unit, quantity, customer, payment mode) must always work even if the mic, Gemini, Live or the network fails; a parser or Live failure keeps the current draft and offers the typed/push-to-talk fallback with a clear status.
+- A visible source badge for the current parse path ("Gemini" vs "Rules (fallback)") so a fallback is never mistaken for Gemini, and a visible DB badge (Postgres / DEMO DATA / Offline).
+- Stop mic capture on cancel, close, page exit or any terminal error. Cancellation before confirmation changes no balances or sales totals.
+- Persist unsent drafts and pending operation IDs across reloads in scoped local storage; clear them on sign-out. The durable ledger stays authoritative; unavailable balances must show as "unavailable", not 0.
+- Keep the shopkeeper-initiated WhatsApp reminder as a preview/share action only.
+
+====================================================================
+7. TIER B - ONLY AFTER A IS GREEN
+====================================================================
+- Repayment and reversal flows through the same confirm/operation-ID path (repayment appears under collections, not sales; reversal requires the exact entry ID and shows a visible reversal record; duplicate reversal is rejected without changing balances).
+- Spoken balance questions ("முருகன் எவ்வளவு பாக்கி") answered from the server.
+- Daily summary card: today's sales, collections, credit given, outstanding, in Asia/Kolkata.
+- Hindi and Tanglish parser fixtures expanded; settings screen shows model status.
+
+====================================================================
+8. MODEL STATUS AND DEMO SAFETY NET (TIER A)
+====================================================================
+- Model IDs come from env vars: GEMINI_PARSE_MODEL, GEMINI_TRANSCRIBE_MODEL, GEMINI_LIVE_MODEL. At startup (and via a lightweight /api/health/voice check used by the Settings screen) verify that each configured model exists for the key, and that the Live model supports tool calls and audio. Never reveal the key or raw provider errors; show "ready / key not set / model unavailable / timeout" per capability.
+- Raise the transcription/parse timeout to a realistic level for audio on mobile networks (for example 12-15 s with a visible "Processing" state) and keep the draft on timeout.
+- Pre-flight card on the home screen: Postgres OK, Gemini parse OK, transcription OK, Live OK, mic permission OK. If any capability is down, the UI says which one and which fallback is active.
+- A clearly labeled "Demo fixture" button may replay a scripted transcript, but it must go through the exact same parser -> server quote -> confirm -> commit path and be visibly marked as a fixture. Nothing in the demo may use a hidden shortcut.
+- If the Build preview cannot run the monorepo or proxy the Live WebSocket, adapt the preview/start configuration while keeping the repository deployable and exportable, and keep typed entry and push-to-talk functional.
+
+====================================================================
+9. ENV, MIGRATIONS, DEPLOY
+====================================================================
+- Provide versioned, additive migrations (shops + shop_id, catalog, drafts, operations, paise columns, customers.phone nullable), each with a rollback note, run automatically and idempotently.
+- Update .env.example with placeholders only (GEMINI_API_KEY, GEMINI_PARSE_MODEL, GEMINI_TRANSCRIBE_MODEL, GEMINI_LIVE_MODEL, DATABASE_URL, SESSION_SECRET, SHOP_CODE/SHOP_PIN seed, ALLOWED_ORIGINS, DEMO_MODE, SEED_DEMO_DATA, ENABLE_DEMO_RESET). Keys stay server-side only.
+- Keep `docker compose up --build` working with no keys. Provide a short DEPLOY.md: local start, production start, rollback.
+
+====================================================================
+10. ACCEPTANCE TESTS AND THE STAGE DEMO
+====================================================================
+Use TEST prices only (a labeled test catalog; the real shop sets real prices): rice 60.00/kg, sugar 45.50/kg, toor dal 140.00/kg, tomato 30.00/kg.
+
+Automated cases (write them, run them, report real results):
+1. "ஒரு கிலோ அரிசி, 500 gram sugar" then "அரிசி 250 gram குறை" -> rice 750 g = 45.00, sugar 500 g = 22.75, total 67.75. Also an English equivalent, a Tanglish fixture, and an incompatible-unit rejection.
+2. "அண்ணா, எனக்கு பத்து kilo சர்க்கரை, அஞ்சு kilo பருப்பு, ரெண்டு kilo தக்காளி" -> sugar 10 kg = 455.00, toor dal 5 kg = 700.00, tomato 2 kg = 60.00, total 1215.00.
+3. Fractions: "ஒண்ணே முக்கால் கிலோ சர்க்கரை" = 1750 g = 79.63 (1.75 x 45.50 = 79.625, round half up); "முக்கால் கிலோ அரிசி" = 750 g = 45.00; "ஒண்ணரை கிலோ தக்காளி" = 45.00; "ரெண்டே கால் கிலோ பருப்பு" = 315.00; "நூறு கிராம் சர்க்கரை" = 4.55; "நூறு கிலோ சர்க்கரை" is flagged "Check quantity" and cannot be approved without an explicit line confirmation; Hindi "डेढ़ kilo चीनी" = 1500 g = 68.25.
+4. Isolated fixture shop with two customers named Murugan (Kumaran Road, due 100.00; Avinashi Road, due 200.00). Pick Kumaran Road. Balances and sales totals stay unchanged until confirmation. Confirm 67.75 on credit; simulate a lost response after the DB commit, reload, retry with the same operation ID -> exactly one receipt and one credit entry. Kumaran Road due = 167.75, Avinashi Road still 200.00.
+5. Repayment of 20.00 against the selected customer -> outstanding 147.75, collections +20.00, sales totals unchanged. Reverse that exact entry by ID -> outstanding 167.75, visible reversal record; a duplicate reversal is rejected with no balance change.
+6. New customer by voice ("Arjun") with credit items: customer + first credit commit atomically; a forced DB failure rolls back both.
+7. Parallel commit replay returns one result; conflicting reuse of an operation ID returns 409; price change between review and commit returns an actionable error with no mutation; cancellation before confirmation changes nothing; insufficient-outstanding repayment/reversal is rejected; shop isolation (a second shop cannot read or write the first shop's data over HTTP or WebSocket); Asia/Kolkata day boundary around 23:59-00:01 IST.
+8. Mic unavailable, session reconnect and Gemini unavailable: the draft stays and typed entry still works.
+9. Mobile-viewport Playwright E2E: draft -> review -> confirm -> committed receipt. Run the real Postgres integration suite on a disposable database.
+
+Report separately: (a) commands you ran and their real outcomes, (b) checks needing a real phone, real Tamil speech, credentials or staging. Do not claim production readiness beyond what you observed.
+
+The 60-90 second stage demo sequence to support and rehearse in the final report:
+1. Show the status card (Postgres, Gemini, Live all green) in 5 seconds.
+2. Speak (Tamil/Tanglish): "அண்ணா, எனக்கு பத்து kilo சர்க்கரை, அஞ்சு kilo பருப்பு, ரெண்டு kilo தக்காளி" -> bill fills live with correct prices.
+3. Correct mid-bill by voice: "பருப்பு ஒரு கிலோ குறை" -> 4 kg dal.
+4. Ask the name: customer says "Arjun" -> app proposes a new customer chip in Tamil + English.
+5. Say "கணக்குல போடு" -> review sheet opens; tap confirm.
+6. Simulate network loss at the moment of saving, reload, show "Pending -> Saved" with exactly one entry.
+7. Show a second customer named Murugan -> disambiguation by area; a Rs 20 repayment changes due but not sales.
+
+====================================================================
+FINAL HANDOFF FORMAT
+====================================================================
+End with: what changed (by file), commands run with results, migrations/config steps, what still blocks a real-shop test, what was NOT done and why, and the exact demo steps. Keep small, coherent commits. Keep scope limited to transaction integrity, shop access, reliable mobile voice entry, the Tamil helper and the demo above.

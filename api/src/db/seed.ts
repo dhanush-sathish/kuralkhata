@@ -1,15 +1,22 @@
 import type pg from 'pg';
+import { DEFAULT_SHOP_ID } from './memoryPool.js';
+import { seedCatalogFromLexicon } from '../services/catalog.js';
 
 const SEED_META_KEY = 'demo_seeded';
 const SEED_LOCK_KEY = 74839202;
 
-async function insertSeedContent(client: pg.PoolClient, timezone: string): Promise<void> {
-  // Insert the 5 required customers (including two Murugans for ambiguity demo)
+async function insertSeedContent(
+  client: pg.PoolClient,
+  timezone: string,
+  shopId = DEFAULT_SHOP_ID
+): Promise<void> {
+  // Insert the 5 synthetic demo customers (including two Murugans for ambiguity demo)
   const muruganKumaran = await client.query<{ id: number }>(
-    `INSERT INTO customers (name, name_ta, aliases, phone, area, notes)
-     VALUES ($1, $2, $3, $4, $5, $6)
+    `INSERT INTO customers (shop_id, name, name_ta, aliases, phone, area, notes)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
      RETURNING id`,
     [
+      shopId,
       'Murugan',
       'முருகன்',
       ['murugan', 'murukan', 'murugan kumaran', 'முருகன்'],
@@ -19,10 +26,11 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     ]
   );
   const selvi = await client.query<{ id: number }>(
-    `INSERT INTO customers (name, name_ta, aliases, phone, area, notes)
-     VALUES ($1, $2, $3, $4, $5, $6)
+    `INSERT INTO customers (shop_id, name, name_ta, aliases, phone, area, notes)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
      RETURNING id`,
     [
+      shopId,
       'Selvi',
       'செல்வி',
       ['selvi', 'chelvi', 'செல்வி'],
@@ -32,10 +40,11 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     ]
   );
   const karthik = await client.query<{ id: number }>(
-    `INSERT INTO customers (name, name_ta, aliases, phone, area, notes)
-     VALUES ($1, $2, $3, $4, $5, $6)
+    `INSERT INTO customers (shop_id, name, name_ta, aliases, phone, area, notes)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
      RETURNING id`,
     [
+      shopId,
       'Karthik',
       'கார்த்திக்',
       ['karthik', 'karthick', 'karthic', 'கார்த்திக்'],
@@ -45,10 +54,11 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     ]
   );
   const anwar = await client.query<{ id: number }>(
-    `INSERT INTO customers (name, name_ta, aliases, phone, area, notes)
-     VALUES ($1, $2, $3, $4, $5, $6)
+    `INSERT INTO customers (shop_id, name, name_ta, aliases, phone, area, notes)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
      RETURNING id`,
     [
+      shopId,
       'Anwar',
       'அன்வர்',
       ['anwar', 'anvar', 'அன்வர்'],
@@ -58,10 +68,11 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     ]
   );
   const muruganAvinashi = await client.query<{ id: number }>(
-    `INSERT INTO customers (name, name_ta, aliases, phone, area, notes)
-     VALUES ($1, $2, $3, $4, $5, $6)
+    `INSERT INTO customers (shop_id, name, name_ta, aliases, phone, area, notes)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
      RETURNING id`,
     [
+      shopId,
       'Murugan',
       'முருகன்',
       ['murugan', 'murukan', 'murugan avinashi', 'முருகன்'],
@@ -77,14 +88,12 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
   const anwarId = anwar.rows[0].id;
   const mAvinashiId = muruganAvinashi.rows[0].id;
 
-  // Separate parameterized inserts with deterministic IST calendar times
-  // so Postgres and the in-memory DB produce identical timestamps & totals on every run
   const insertTimed = async (
     ledger: 'general' | 'khata',
     customerId: number | null,
     entryType: 'sale' | 'credit' | 'repayment',
-    items: Array<{ item: string; qty: number; unit: string; amount_inr?: number }>,
-    amount: number,
+    items: Array<{ item: string; qty: number; unit: string; amount_inr?: number; amount_paise?: number }>,
+    amountInr: number,
     paymentMode: 'cash' | 'upi' | 'credit',
     idempotencyKey: string,
     notes: string,
@@ -95,19 +104,28 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
     const daysAgo = timing.type === 'days_ago' ? timing.days : 0;
     const hour = timing.hour;
     const minute = timing.minute ?? 0;
+    const amountPaise = Math.round(amountInr * 100);
+    const enrichedItems = items.map((it) => ({
+      ...it,
+      ...(it.amount_inr !== undefined && it.amount_paise === undefined
+        ? { amount_paise: Math.round(it.amount_inr * 100) }
+        : {}),
+    }));
 
     await client.query(
       `INSERT INTO ledger_entries
-        (ledger, customer_id, entry_type, items, amount_inr, payment_mode, idempotency_key, notes, created_at)
+        (shop_id, ledger, customer_id, entry_type, items, amount_inr, amount_paise, payment_mode, idempotency_key, notes, created_at)
        VALUES
-        ($1, $2, $3, $4::jsonb, $5, $6, $7, $8,
-         (date_trunc('day', NOW() AT TIME ZONE $9) - make_interval(days => $10) + make_interval(hours => $11, mins => $12)) AT TIME ZONE $9)`,
+        ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10,
+         (date_trunc('day', NOW() AT TIME ZONE $11) - make_interval(days => $12) + make_interval(hours => $13, mins => $14)) AT TIME ZONE $11)`,
       [
+        shopId,
         ledger,
         customerId,
         entryType,
-        JSON.stringify(items),
-        amount,
+        JSON.stringify(enrichedItems),
+        amountInr,
+        amountPaise,
         paymentMode,
         idempotencyKey,
         notes,
@@ -312,30 +330,37 @@ async function insertSeedContent(client: pg.PoolClient, timezone: string): Promi
   );
 }
 
-export async function seedDemoDataOnce(pool: pg.Pool, timezone: string): Promise<boolean> {
+export async function seedDemoDataOnce(
+  pool: pg.Pool,
+  timezone: string,
+  shopId = DEFAULT_SHOP_ID
+): Promise<boolean> {
+  const metaKey = shopId === DEFAULT_SHOP_ID ? SEED_META_KEY : `${SEED_META_KEY}:${shopId}`;
   const client = await pool.connect();
   try {
     await client.query('SELECT pg_advisory_lock($1)', [SEED_LOCK_KEY]);
 
     const existing = await client.query<{ value: string }>(
       'SELECT value FROM app_meta WHERE key = $1',
-      [SEED_META_KEY]
+      [metaKey]
     );
     if (existing.rows[0]?.value === 'true') {
+      await seedCatalogFromLexicon(pool, shopId);
       return false;
     }
 
     await client.query('BEGIN');
     try {
-      await insertSeedContent(client, timezone);
+      await insertSeedContent(client, timezone, shopId);
       await client.query(
         `INSERT INTO app_meta (key, value, updated_at)
          VALUES ($1, 'true', NOW())
          ON CONFLICT (key) DO UPDATE SET value = 'true', updated_at = NOW()`,
-        [SEED_META_KEY]
+        [metaKey]
       );
       await client.query('COMMIT');
-      console.log('[seed] Demo data seeded successfully.');
+      await seedCatalogFromLexicon(pool, shopId);
+      console.log(`[seed] Demo data seeded for shop ${shopId}.`);
       return true;
     } catch (err) {
       await client.query('ROLLBACK');
@@ -351,19 +376,31 @@ export async function seedDemoDataOnce(pool: pg.Pool, timezone: string): Promise
   }
 }
 
-export async function resetDemoData(pool: pg.Pool, timezone: string): Promise<void> {
+export async function resetDemoData(
+  pool: pg.Pool,
+  timezone: string,
+  shopId = DEFAULT_SHOP_ID
+): Promise<void> {
+  const metaKey = shopId === DEFAULT_SHOP_ID ? SEED_META_KEY : `${SEED_META_KEY}:${shopId}`;
   const client = await pool.connect();
   try {
     await client.query('SELECT pg_advisory_lock($1)', [SEED_LOCK_KEY]);
     await client.query('BEGIN');
     try {
-      await client.query('TRUNCATE TABLE ledger_entries, customers RESTART IDENTITY CASCADE');
-      await insertSeedContent(client, timezone);
+      if (shopId === DEFAULT_SHOP_ID) {
+        await client.query('TRUNCATE TABLE ledger_entries, customers RESTART IDENTITY CASCADE');
+      } else {
+        await client.query('DELETE FROM confirmation_drafts WHERE shop_id = $1', [shopId]);
+        await client.query('DELETE FROM idempotent_operations WHERE shop_id = $1', [shopId]);
+        await client.query('DELETE FROM ledger_entries WHERE shop_id = $1', [shopId]);
+        await client.query('DELETE FROM customers WHERE shop_id = $1', [shopId]);
+      }
+      await insertSeedContent(client, timezone, shopId);
       await client.query(
         `INSERT INTO app_meta (key, value, updated_at)
          VALUES ($1, 'true', NOW())
          ON CONFLICT (key) DO UPDATE SET value = 'true', updated_at = NOW()`,
-        [SEED_META_KEY]
+        [metaKey]
       );
       await client.query('COMMIT');
     } catch (err) {

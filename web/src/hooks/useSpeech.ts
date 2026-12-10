@@ -849,13 +849,31 @@ export function useLiveVoiceConversation({
   );
 
   useEffect(() => {
+    const forceStopMic = () => {
+      if (!activeRef.current) return;
+      activeRef.current = false;
+      setConversationActive(false);
+      stopSpeaking();
+      stopRecognitionOnly();
+      stopAudioAnalyser();
+      updateState('idle');
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        forceStopMic();
+      }
+    };
+    window.addEventListener('pagehide', forceStopMic);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
+      window.removeEventListener('pagehide', forceStopMic);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       activeRef.current = false;
       stopSpeaking();
       stopRecognitionOnly();
       stopAudioAnalyser();
     };
-  }, [stopAudioAnalyser, stopRecognitionOnly]);
+  }, [stopAudioAnalyser, stopRecognitionOnly, updateState]);
 
   return {
     conversationActive,

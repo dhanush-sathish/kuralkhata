@@ -469,13 +469,13 @@ test('No-key backup parses new customer creation and cancellation removal accura
 
 test('Default GEMINI_MODEL returns transcript + strict JSON with minimal thinking and falls back on 404 model error', async () => {
   let calledUrl = '';
-  let capturedThinkingLevel: string | undefined;
+  let capturedThinkingConfig: { thinkingBudget?: number; thinkingLevel?: string } | undefined;
   const geminiFetch = (async (url: string | URL, init?: RequestInit) => {
     calledUrl = String(url);
     const body = JSON.parse(String(init?.body ?? '{}')) as {
-      generationConfig?: { thinkingConfig?: { thinkingLevel?: string } };
+      generationConfig?: { thinkingConfig?: { thinkingBudget?: number; thinkingLevel?: string } };
     };
-    capturedThinkingLevel = body.generationConfig?.thinkingConfig?.thinkingLevel;
+    capturedThinkingConfig = body.generationConfig?.thinkingConfig;
     return new Response(
       JSON.stringify({
         candidates: [
@@ -511,7 +511,10 @@ test('Default GEMINI_MODEL returns transcript + strict JSON with minimal thinkin
     { audioBase64: 'ZmFrZWF1ZGlv', audioMimeType: 'audio/webm' }
   );
   assert.match(calledUrl, new RegExp(`${DEFAULT_GEMINI_MODEL}:generateContent`));
-  assert.equal(capturedThinkingLevel, 'LOW');
+  assert.equal(
+    capturedThinkingConfig?.thinkingBudget === 0 || capturedThinkingConfig?.thinkingLevel === 'LOW',
+    true
+  );
   assert.equal(okRes.parser_mode, 'gemini');
   assert.equal(okRes.notice, null);
   assert.equal(okRes.strict?.transcript, '1 kilo toor dal');
@@ -530,3 +533,47 @@ test('Default GEMINI_MODEL returns transcript + strict JSON with minimal thinkin
   assert.equal(fallbackRes.notice, 'Basic mode');
   assert.deepEqual(fallbackRes.actions[0].items, [{ item: 'toor dal', qty: 1, unit: 'kg' }]);
 });
+
+test('Explicit item price ("20 ரூபா கொத்தமல்லி") and mixed items preserve exact pricing without guessing', () => {
+  const singleRes = parseStrictVoiceWithRules('20 ரூபா கொத்தமல்லி');
+  assert.equal(singleRes.drafts[0].intent, 'general_sale');
+  assert.equal(singleRes.drafts[0].amount_inr, 20);
+  assert.equal(singleRes.drafts[0].items[0]?.item, 'கொத்தமல்லி');
+  assert.equal(singleRes.drafts[0].items[0]?.explicit_price, true);
+  assert.equal(singleRes.drafts[0].items[0]?.amount_inr, 20);
+
+  const mixedRes = parseStrictVoiceWithRules('1 kg rice, 20 ரூபா கொத்தமல்லி');
+  assert.equal(mixedRes.drafts[0].items.length, 2);
+  assert.equal(mixedRes.drafts[0].amount_inr, null);
+  assert.equal(mixedRes.drafts[0].items[0]?.item, 'rice');
+  assert.equal(mixedRes.drafts[0].items[1]?.item, 'கொத்தமல்லி');
+  assert.equal(mixedRes.drafts[0].items[1]?.amount_inr, 20);
+});
+
+test('Conflicting explicit bill total vs summed item prices flags conflicting_amount', () => {
+  const res = parseWithRules('20 ரூபா கொத்தமல்லி, 30 ரூபா பால் total 99 rupees');
+  assert.equal(res[0].conflicting_amount, true);
+  assert.equal(res[0].amount_inr, null);
+  assert.match(res[0].conflict_details ?? '', /50/);
+  assert.match(res[0].conflict_details ?? '', /99/);
+});
+
+test('Unlisted item ("2 kg dragonfruit") preserves item without inventing Rs 50 price', () => {
+  const res = parseWithRules('2 kg dragonfruit');
+  assert.equal(res[0].intent, 'general_sale');
+  assert.equal(res[0].amount_inr, null);
+  assert.deepEqual(res[0].items, [{ item: 'dragonfruit', qty: 2, unit: 'kg' }]);
+});
+
+test('Fractional Tamil quantities (அரை, ஒன்றரை, கால்) parse accurately in strict mode', () => {
+  const res = parseStrictVoiceWithRules('அரை கிலோ தக்காளி, ஒன்றரை கிலோ வெங்காயம், கால் கிலோ சர்க்கரை');
+  assert.deepEqual(
+    res.drafts[0].items.map((it) => [it.item, it.qty, it.unit]),
+    [
+      ['tomato', 0.5, 'kg'],
+      ['onion', 1.5, 'kg'],
+      ['sugar', 0.25, 'kg'],
+    ]
+  );
+});
+
