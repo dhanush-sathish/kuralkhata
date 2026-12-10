@@ -106,10 +106,10 @@ test('POST /api/parse handles Murugan disambiguation with items and street-name 
   assert.equal(step1.body.pending.draft.items[0]?.item, 'rice');
   assert.equal(step1.body.pending.draft.items[0]?.qty, 2);
 
-  // Follow-up in Tamil street name ("குமரன்") narrows to Murugan (Kumaran Road)
+  // Follow-up in Tamil street name ("குமரன்") narrows to Murugan (Kumaran Road) and quotes exact server catalog price
   const step2 = await apiJson<{
     status: string;
-    pending: { reason: string; candidates?: Array<{ id: number; name: string; area: string }> } | null;
+    actions: Array<{ customer_area?: string; amount_paise?: number }>;
   }>('/api/parse', {
     method: 'POST',
     body: JSON.stringify({
@@ -118,8 +118,9 @@ test('POST /api/parse handles Murugan disambiguation with items and street-name 
     }),
   });
   assert.equal(step2.status, 200);
-  assert.equal(step2.body.pending?.reason, 'missing_amount');
-  assert.equal(step2.body.pending?.candidates?.[0]?.area, 'Kumaran Road');
+  assert.equal(step2.body.status, 'ready');
+  assert.equal(step2.body.actions[0]?.customer_area, 'Kumaran Road');
+  assert.equal(step2.body.actions[0]?.amount_paise, 13000);
 });
 
 test('POST /api/parse & /api/voice-parse recognize "1 kilo perppu" as 1 kg toor dal in Basic mode', async () => {
@@ -140,13 +141,21 @@ test('POST /api/parse & /api/voice-parse recognize "1 kilo perppu" as 1 kg toor 
 
   const parsed = await apiJson<{
     status: string;
-    pending: { draft: { items: Array<{ item: string; qty: number; unit: string }> } } | null;
+    pending: {
+      draft: {
+        items: Array<{ item: string; qty: number; unit: string; amount_paise?: number }>;
+      };
+    } | null;
   }>('/api/parse', {
     method: 'POST',
     body: JSON.stringify({ text: '1 kilo perppu' }),
   });
   assert.equal(parsed.status, 200);
-  assert.deepEqual(parsed.body.pending?.draft.items, [{ item: 'toor dal', qty: 1, unit: 'kg' }]);
+  assert.equal(parsed.body.pending?.draft.items.length, 1);
+  assert.equal(parsed.body.pending?.draft.items[0].item, 'toor dal');
+  assert.equal(parsed.body.pending?.draft.items[0].qty, 1);
+  assert.equal(parsed.body.pending?.draft.items[0].unit, 'kg');
+  assert.equal(parsed.body.pending?.draft.items[0].amount_paise, 16000);
 });
 
 test('Murugan kanakla pathipode disambiguates duplicate Murugan and adds credit to selected customer khata', async () => {
@@ -262,12 +271,16 @@ test('New customer spoken commands create customers and credit their new khata v
   assert.equal(ramesh.balance_inr, 160);
 });
 
-test('POST /api/parse parses "10 kg rice, 1 kg dal, 1 kg tomato" with null explicit amount so Price List multiplies cleanly', async () => {
+test('POST /api/parse quotes "10 kg rice, 1 kg dal, 1 kg tomato" accurately from server catalog', async () => {
   const res = await apiJson<{
     status: string;
     pending: {
       reason: string;
-      draft: { items: Array<{ item: string; qty: number; unit: string }>; amount_inr: number | null };
+      draft: {
+        items: Array<{ item: string; qty: number; unit: string }>;
+        amount_inr: number | null;
+        amount_paise?: number | null;
+      };
     };
   }>('/api/parse', {
     method: 'POST',
@@ -276,12 +289,16 @@ test('POST /api/parse parses "10 kg rice, 1 kg dal, 1 kg tomato" with null expli
 
   assert.equal(res.status, 200);
   assert.equal(res.body.status, 'needs_clarification');
-  assert.equal(res.body.pending.draft.amount_inr, null);
-  assert.deepEqual(res.body.pending.draft.items, [
-    { item: 'rice', qty: 10, unit: 'kg' },
-    { item: 'toor dal', qty: 1, unit: 'kg' },
-    { item: 'tomato', qty: 1, unit: 'kg' },
-  ]);
+  assert.equal(res.body.pending.draft.amount_inr, 850);
+  assert.equal(res.body.pending.draft.amount_paise, 85000);
+  assert.deepEqual(
+    res.body.pending.draft.items.map(({ item, qty, unit }) => ({ item, qty, unit })),
+    [
+      { item: 'rice', qty: 10, unit: 'kg' },
+      { item: 'toor dal', qty: 1, unit: 'kg' },
+      { item: 'tomato', qty: 1, unit: 'kg' },
+    ]
+  );
 });
 
 test('Balance query returns real seeded dues for Selvi without confirmation', async () => {
@@ -341,6 +358,340 @@ test('GET /api/health reports Gemini key and probe status and /api/transcribe ha
   });
   assert.equal(tr.status, 503);
   assert.equal(tr.body.ok, false);
-  assert.equal(tr.body.model, 'gemini-3.5-transcribe');
+  assert.equal(tr.body.model, 'gemini-2.5-flash');
   assert.equal(tr.body.notice, 'Basic mode');
 });
+
+test('Unresolved credit never falls back to cash sale in /api/parse or /api/execute', async () => {
+  const parsed = await apiJson<{
+    status: string;
+    pending: { reason: string } | null;
+    actions: unknown[];
+  }>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({ text: '2 kg rice 130 rupees credit podu' }),
+  });
+
+  assert.equal(parsed.status, 200);
+  assert.equal(parsed.body.status, 'needs_clarification');
+  assert.equal(parsed.body.pending?.reason, 'missing_customer');
+  assert.equal(parsed.body.actions.length, 0);
+
+  const exec = await apiJson<{
+    ok: boolean;
+    results: Array<{ ok: boolean; error?: string }>;
+  }>('/api/execute', {
+    method: 'POST',
+    body: JSON.stringify({
+      actions: [
+        {
+          action_index: 0,
+          intent: 'khata_credit',
+          idempotency_key: 'unresolved-credit-1',
+          customer_id: null,
+          is_new_customer: false,
+          items: [{ item: 'rice', qty: 2, unit: 'kg' }],
+          amount_inr: 130,
+          payment_mode: 'credit',
+          confidence: 0.9,
+          low_confidence: false,
+          requires_confirmation: true,
+          summary_en: 'Credit 130',
+          summary_ta: 'கடன் ₹130',
+        },
+      ],
+    }),
+  });
+
+  assert.equal(exec.status, 207);
+  assert.equal(exec.body.ok, false);
+  assert.equal(exec.body.results[0].ok, false);
+  assert.match(exec.body.results[0].error ?? '', /Customer selection/i);
+});
+
+test('confirm_new_catalog_item, missing_price, and confirm_new_customer clarifications preserve cart items and resolve cleanly', async () => {
+  const unknownParse = await apiJson<{
+    status: string;
+    pending: {
+      reason: string;
+      target_item: string | null;
+      draft: { items: Array<{ item: string; qty: number; unit: string; price_unknown?: boolean }> };
+    };
+  }>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({ text: '1 kg rice, 2 kg dragonfruit' }),
+  });
+
+  assert.equal(unknownParse.status, 200);
+  assert.equal(unknownParse.body.status, 'needs_clarification');
+  assert.equal(unknownParse.body.pending.reason, 'confirm_new_catalog_item');
+  assert.equal(unknownParse.body.pending.target_item, 'dragonfruit');
+  // Unconfirmed word MUST NOT produce a bill line on the draft yet
+  assert.equal(unknownParse.body.pending.draft.items.length, 1);
+  assert.equal(unknownParse.body.pending.draft.items[0].item, 'rice');
+
+  const followCreate = await apiJson<{
+    status: string;
+    pending: {
+      reason: string;
+      target_item: string | null;
+      draft: { items: Array<{ item: string; qty: number; unit: string; price_unknown?: boolean }> };
+    };
+  }>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({
+      text: 'add_new_item:dragonfruit',
+      context: { pending: unknownParse.body.pending },
+    }),
+  });
+  assert.equal(followCreate.status, 200);
+  assert.equal(followCreate.body.status, 'needs_clarification');
+  assert.equal(followCreate.body.pending.reason, 'missing_price');
+  assert.equal(followCreate.body.pending.target_item, 'dragonfruit');
+  assert.equal(followCreate.body.pending.draft.items.length, 2);
+  assert.equal(followCreate.body.pending.draft.items[1].price_unknown, true);
+
+  const followPrice = await apiJson<{
+    status: string;
+    pending: { reason: string; draft: { amount_inr: number | null; items: unknown[] } } | null;
+  }>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({ text: '120', context: { pending: followCreate.body.pending } }),
+  });
+  assert.equal(followPrice.status, 200);
+  assert.equal(followPrice.body.pending?.reason, 'missing_payment_mode');
+  // 1 kg rice (65) + 2 kg dragonfruit (120) = 185
+  assert.equal(followPrice.body.pending?.draft.amount_inr, 185);
+  assert.equal(followPrice.body.pending?.draft.items.length, 2);
+
+  // New customer confirmation flow for unknown credit customer
+  const newCustStep1 = await apiJson<{
+    status: string;
+    pending: { reason: string; draft: { customer_name: string } };
+  }>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({ text: 'Vikram 1 kg rice credit 65 rupees' }),
+  });
+  assert.equal(newCustStep1.status, 200);
+  assert.equal(newCustStep1.body.status, 'needs_clarification');
+  assert.equal(newCustStep1.body.pending.reason, 'confirm_new_customer');
+
+  const newCustStep2 = await apiJson<{
+    status: string;
+    actions: Array<{ intent: string; is_new_customer: boolean; customer_name: string; amount_inr: number }>;
+  }>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({
+      text: 'new:Vikram',
+      context: { pending: newCustStep1.body.pending },
+    }),
+  });
+  assert.equal(newCustStep2.status, 200);
+  assert.equal(newCustStep2.body.status, 'ready');
+  assert.equal(newCustStep2.body.actions[0].intent, 'khata_credit');
+  assert.equal(newCustStep2.body.actions[0].is_new_customer, true);
+  assert.equal(newCustStep2.body.actions[0].customer_name, 'Vikram');
+});
+
+test('Duplicate idempotency_key replays receipt cleanly and mixed batch returns 207 partial results', async () => {
+  const beforeDash = await apiJson<{ today_total_sales_inr: number }>('/api/dashboard');
+
+  const firstExec = await apiJson<{
+    ok: boolean;
+    results: Array<{ ok: boolean; duplicate?: boolean; entry?: { id: number } }>;
+  }>('/api/execute', {
+    method: 'POST',
+    body: JSON.stringify({
+      actions: [
+        {
+          action_index: 0,
+          intent: 'general_sale',
+          idempotency_key: 'http-idem-replay-1',
+          items: [{ item: 'rice', qty: 1, unit: 'kg', amount_inr: 65 }],
+          amount_inr: 65,
+          payment_mode: 'cash',
+          confidence: 0.95,
+          low_confidence: false,
+          requires_confirmation: true,
+          summary_en: '1 kg rice',
+          summary_ta: '1 கிலோ அரிசி',
+        },
+      ],
+    }),
+  });
+  assert.equal(firstExec.status, 200);
+  assert.equal(firstExec.body.ok, true);
+  assert.equal(firstExec.body.results[0].duplicate, false);
+
+  const replayExec = await apiJson<{
+    ok: boolean;
+    results: Array<{ ok: boolean; duplicate?: boolean; entry?: { id: number } }>;
+  }>('/api/execute', {
+    method: 'POST',
+    body: JSON.stringify({
+      actions: [
+        {
+          action_index: 0,
+          intent: 'general_sale',
+          idempotency_key: 'http-idem-replay-1',
+          items: [{ item: 'rice', qty: 1, unit: 'kg', amount_inr: 65 }],
+          amount_inr: 65,
+          payment_mode: 'cash',
+          confidence: 0.95,
+          low_confidence: false,
+          requires_confirmation: true,
+          summary_en: '1 kg rice',
+          summary_ta: '1 கிலோ அரிசி',
+        },
+      ],
+    }),
+  });
+  assert.equal(replayExec.status, 200);
+  assert.equal(replayExec.body.results[0].duplicate, true);
+  assert.equal(replayExec.body.results[0].entry?.id, firstExec.body.results[0].entry?.id);
+
+  const afterReplayDash = await apiJson<{ today_total_sales_inr: number }>('/api/dashboard');
+  assert.equal(
+    afterReplayDash.body.today_total_sales_inr,
+    beforeDash.body.today_total_sales_inr + 65
+  );
+
+  // Mixed valid + invalid action returns 207 with per-action outcome
+  const partialExec = await apiJson<{
+    ok: boolean;
+    results: Array<{ action_index: number; ok: boolean; error?: string }>;
+  }>('/api/execute', {
+    method: 'POST',
+    body: JSON.stringify({
+      actions: [
+        {
+          action_index: 0,
+          intent: 'general_sale',
+          idempotency_key: 'http-partial-valid-1',
+          items: [{ item: 'milk', qty: 1, unit: 'packet', amount_inr: 25 }],
+          amount_inr: 25,
+          payment_mode: 'upi',
+          confidence: 0.95,
+          low_confidence: false,
+          requires_confirmation: true,
+          summary_en: '1 packet milk',
+          summary_ta: '1 பாக்கெட் பால்',
+        },
+        {
+          action_index: 1,
+          intent: 'khata_credit',
+          idempotency_key: 'http-partial-invalid-2',
+          customer_id: null,
+          is_new_customer: false,
+          items: [{ item: 'sugar', qty: 1, unit: 'kg' }],
+          amount_inr: 50,
+          payment_mode: 'credit',
+          confidence: 0.9,
+          low_confidence: false,
+          requires_confirmation: true,
+          summary_en: 'Invalid credit',
+          summary_ta: 'கடன்',
+        },
+      ],
+    }),
+  });
+  assert.equal(partialExec.status, 207);
+  assert.equal(partialExec.body.ok, false);
+  assert.equal(partialExec.body.results[0].ok, true);
+  assert.equal(partialExec.body.results[1].ok, false);
+});
+
+test('postgres_unavailable mode keeps reads non-crashing and blocks all writes with 503', async () => {
+  const unavailableApp = createApp({
+    pool,
+    config: noKeyConfig,
+    isReady: () => true,
+    storageMode: 'postgres_unavailable',
+    dbError: 'ECONNREFUSED db:5432',
+  });
+  const srv = http.createServer(unavailableApp);
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+  const addr = srv.address();
+  if (!addr || typeof addr === 'string') throw new Error('Bind failed');
+  const url = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const health = await fetch(`${url}/api/health`);
+    assert.equal(health.status, 503);
+    const healthJson = (await health.json()) as { storage_mode: string; writes_blocked: boolean };
+    assert.equal(healthJson.storage_mode, 'postgres_unavailable');
+    assert.equal(healthJson.writes_blocked, true);
+
+    const meta = await fetch(`${url}/api/meta`);
+    assert.equal(meta.status, 200);
+    const metaJson = (await meta.json()) as { storage_mode: string; writes_blocked: boolean };
+    assert.equal(metaJson.storage_mode, 'postgres_unavailable');
+    assert.equal(metaJson.writes_blocked, true);
+
+    const exec = await fetch(`${url}/api/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actions: [] }),
+    });
+    assert.equal(exec.status, 503);
+    const execJson = (await exec.json()) as { code: string };
+    assert.equal(execJson.code, 'DB_UNAVAILABLE');
+
+    const reset = await fetch(`${url}/api/demo/reset`, { method: 'POST' });
+    assert.equal(reset.status, 503);
+  } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});
+
+test('SHOP_PASSCODE protects endpoints with Bearer token and PUBLIC_SHOP_MODE disables /api/demo/reset', async () => {
+  const securedConfig = {
+    ...noKeyConfig,
+    shopPasscode: '9876',
+    sessionSecret: 'test-session-secret-0123456789abcdef',
+    publicShopMode: true,
+    enableDemoReset: false,
+  };
+  const securedApp = createApp({ pool, config: securedConfig, isReady: () => true });
+  const srv = http.createServer(securedApp);
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+  const addr = srv.address();
+  if (!addr || typeof addr === 'string') throw new Error('Bind failed');
+  const url = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const unauth = await fetch(`${url}/api/customers`);
+    assert.equal(unauth.status, 401);
+
+    const badLogin = await fetch(`${url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode: '0000' }),
+    });
+    assert.equal(badLogin.status, 401);
+
+    const goodLogin = await fetch(`${url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode: '9876' }),
+    });
+    assert.equal(goodLogin.status, 200);
+    const loginJson = (await goodLogin.json()) as { ok: boolean; token: string };
+    assert.equal(loginJson.ok, true);
+    assert.ok(loginJson.token);
+
+    const authCustomers = await fetch(`${url}/api/customers`, {
+      headers: { Authorization: `Bearer ${loginJson.token}` },
+    });
+    assert.equal(authCustomers.status, 200);
+
+    const resetBlocked = await fetch(`${url}/api/demo/reset`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${loginJson.token}` },
+    });
+    assert.equal(resetBlocked.status, 403);
+  } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});
+

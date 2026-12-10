@@ -127,31 +127,68 @@
     "thousand": 1000
   },
   "fractions": {
+    "ஒண்ணே முக்கால்": 1.75,
+    "ஒன்றே முக்கால்": 1.75,
+    "ஒன்னே முக்கால்": 1.75,
+    "ஒண்ணே கால்": 1.25,
+    "ஒன்றே கால்": 1.25,
+    "ஒண்ணரை": 1.5,
     "ஒன்றரை": 1.5,
     "ஒன்னரை": 1.5,
+    "ரெண்டே முக்கால்": 2.75,
+    "இரண்டே முக்கால்": 2.75,
+    "ரெண்டே கால்": 2.25,
+    "இரண்டே கால்": 2.25,
     "இரண்டரை": 2.5,
     "ரெண்டரை": 2.5,
+    "மூணே முக்கால்": 3.75,
+    "மூன்றே முக்கால்": 3.75,
+    "மூணே கால்": 3.25,
+    "மூணரை": 3.5,
+    "நாலரை": 4.5,
+    "அஞ்சரை": 5.5,
     "முக்கால்": 0.75,
     "அரை": 0.5,
     "கால்": 0.25,
+    "onnae mukkaal": 1.75,
+    "onnae kaal": 1.25,
     "onnara": 1.5,
     "onnarai": 1.5,
+    "rendae kaal": 2.25,
     "rendara": 2.5,
     "irandarai": 2.5,
+    "rendae mukkaal": 2.75,
     "mukkaal": 0.75,
     "arai": 0.5,
     "ara": 0.5,
     "half": 0.5,
     "kaal": 0.25,
-    "quarter": 0.25
+    "quarter": 0.25,
+    "sawa": 1.25,
+    "derh": 1.5,
+    "dhai": 2.5,
+    "aadha": 0.5,
+    "paav": 0.25,
+    "pauna": 0.75,
+    "सवा": 1.25,
+    "डेढ़": 1.5,
+    "ढाई": 2.5,
+    "आधा": 0.5,
+    "पाव": 0.25,
+    "पौना": 0.75
   },
   "units": {
     "கிலோ": "kg",
     "கிலோகிராம்": "kg",
+    "இச்சு": "kg",
+    "किलो": "kg",
     "கிராம்": "g",
+    "ग्राम": "g",
     "லிட்டர்": "litre",
+    "लीटर": "litre",
     "மில்லி": "ml",
     "பாக்கெட்": "packet",
+    "पैकेट": "packet",
     "டஜன்": "dozen",
     "மூட்டை": "bag",
     "பீஸ்": "piece",
@@ -159,6 +196,8 @@
     "kg": "kg",
     "kilo": "kg",
     "kilos": "kg",
+    "killo": "kg",
+    "kichu": "kg",
     "kilogram": "kg",
     "kilograms": "kg",
     "g": "g",
@@ -195,56 +234,56 @@
       "tamil": "அரிசி",
       "defaultUnit": "kg",
       "defaultPriceInr": 65,
-      "synonyms": ["பொன்னி அரிசி", "அரிசி", "ponni arisi", "ponni rice", "arisi", "arici", "ponni", "rice", "chawal"]
+      "synonyms": ["பொன்னி அரிசி", "அரிசி", "ponni arisi", "ponni rice", "arisi", "arici", "ponni", "rice", "chawal", "चावल"]
     },
     {
       "canonical": "toor dal",
       "tamil": "பருப்பு",
       "defaultUnit": "kg",
       "defaultPriceInr": 160,
-      "synonyms": ["துவரம் பருப்பு", "பருப்பு", "thuvaram paruppu", "thuvaram", "toor dal", "tur dal", "tur dhal", "paruppu", "parupu", "parppu", "perppu", "dal", "dhal"]
+      "synonyms": ["துவரம் பருப்பு", "பருப்பு", "thuvaram paruppu", "thuvaram", "toor dal", "tur dal", "tur dhal", "paruppu", "parupu", "parppu", "perppu", "dal", "dhal", "दाल"]
     },
     {
       "canonical": "onion",
       "tamil": "வெங்காயம்",
       "defaultUnit": "kg",
       "defaultPriceInr": 45,
-      "synonyms": ["சின்ன வெங்காயம்", "பெரிய வெங்காயம்", "வெங்காயம்", "vengayam", "vengaiyam", "vengaym", "onion", "onions"]
+      "synonyms": ["சின்ன வெங்காயம்", "பெரிய வெங்காயம்", "வெங்காயம்", "vengayam", "vengaiyam", "vengaym", "onion", "onions", "pyaaz", "प्याज"]
     },
     {
       "canonical": "tomato",
       "tamil": "தக்காளி",
       "defaultUnit": "kg",
       "defaultPriceInr": 40,
-      "synonyms": ["தக்காளி", "thakkali", "thakkaali", "thakali", "takali", "tomato", "tomatoes"]
+      "synonyms": ["தக்காளி", "thakkali", "thakkaali", "thakali", "takali", "tomato", "tomatoes", "tamatar", "टमाटर"]
     },
     {
       "canonical": "cooking oil",
       "tamil": "எண்ணெய்",
       "defaultUnit": "litre",
       "defaultPriceInr": 185,
-      "synonyms": ["நல்லெண்ணெய்", "கடலை எண்ணெய்", "எண்ணெய்", "cooking oil", "sunflower oil", "nallennai", "ennai", "enai", "oil", "tel"]
+      "synonyms": ["நல்லெண்ணெய்", "கடலை எண்ணெய்", "எண்ணெய்", "cooking oil", "sunflower oil", "nallennai", "ennai", "enai", "oil", "tel", "तेल"]
     },
     {
       "canonical": "sugar",
       "tamil": "சீனி",
       "defaultUnit": "kg",
       "defaultPriceInr": 48,
-      "synonyms": ["சீனி", "சர்க்கரை", "சக்கரை", "seeni", "sakkarai", "sarkarai", "chakarai", "sugar", "cheeni"]
+      "synonyms": ["சீனி", "சர்க்கரை", "சக்கரை", "seeni", "sakkarai", "sarkarai", "chakarai", "sugar", "cheeni", "चीनी"]
     },
     {
       "canonical": "salt",
       "tamil": "உப்பு",
       "defaultUnit": "packet",
       "defaultPriceInr": 25,
-      "synonyms": ["கல் உப்பு", "உப்பு", "uppu", "salt", "namak"]
+      "synonyms": ["கல் உப்பு", "உப்பு", "uppu", "salt", "namak", "नमक"]
     },
     {
       "canonical": "milk",
       "tamil": "பால்",
       "defaultUnit": "packet",
       "defaultPriceInr": 45,
-      "synonyms": ["ஆவின் பால்", "பால்", "paal", "pal", "milk", "doodh"]
+      "synonyms": ["ஆவின் பால்", "பால்", "paal", "pal", "milk", "doodh", "दूध"]
     },
     {
       "canonical": "maida",

@@ -3,6 +3,7 @@ import {
   BookOpen,
   CheckCircle2,
   Home,
+  Lock,
   MessageCircle,
   Play,
   Receipt,
@@ -10,12 +11,14 @@ import {
   RotateCcw,
   Send,
   Settings,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
-import { api } from './api/client';
+import { ApiHttpError, api, getAuthToken, setAuthToken } from './api/client';
 import { BillTapeVoice } from './components/BillTapeVoice';
 import { ClarificationCard } from './components/ClarificationCard';
-import { ConfirmSheet } from './components/ConfirmSheet';
+import { ConfirmSheet, formatPaiseDisplay } from './components/ConfirmSheet';
 import { KhataTab } from './components/KhataTab';
 import { LiveBillLedger } from './components/LiveBillLedger';
 import { SalesTab } from './components/SalesTab';
@@ -33,25 +36,34 @@ import {
   saveStoredPriceList,
   SETTINGS_STORAGE_KEY,
 } from './data/defaultLexicon';
-import { type SpeechLang, useLiveVoiceConversation } from './hooks/useSpeech';
 import {
   LIVE_UNAVAILABLE_MESSAGE,
   type LivePriceItemSetup,
   type LiveTalkActionPayload,
   useLiveTalk,
 } from './hooks/useLiveTalk';
+import { type SpeechLang, useLiveVoiceConversation } from './hooks/useSpeech';
 import type {
   ApiMeta,
   AudioCapturePayload,
+  CatalogItemRecord,
+  CommitDraftResult,
+  ConfirmationDraftRecord,
   CustomerWithBalance,
+  DashboardSummary,
+  ExecuteResponse,
+  FlowStage,
   LedgerEntryRecord,
   LedgerItem,
   LiveBillRow,
   PaymentMode,
   PendingClarification,
+  PendingOperationRecord,
   PriceListMap,
+  ProposedNewCustomer,
   ResolvedAction,
   TamilShopLexicon,
+  VoiceHealthReport,
   VoiceParsedCancellation,
 } from './types';
 
@@ -63,67 +75,18 @@ declare global {
 
 type TabKey = 'home' | 'sales' | 'khata' | 'settings';
 
+const DEMO_FIXTURE_SENTENCE =
+  'அண்ணா, எனக்கு பத்து kilo சர்க்கரை, அஞ்சு kilo பருப்பு, ரெண்டு kilo தக்காளி';
+
 const DEMO_FOUR_ITEM_SENTENCE =
   'அஞ்சு கிலோ பருப்பு, ஆ... பத்து கிலோ அரிசி, மூணு கிலோ வெங்காயம், ஒன்றரை கிலோ தக்காளி';
 
-function formatInr(amount: number): string {
-  return new Intl.NumberFormat('en-IN', { maximumFractionDigits: 0 }).format(Math.round(amount));
+function draftStorageKey(shopId: string): string {
+  return `kuralkhata.draft.v2:${shopId || 'default'}`;
 }
 
-function getDateKey(iso: string, timezone: string): string {
-  try {
-    return new Intl.DateTimeFormat('en-CA', {
-      timeZone: timezone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(new Date(iso));
-  } catch {
-    return iso.slice(0, 10);
-  }
-}
-
-function applyCancellationsToBillRows(
-  rows: LiveBillRow[],
-  cancellations: VoiceParsedCancellation[],
-  priceList: PriceListMap,
-  lexicon: TamilShopLexicon
-): LiveBillRow[] {
-  if (!cancellations || cancellations.length === 0 || rows.length === 0) return rows;
-  const next = rows.map((r) => ({ ...r }));
-
-  for (const cancel of cancellations) {
-    const targetCanonical = resolvePriceEntry(cancel.canonical_item, priceList, lexicon).canonical.toLowerCase();
-    if (cancel.cancel_all || !cancel.quantity_to_remove) {
-      for (let i = next.length - 1; i >= 0; i--) {
-        const rowCanonical = resolvePriceEntry(next[i].item, priceList, lexicon).canonical.toLowerCase();
-        if (rowCanonical === targetCanonical || next[i].item.toLowerCase() === cancel.canonical_item.toLowerCase()) {
-          next.splice(i, 1);
-        }
-      }
-      continue;
-    }
-
-    let remaining = cancel.quantity_to_remove;
-    for (let i = next.length - 1; i >= 0 && remaining > 0; i--) {
-      const rowCanonical = resolvePriceEntry(next[i].item, priceList, lexicon).canonical.toLowerCase();
-      if (rowCanonical !== targetCanonical && next[i].item.toLowerCase() !== cancel.canonical_item.toLowerCase()) {
-        continue;
-      }
-      if (next[i].qty <= remaining + 1e-6) {
-        remaining -= next[i].qty;
-        next.splice(i, 1);
-      } else {
-        const updatedQty = Math.round((next[i].qty - remaining) * 1000) / 1000;
-        const priced = calculateRowPrice(next[i].item, updatedQty, next[i].unit, priceList, lexicon);
-        next[i].qty = updatedQty;
-        next[i].unitPrice = priced.unitPrice;
-        next[i].lineTotal = priced.lineTotal;
-        remaining = 0;
-      }
-    }
-  }
-  return next;
+function pendingOpStorageKey(shopId: string): string {
+  return `kuralkhata.pendingOp.v2:${shopId || 'default'}`;
 }
 
 function generateKey(): string {
@@ -169,6 +132,153 @@ function isVoiceNo(text: string): boolean {
   return /^(வேண்டாம்|இல்ல|இல்லை|ரத்து|vendam|illa|illai|no|cancel|discard)$/i.test(norm);
 }
 
+function convertToBaseQty(qty: number, unit: string): { baseQty: number; family: string } | null {
+  const u = unit.trim().toLowerCase();
+  if (u === 'kg' || u === 'kilo' || u === 'kilogram') return { baseQty: qty * 1000, family: 'mass' };
+  if (u === 'g' || u === 'gm' || u === 'gram' || u === 'grams') return { baseQty: qty, family: 'mass' };
+  if (u === 'litre' || u === 'liter' || u === 'l') return { baseQty: qty * 1000, family: 'volume' };
+  if (u === 'ml' || u === 'millilitre') return { baseQty: qty, family: 'volume' };
+  return { baseQty: qty, family: u || 'unit' };
+}
+
+function fromBaseQty(baseQty: number, unit: string): number {
+  const u = unit.trim().toLowerCase();
+  if (u === 'kg' || u === 'kilo' || u === 'kilogram' || u === 'litre' || u === 'liter' || u === 'l') {
+    return Math.round((baseQty / 1000) * 1000) / 1000;
+  }
+  return Math.round(baseQty * 1000) / 1000;
+}
+
+function applyCancellationsToBillRows(
+  rows: LiveBillRow[],
+  cancellations: VoiceParsedCancellation[],
+  priceList: PriceListMap,
+  lexicon: TamilShopLexicon
+): LiveBillRow[] {
+  if (!cancellations || cancellations.length === 0 || rows.length === 0) return rows;
+  const next = rows.map((r) => ({ ...r }));
+
+  for (const cancel of cancellations) {
+    const targetCanonical = resolvePriceEntry(cancel.canonical_item, priceList, lexicon).canonical.toLowerCase();
+    if (cancel.cancel_all || !cancel.quantity_to_remove) {
+      for (let i = next.length - 1; i >= 0; i--) {
+        const rowCanonical = resolvePriceEntry(next[i].item, priceList, lexicon).canonical.toLowerCase();
+        if (rowCanonical === targetCanonical || next[i].item.toLowerCase() === cancel.canonical_item.toLowerCase()) {
+          next.splice(i, 1);
+        }
+      }
+      continue;
+    }
+
+    const cancelUnit = cancel.unit || '';
+    let remainingBase: number | null = null;
+    let cancelFamily: string | null = null;
+    if (cancelUnit) {
+      const conv = convertToBaseQty(cancel.quantity_to_remove, cancelUnit);
+      if (conv) {
+        remainingBase = conv.baseQty;
+        cancelFamily = conv.family;
+      }
+    }
+    let remainingRaw = cancel.quantity_to_remove;
+
+    for (let i = next.length - 1; i >= 0; i--) {
+      if (remainingBase !== null && remainingBase <= 1e-6) break;
+      if (remainingBase === null && remainingRaw <= 1e-6) break;
+
+      const rowCanonical = resolvePriceEntry(next[i].item, priceList, lexicon).canonical.toLowerCase();
+      if (rowCanonical !== targetCanonical && next[i].item.toLowerCase() !== cancel.canonical_item.toLowerCase()) {
+        continue;
+      }
+
+      const rowConv = convertToBaseQty(next[i].qty, next[i].unit);
+      if (remainingBase !== null && cancelFamily && rowConv && rowConv.family === cancelFamily) {
+        if (rowConv.baseQty <= remainingBase + 1e-6) {
+          remainingBase -= rowConv.baseQty;
+          next.splice(i, 1);
+        } else {
+          const updatedQty = fromBaseQty(rowConv.baseQty - remainingBase, next[i].unit);
+          const priced = calculateRowPrice(next[i].item, updatedQty, next[i].unit, priceList, lexicon);
+          next[i] = {
+            ...next[i],
+            qty: updatedQty,
+            displayQty: undefined,
+            unitPrice: priced.unitPrice,
+            unitPricePaise: Math.round(priced.unitPrice * 100),
+            lineTotal: priced.lineTotal,
+            lineTotalPaise: Math.round(priced.lineTotal * 100),
+            priceUnknown: priced.priceUnknown,
+            priceReason: priced.priceReason,
+            explicitPrice: false,
+          };
+          remainingBase = 0;
+        }
+      } else if (next[i].qty <= remainingRaw + 1e-6) {
+        remainingRaw -= next[i].qty;
+        next.splice(i, 1);
+      } else {
+        const updatedQty = Math.round((next[i].qty - remainingRaw) * 1000) / 1000;
+        const priced = calculateRowPrice(next[i].item, updatedQty, next[i].unit, priceList, lexicon);
+        next[i] = {
+          ...next[i],
+          qty: updatedQty,
+          displayQty: undefined,
+          unitPrice: priced.unitPrice,
+          unitPricePaise: Math.round(priced.unitPrice * 100),
+          lineTotal: priced.lineTotal,
+          lineTotalPaise: Math.round(priced.lineTotal * 100),
+          priceUnknown: priced.priceUnknown,
+          priceReason: priced.priceReason,
+          explicitPrice: false,
+        };
+        remainingRaw = 0;
+      }
+    }
+  }
+  return next;
+}
+
+function ledgerItemsToQuotePayload(rows: LiveBillRow[]) {
+  return rows.map((r) => ({
+    item: r.item,
+    qty: r.qty,
+    unit: r.unit,
+    ...(typeof r.catalogItemId === 'number' ? { catalog_item_id: r.catalogItemId } : {}),
+    ...(r.explicitPrice && typeof r.lineTotalPaise === 'number' && r.lineTotalPaise > 0
+      ? { explicit_price: true, explicit_price_paise: r.lineTotalPaise }
+      : r.explicitPrice && r.lineTotal > 0
+        ? { explicit_price: true, explicit_price_inr: r.lineTotal }
+        : {}),
+    ...(r.unitAssumed ? { unit_assumed: true } : {}),
+    ...(r.quantityConfirmed ? { quantity_confirmed: true } : {}),
+  }));
+}
+
+function modelDotColor(status: string | undefined): string {
+  if (status === 'ready') return 'bg-[#15803D]';
+  if (status === 'key not set') return 'bg-[#D99B00]';
+  return 'bg-[#B91C1C]';
+}
+
+function flowStageBadge(stage: FlowStage): { label: string; tone: string } {
+  switch (stage) {
+    case 'listening':
+      return { label: 'Listening', tone: 'bg-[#FEF3C7] text-[#92400E] border-[#D99B00]' };
+    case 'processing':
+      return { label: 'Processing', tone: 'bg-[#E0F2FE] text-[#075985] border-[#38BDF8]' };
+    case 'review':
+      return { label: 'Review', tone: 'bg-[#FEF9E7] text-[#92400E] border-[#D99B00]' };
+    case 'saving':
+      return { label: 'Saving', tone: 'bg-[#DBEAFE] text-[#1E40AF] border-[#60A5FA]' };
+    case 'pending_unknown':
+      return { label: 'Pending / Unknown', tone: 'bg-[#FEE2E2] text-[#991B1B] border-[#FCA5A5]' };
+    case 'saved':
+      return { label: 'Saved', tone: 'bg-[#DCFCE7] text-[#166534] border-[#86EFAC]' };
+    default:
+      return { label: 'Ready', tone: 'bg-[#FAF5E6] text-[#574C3F] border-[#C7B797]' };
+  }
+}
+
 export function App() {
   const initialSettings = loadUserSettings();
   const [activeTab, setActiveTab] = useState<TabKey>('home');
@@ -179,15 +289,24 @@ export function App() {
   const [priceList, setPriceList] = useState<PriceListMap>(() =>
     loadStoredPriceList(loadStoredLexicon())
   );
+  const [catalogItems, setCatalogItems] = useState<CatalogItemRecord[]>([]);
 
   const [meta, setMeta] = useState<ApiMeta | null>(null);
+  const [voiceHealth, setVoiceHealth] = useState<VoiceHealthReport | null>(null);
+  const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
   const [customers, setCustomers] = useState<CustomerWithBalance[]>([]);
   const [entries, setEntries] = useState<LedgerEntryRecord[]>([]);
   const [salesFilter, setSalesFilter] = useState<'all' | 'cash' | 'upi'>('all');
+  const [lastParserMode, setLastParserMode] = useState<'gemini' | 'rules' | null>(null);
   const [basicModeNotice, setBasicModeNotice] = useState<string | null>(null);
 
   const [loadingData, setLoadingData] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [authLocked, setAuthLocked] = useState(false);
+  const [shopCodeInput, setShopCodeInput] = useState('');
+  const [passcodeInput, setPasscodeInput] = useState('');
+  const [passcodeError, setPasscodeError] = useState<string | null>(null);
+  const [unlockingAuth, setUnlockingAuth] = useState(false);
   const [inputText, setInputText] = useState('');
   const [parsing, setParsing] = useState(false);
 
@@ -207,48 +326,112 @@ export function App() {
   const [liveBillRows, setLiveBillRows] = useState<LiveBillRow[]>([]);
   const [liveBillPaymentMode, setLiveBillPaymentMode] = useState<PaymentMode>('cash');
   const [liveBillCustomerId, setLiveBillCustomerId] = useState<number | null>(null);
-  const [liveBillNewCustomerName, setLiveBillNewCustomerName] = useState<string | null>(null);
+  const [proposedCustomer, setProposedCustomer] = useState<ProposedNewCustomer | null>(null);
+  const [liveBillTotalOverride, setLiveBillTotalOverride] = useState<number | null>(null);
   const [savingBill, setSavingBill] = useState(false);
 
-  // Clarification & Confirmation states
+  // Clarification & Server-Backed Confirmation Draft states
   const [pendingClarification, setPendingClarification] = useState<PendingClarification | null>(
     null
   );
+  const [activeDraft, setActiveDraft] = useState<ConfirmationDraftRecord | null>(null);
   const [confirmActions, setConfirmActions] = useState<ResolvedAction[]>([]);
+  const [confirmActionResults, setConfirmActionResults] = useState<
+    ExecuteResponse['results'] | null
+  >(null);
   const [submittingConfirm, setSubmittingConfirm] = useState(false);
+  const [commitStatus, setCommitStatus] = useState<'review' | 'saving' | 'pending_unknown' | 'saved'>(
+    'review'
+  );
   const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [recoveredPendingOp, setRecoveredPendingOp] = useState<PendingOperationRecord | null>(null);
 
-  // Refs synced to latest state for real-time Live Talk callbacks
+  // Refs
+  const preClarificationRowsRef = useRef<LiveBillRow[]>([]);
+  const submitLockRef = useRef<boolean>(false);
+  const quoteSeqRef = useRef<number>(0);
+  const restoredShopIdRef = useRef<string | null>(null);
+
   const customersRef = useRef(customers);
   const lexiconRef = useRef(lexicon);
   const priceListRef = useRef(priceList);
+  const catalogItemsRef = useRef(catalogItems);
   const liveBillRowsRef = useRef(liveBillRows);
   const liveBillPaymentModeRef = useRef(liveBillPaymentMode);
   const liveBillCustomerIdRef = useRef(liveBillCustomerId);
-  const liveBillNewCustomerNameRef = useRef(liveBillNewCustomerName);
+  const proposedCustomerRef = useRef(proposedCustomer);
+  const liveBillTotalOverrideRef = useRef(liveBillTotalOverride);
+  const activeDraftRef = useRef(activeDraft);
   const confirmActionsRef = useRef(confirmActions);
+  const metaRef = useRef(meta);
 
   customersRef.current = customers;
   lexiconRef.current = lexicon;
   priceListRef.current = priceList;
+  catalogItemsRef.current = catalogItems;
   liveBillRowsRef.current = liveBillRows;
   liveBillPaymentModeRef.current = liveBillPaymentMode;
   liveBillCustomerIdRef.current = liveBillCustomerId;
-  liveBillNewCustomerNameRef.current = liveBillNewCustomerName;
+  proposedCustomerRef.current = proposedCustomer;
+  liveBillTotalOverrideRef.current = liveBillTotalOverride;
+  activeDraftRef.current = activeDraft;
   confirmActionsRef.current = confirmActions;
+  metaRef.current = meta;
 
-  // Saved green toast
+  // Saved green toast strictly bound to committed entryId (ONLY shown after server commit)
   const [savedToast, setSavedToast] = useState<{
     detail: string;
     canUndo: boolean;
+    entryId: number | null;
   } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const [resettingDemo, setResettingDemo] = useState(false);
 
+  const currentShopId = meta?.shop_id || 'sri-murugan-maligai';
+
   const isDemoMode =
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('demo') === '1';
+
+  const clearPendingOpStorage = useCallback((shopId: string) => {
+    try {
+      window.localStorage.removeItem(pendingOpStorageKey(shopId));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const clearDraftStorage = useCallback((shopId: string) => {
+    try {
+      window.localStorage.removeItem(draftStorageKey(shopId));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const invalidateDraftConfirmation = useCallback(() => {
+    const existing = activeDraftRef.current;
+    if (existing && existing.status === 'open') {
+      void api.cancelDraft(existing.id).catch(() => {});
+    }
+    setActiveDraft(null);
+    setConfirmActions([]);
+    setConfirmError(null);
+    setConfirmActionResults(null);
+    setCommitStatus('review');
+  }, []);
+
+  const resetLiveBillDraft = useCallback(() => {
+    preClarificationRowsRef.current = [];
+    setLiveBillRows([]);
+    setLiveBillPaymentMode('cash');
+    setLiveBillCustomerId(null);
+    setProposedCustomer(null);
+    setLiveBillTotalOverride(null);
+    clearDraftStorage(metaRef.current?.shop_id || 'sri-murugan-maligai');
+    invalidateDraftConfirmation();
+  }, [clearDraftStorage, invalidateDraftConfirmation]);
 
   const showAssistantReply = useCallback(
     (
@@ -270,43 +453,319 @@ export function App() {
     []
   );
 
-  const showSavedToast = useCallback((detail: string, canUndo = true) => {
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
+  const showSavedToast = useCallback(
+    (detail: string, canUndo = true, entryId: number | null = null) => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      setSavedToast({ detail, canUndo: canUndo && entryId !== null, entryId });
+      toastTimerRef.current = window.setTimeout(() => {
+        setSavedToast(null);
+      }, 6000);
+    },
+    []
+  );
+
+  const mergeCatalogIntoState = useCallback((items: CatalogItemRecord[]) => {
+    if (!Array.isArray(items)) return;
+    setCatalogItems(items);
+    if (items.length === 0) return;
+
+    // Authoritative server catalog drives the in-memory price lookup (no stale ₹50 fallback)
+    const nextPriceMap: PriceListMap = {};
+    for (const cat of items) {
+      const key = cat.name_en.toLowerCase();
+      const paise =
+        typeof cat.default_price_paise === 'number' && cat.default_price_paise > 0
+          ? cat.default_price_paise
+          : typeof cat.default_price_inr === 'number' && cat.default_price_inr > 0
+            ? Math.round(cat.default_price_inr * 100)
+            : 0;
+      nextPriceMap[key] = {
+        unitPrice: paise > 0 ? paise / 100 : 0,
+        unitPricePaise: paise,
+        unit: cat.unit || 'unit',
+        tamil: cat.name_ta || cat.name_en,
+        catalogItemId: cat.id,
+      };
     }
-    setSavedToast({ detail, canUndo });
-    toastTimerRef.current = window.setTimeout(() => {
-      setSavedToast(null);
-    }, 5000);
+    setPriceList(nextPriceMap);
+
+    setLexicon((prev) => {
+      const nextItems = prev.items.map((it) => ({ ...it, synonyms: [...it.synonyms] }));
+      const byCanon = new Map(nextItems.map((it) => [it.canonical.toLowerCase(), it]));
+      let changed = false;
+
+      for (const cat of items) {
+        const key = cat.name_en.toLowerCase();
+        const aliasStrings = cat.aliases.map((a) => a.alias.trim()).filter(Boolean);
+        const existing = byCanon.get(key);
+        if (existing) {
+          const seen = new Set(existing.synonyms.map((s) => s.toLowerCase()));
+          for (const al of aliasStrings) {
+            if (!seen.has(al.toLowerCase())) {
+              existing.synonyms.push(al);
+              seen.add(al.toLowerCase());
+              changed = true;
+            }
+          }
+          if (typeof cat.default_price_inr === 'number' && cat.default_price_inr > 0) {
+            existing.defaultPriceInr = cat.default_price_inr;
+            changed = true;
+          }
+        } else {
+          const added = {
+            canonical: cat.name_en,
+            tamil: cat.name_ta || cat.name_en,
+            defaultUnit: cat.unit || 'unit',
+            defaultPriceInr: cat.default_price_inr ?? 0,
+            synonyms: Array.from(new Set(aliasStrings)),
+          };
+          nextItems.push(added);
+          byCanon.set(key, added);
+          changed = true;
+        }
+      }
+      return changed ? { ...prev, items: nextItems } : prev;
+    });
+  }, []);
+
+  const refreshVoiceHealth = useCallback(async (forceRefresh = false) => {
+    try {
+      const report = await api.getVoiceHealth(forceRefresh);
+      setVoiceHealth(report);
+    } catch {
+      // Keep last known voice health
+    }
+  }, []);
+
+  // Re-quote live bill rows against the authoritative server pricing engine (integer paise + BigInt round-half-up)
+  const requoteBillRows = useCallback(async (rows: LiveBillRow[]) => {
+    if (rows.length === 0) return;
+    const seq = ++quoteSeqRef.current;
+    try {
+      const quote = await api.quoteDraft(ledgerItemsToQuotePayload(rows));
+      if (seq !== quoteSeqRef.current) return;
+      setLiveBillRows((current) => {
+        if (current.length !== rows.length) return current;
+        return current.map((row, idx) => {
+          const q = quote.items[idx];
+          if (!q) return row;
+          const amountPaise =
+            typeof q.amount_paise === 'number'
+              ? q.amount_paise
+              : typeof q.amount_inr === 'number'
+                ? Math.round(q.amount_inr * 100)
+                : 0;
+          const unitPricePaise =
+            typeof q.unit_price_paise === 'number' ? q.unit_price_paise : row.unitPricePaise ?? 0;
+          return {
+            ...row,
+            item: q.item || row.item,
+            qty: q.qty,
+            unit: q.unit,
+            displayQty: q.display_qty || row.displayQty,
+            catalogItemId: q.catalog_item_id ?? row.catalogItemId,
+            unitPricePaise,
+            unitPrice: unitPricePaise / 100,
+            lineTotalPaise: q.price_unknown ? 0 : amountPaise,
+            lineTotal: q.price_unknown ? 0 : amountPaise / 100,
+            priceUnknown: Boolean(q.price_unknown),
+            priceReason: q.price_reason,
+            unitAssumed: Boolean(q.unit_assumed),
+            needsQuantityCheck: Boolean(q.needs_quantity_check),
+            quantityConfirmed: Boolean(q.quantity_confirmed),
+            sanityWarning: q.sanity_warning,
+          };
+        });
+      });
+    } catch {
+      // Keep current rows if offline; commit will always validate server-side
+    }
   }, []);
 
   const loadAll = useCallback(async () => {
     try {
       setLoadError(null);
-      const [metaData, custData, entryData] = await Promise.all([
-        api.getMeta(),
+      const metaData = await api.getMeta();
+      setMeta(metaData);
+
+      if (metaData.auth_required && !getAuthToken()) {
+        try {
+          const sess = await api.getSession();
+          if (!sess.authenticated) {
+            setAuthLocked(true);
+            return;
+          }
+        } catch (err) {
+          if (err instanceof ApiHttpError && err.status === 401) {
+            setAuthLocked(true);
+            return;
+          }
+          throw err;
+        }
+      }
+
+      const [dashData, custData, entryData, catalogData, healthData] = await Promise.all([
+        api.getDashboard(),
         api.getCustomers(),
         api.getEntries(undefined, 200),
+        api.getCatalog().catch(() => null),
+        api.getVoiceHealth(false).catch(() => null),
       ]);
-      setMeta(metaData);
+      setAuthLocked(false);
+      setDashboard(dashData);
       setCustomers(custData.customers);
       setEntries(entryData.entries);
+      if (catalogData?.items) {
+        mergeCatalogIntoState(catalogData.items);
+      }
+      if (healthData) {
+        setVoiceHealth(healthData);
+      }
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Unable to connect to shop ledger');
+      if (err instanceof ApiHttpError && err.status === 401) {
+        setAuthToken(null);
+        setAuthLocked(true);
+        setLoadError(null);
+      } else {
+        setDashboard(null);
+        setLoadError(err instanceof Error ? err.message : 'Unable to connect to shop ledger');
+      }
     } finally {
       setLoadingData(false);
     }
-  }, []);
+  }, [mergeCatalogIntoState]);
+
+  // Restore shop-scoped unsent draft & reconcile any pending operation_id across page reloads
+  useEffect(() => {
+    if (authLocked || !meta?.shop_id) return;
+    if (restoredShopIdRef.current === meta.shop_id) return;
+    restoredShopIdRef.current = meta.shop_id;
+    const shopId = meta.shop_id;
+
+    // 1. Check for a pending operation whose response was dropped before reload
+    try {
+      const rawPending = window.localStorage.getItem(pendingOpStorageKey(shopId));
+      if (rawPending) {
+        const pending = JSON.parse(rawPending) as PendingOperationRecord;
+        if (pending && pending.operation_id) {
+          void api
+            .getOperationStatus(pending.operation_id)
+            .then((status) => {
+              if (status.found && status.result) {
+                clearPendingOpStorage(shopId);
+                clearDraftStorage(shopId);
+                setRecoveredPendingOp(null);
+                showSavedToast(
+                  status.result.message_ta || pending.summary_ta || 'Saved',
+                  typeof status.result.entry?.id === 'number',
+                  status.result.entry?.id ?? null
+                );
+                void loadAll();
+              } else {
+                setRecoveredPendingOp(pending);
+              }
+            })
+            .catch(() => {
+              setRecoveredPendingOp(pending);
+            });
+        }
+      }
+    } catch {
+      // ignore corrupted storage
+    }
+
+    // 2. Restore unsent live bill draft if cart is currently empty
+    try {
+      const rawDraft = window.localStorage.getItem(draftStorageKey(shopId));
+      if (rawDraft && liveBillRowsRef.current.length === 0) {
+        const saved = JSON.parse(rawDraft) as {
+          rows?: LiveBillRow[];
+          paymentMode?: PaymentMode;
+          customerId?: number | null;
+          proposedCustomer?: ProposedNewCustomer | null;
+        };
+        if (Array.isArray(saved.rows) && saved.rows.length > 0) {
+          setLiveBillRows(saved.rows);
+          if (saved.paymentMode === 'cash' || saved.paymentMode === 'upi' || saved.paymentMode === 'credit') {
+            setLiveBillPaymentMode(saved.paymentMode);
+          }
+          setLiveBillCustomerId(typeof saved.customerId === 'number' ? saved.customerId : null);
+          setProposedCustomer(saved.proposedCustomer ?? null);
+          void requoteBillRows(saved.rows);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, [authLocked, clearDraftStorage, clearPendingOpStorage, loadAll, meta?.shop_id, requoteBillRows, showSavedToast]);
+
+  // Persist unsent live bill draft per shop
+  useEffect(() => {
+    if (authLocked || !meta?.shop_id) return;
+    const key = draftStorageKey(meta.shop_id);
+    try {
+      if (liveBillRows.length === 0 && !proposedCustomer) {
+        window.localStorage.removeItem(key);
+      } else {
+        window.localStorage.setItem(
+          key,
+          JSON.stringify({
+            rows: liveBillRows,
+            paymentMode: liveBillPaymentMode,
+            customerId: liveBillCustomerId,
+            proposedCustomer,
+          })
+        );
+      }
+    } catch {
+      // ignore quota errors
+    }
+  }, [authLocked, liveBillCustomerId, liveBillPaymentMode, liveBillRows, meta?.shop_id, proposedCustomer]);
+
+  const handlePasscodeUnlock = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!passcodeInput.trim()) return;
+    setUnlockingAuth(true);
+    setPasscodeError(null);
+    try {
+      await api.loginShop(shopCodeInput.trim(), passcodeInput.trim());
+      setPasscodeInput('');
+      setAuthLocked(false);
+      restoredShopIdRef.current = null;
+      await loadAll();
+    } catch (err) {
+      setPasscodeError(err instanceof Error ? err.message : 'Invalid shop code or PIN');
+    } finally {
+      setUnlockingAuth(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    const shopId = metaRef.current?.shop_id || 'sri-murugan-maligai';
+    clearDraftStorage(shopId);
+    clearPendingOpStorage(shopId);
+    resetLiveBillDraft();
+    setRecoveredPendingOp(null);
+    setPendingClarification(null);
+    restoredShopIdRef.current = null;
+    try {
+      await api.logoutShop();
+    } catch {
+      // ignore
+    }
+    setActiveTab('home');
+    await loadAll();
+  };
 
   useEffect(() => {
     void loadAll();
-    // Sync default lexicon from server if user hasn't customized local storage yet
     if (!window.localStorage.getItem('kuralkhata.lexicon.v1')) {
       api
         .getLexicon()
         .then((serverLex) => {
           setLexicon(serverLex);
-          setPriceList((prev) => ({ ...buildDefaultPriceList(serverLex), ...prev }));
         })
         .catch(() => {
           // Safe fallback to bundled DEFAULT_LEXICON
@@ -338,26 +797,113 @@ export function App() {
     saveStoredLexicon(next);
   };
 
-  // Convert parsed LedgerItem[] into LiveBillRow[] strictly using editable price list (unitPrice * qty)
+  // Convert parsed/server-priced LedgerItem[] into LiveBillRow[] (preserving exact paise & flags)
   const buildBillRowsFromItems = useCallback(
     (items: LedgerItem[]): LiveBillRow[] => {
       const validItems = items.filter((it) => it.item && it.item !== 'groceries');
       if (validItems.length === 0) return [];
 
       return validItems.map((it) => {
-        const priced = calculateRowPrice(it.item, it.qty, it.unit, priceList, lexicon);
+        const canonical = resolvePriceEntry(it.item, priceListRef.current, lexiconRef.current).canonical;
+        const tamilLabel = getTamilItemLabel(it.item, lexiconRef.current, priceListRef.current);
+
+        if (it.explicit_price && (typeof it.amount_paise === 'number' || typeof it.amount_inr === 'number')) {
+          const lineTotalPaise =
+            typeof it.amount_paise === 'number' && it.amount_paise > 0
+              ? it.amount_paise
+              : Math.round((it.amount_inr ?? 0) * 100);
+          const unitPricePaise = Math.round(lineTotalPaise / Math.max(0.001, it.qty));
+          return {
+            id: generateKey(),
+            item: canonical,
+            tamilLabel,
+            qty: it.qty,
+            unit: it.unit,
+            displayQty: it.display_qty,
+            catalogItemId: it.catalog_item_id,
+            unitPricePaise,
+            unitPrice: unitPricePaise / 100,
+            lineTotalPaise,
+            lineTotal: lineTotalPaise / 100,
+            explicitPrice: true,
+            priceUnknown: lineTotalPaise <= 0,
+            unitAssumed: Boolean(it.unit_assumed),
+            needsQuantityCheck: Boolean(it.needs_quantity_check),
+            quantityConfirmed: Boolean(it.quantity_confirmed),
+            sanityWarning: it.sanity_warning,
+          };
+        }
+
+        if (it.price_unknown) {
+          return {
+            id: generateKey(),
+            item: canonical,
+            tamilLabel,
+            qty: it.qty,
+            unit: it.unit,
+            displayQty: it.display_qty,
+            catalogItemId: it.catalog_item_id,
+            unitPrice: 0,
+            unitPricePaise: 0,
+            lineTotal: 0,
+            lineTotalPaise: 0,
+            priceUnknown: true,
+            priceReason: it.price_reason || 'unknown_item',
+            unitAssumed: Boolean(it.unit_assumed),
+            needsQuantityCheck: Boolean(it.needs_quantity_check),
+            quantityConfirmed: Boolean(it.quantity_confirmed),
+            sanityWarning: it.sanity_warning,
+          };
+        }
+
+        if (typeof it.amount_paise === 'number' && it.amount_paise > 0) {
+          const unitPricePaise =
+            typeof it.unit_price_paise === 'number' && it.unit_price_paise > 0
+              ? it.unit_price_paise
+              : Math.round(it.amount_paise / Math.max(0.001, it.qty));
+          return {
+            id: generateKey(),
+            item: canonical,
+            tamilLabel,
+            qty: it.qty,
+            unit: it.unit,
+            displayQty: it.display_qty,
+            catalogItemId: it.catalog_item_id,
+            unitPricePaise,
+            unitPrice: unitPricePaise / 100,
+            lineTotalPaise: it.amount_paise,
+            lineTotal: it.amount_paise / 100,
+            priceUnknown: false,
+            unitAssumed: Boolean(it.unit_assumed),
+            needsQuantityCheck: Boolean(it.needs_quantity_check),
+            quantityConfirmed: Boolean(it.quantity_confirmed),
+            sanityWarning: it.sanity_warning,
+          };
+        }
+
+        const priced = calculateRowPrice(it.item, it.qty, it.unit, priceListRef.current, lexiconRef.current);
         return {
           id: generateKey(),
-          item: resolvePriceEntry(it.item, priceList, lexicon).canonical,
-          tamilLabel: getTamilItemLabel(it.item, lexicon, priceList),
+          item: canonical,
+          tamilLabel,
           qty: it.qty,
           unit: it.unit,
+          displayQty: it.display_qty,
+          catalogItemId: it.catalog_item_id,
           unitPrice: priced.unitPrice,
+          unitPricePaise: Math.round(priced.unitPrice * 100),
           lineTotal: priced.lineTotal,
+          lineTotalPaise: Math.round(priced.lineTotal * 100),
+          priceUnknown: priced.priceUnknown,
+          priceReason: priced.priceReason,
+          unitAssumed: Boolean(it.unit_assumed),
+          needsQuantityCheck: Boolean(it.needs_quantity_check),
+          quantityConfirmed: Boolean(it.quantity_confirmed),
+          sanityWarning: it.sanity_warning,
         };
       });
     },
-    [lexicon, priceList]
+    []
   );
 
   // Voice hook ref wrapper so callbacks always see latest state
@@ -375,7 +921,6 @@ export function App() {
 
   const liveTalkActiveRef = useRef(false);
   const handleLiveActionRef = useRef<(payload: LiveTalkActionPayload) => void>(() => {});
-  const executeConfirmedRef = useRef<(actionsToSave: ResolvedAction[]) => Promise<void>>(async () => {});
 
   const handleLiveUnavailable = useCallback((message: string) => {
     setLiveTalkEnabled(false);
@@ -384,6 +929,7 @@ export function App() {
 
   const liveTalk = useLiveTalk({
     lang,
+    voiceEnabled,
     onAction: (payload) => handleLiveActionRef.current(payload),
     onUnavailable: handleLiveUnavailable,
   });
@@ -392,9 +938,9 @@ export function App() {
 
   useEffect(() => {
     if (liveTalk.conversationActive) {
-      liveTalk.sendUiState(confirmActions.length > 0);
+      liveTalk.sendUiState(Boolean(activeDraft) || confirmActions.length > 0);
     }
-  }, [confirmActions.length, liveTalk]);
+  }, [activeDraft, confirmActions.length, liveTalk]);
 
   const deliverShortReply = useCallback(
     async (ta: string, en: string, whatsappUrl?: string | null, autoDismissMs?: number) => {
@@ -406,229 +952,431 @@ export function App() {
     [showAssistantReply, voice]
   );
 
-  const buildBillConfirmAction = useCallback(
-    (
-      rowsToSave: LiveBillRow[],
-      mode: PaymentMode,
-      customerId: number | null,
-      newCustName: string | null
-    ): ResolvedAction | null => {
-      if (rowsToSave.length === 0) return null;
-      const totalAmount = rowsToSave.reduce((sum, r) => sum + r.lineTotal, 0);
-      const ledgerItems: LedgerItem[] = rowsToSave.map((r) => ({
-        item: r.item,
-        qty: r.qty,
-        unit: r.unit,
-        amount_inr: r.lineTotal,
-      }));
-      const customer = customerId ? customersRef.current.find((c) => c.id === customerId) : null;
-
-      if (mode === 'credit' && customer) {
-        return {
-          action_index: 0,
-          intent: 'khata_credit',
-          idempotency_key: generateKey(),
-          customer_id: customer.id,
-          customer_name: customer.name,
-          customer_name_ta: customer.name_ta,
-          customer_area: customer.area,
-          items: ledgerItems,
-          amount_inr: totalAmount,
-          payment_mode: 'credit',
-          confidence: 1,
-          low_confidence: false,
-          requires_confirmation: true,
-          summary_en: `${customer.name} Rs ${formatInr(totalAmount)} credit`,
-          summary_ta: `${customer.name_ta} ₹${formatInr(totalAmount)} கடன்`,
-        };
-      }
-
-      if (mode === 'credit' && newCustName) {
-        return {
-          action_index: 0,
-          intent: 'khata_credit',
-          idempotency_key: generateKey(),
-          customer_id: null,
-          customer_name: newCustName,
-          customer_name_ta: newCustName,
-          customer_area: 'Local',
-          is_new_customer: true,
-          items: ledgerItems,
-          amount_inr: totalAmount,
-          payment_mode: 'credit',
-          confidence: 1,
-          low_confidence: false,
-          requires_confirmation: true,
-          summary_en: `New customer ${newCustName} Rs ${formatInr(totalAmount)} credit`,
-          summary_ta: `புதிய வாடிக்கையாளர் ${newCustName} ₹${formatInr(totalAmount)} கடன்`,
-        };
-      }
-
-      return {
-        action_index: 0,
-        intent: 'general_sale',
-        idempotency_key: generateKey(),
-        items: ledgerItems,
-        amount_inr: totalAmount,
-        payment_mode: mode === 'upi' ? 'upi' : 'cash',
-        confidence: 1,
-        low_confidence: false,
-        requires_confirmation: true,
-        summary_en: `Bill Rs ${formatInr(totalAmount)} (${mode.toUpperCase()})`,
-        summary_ta: `பில் ₹${formatInr(totalAmount)}`,
-      };
-    },
-    []
-  );
-
-  const saveLiveBill = useCallback(
+  // Create an immutable, versioned server confirmation draft for any bill
+  const openConfirmForLiveBill = useCallback(
     async (
-      rowsToSave: LiveBillRow[] = liveBillRows,
-      mode: PaymentMode = liveBillPaymentMode,
-      customerId: number | null = liveBillCustomerId,
-      newCustName: string | null = liveBillNewCustomerName
-    ) => {
-      if (rowsToSave.length === 0) return;
-
-      if (mode === 'credit' && !customerId && !newCustName) {
-        await deliverShortReply('எந்த வாடிக்கையாளர் கணக்கு?', 'Which customer for credit?');
-        return;
+      rowsToSave: LiveBillRow[] = liveBillRowsRef.current,
+      mode: PaymentMode = liveBillPaymentModeRef.current,
+      customerId: number | null = liveBillCustomerIdRef.current,
+      newCust: ProposedNewCustomer | null = proposedCustomerRef.current,
+      totalOverride: number | null = liveBillTotalOverrideRef.current
+    ): Promise<boolean> => {
+      if (rowsToSave.length === 0) return false;
+      if (metaRef.current?.writes_blocked) {
+        await deliverShortReply(
+          'தரவுத்தளம் இல்லை. சேமிக்க முடியாது.',
+          'Database unavailable — writes are disabled.'
+        );
+        return false;
       }
-
-      const action = buildBillConfirmAction(rowsToSave, mode, customerId, newCustName);
-      if (!action) return;
-      const totalAmount = action.amount_inr || 0;
-      const customer = customerId ? customers.find((c) => c.id === customerId) : null;
+      if (pendingClarification) {
+        await deliverShortReply(
+          'முதலில் கேள்விக்கு பதிலளிக்கவும்.',
+          'Please resolve the open question first.'
+        );
+        return false;
+      }
+      if (rowsToSave.some((r) => r.priceUnknown || ((r.lineTotalPaise ?? Math.round(r.lineTotal * 100)) <= 0))) {
+        await deliverShortReply(
+          'விலை தெரியாத பொருளுக்கு விலை உள்ளிடவும்.',
+          'Enter price for highlighted items before saving.'
+        );
+        return false;
+      }
+      if (rowsToSave.some((r) => r.needsQuantityCheck && !r.quantityConfirmed)) {
+        await deliverShortReply(
+          'பெரிய அளவை முதலில் உறுதிப்படுத்தவும்.',
+          'Please confirm the unusual quantity first.'
+        );
+        return false;
+      }
+      if (mode === 'credit' && !customerId && !newCust?.name_en?.trim()) {
+        await deliverShortReply('எந்த வாடிக்கையாளர் கணக்கு?', 'Which customer for credit?');
+        return false;
+      }
 
       setSavingBill(true);
+      setConfirmError(null);
+      setConfirmActionResults(null);
       try {
-        const res = await api.executeActions([action]);
-        if (!res.ok) {
-          const errMsg = res.results.find((r) => !r.ok)?.error || 'Save failed';
-          await deliverShortReply('சேமிக்க முடியவில்லை.', errMsg);
-          return;
-        }
-        setLiveBillRows([]);
-        setLiveBillCustomerId(null);
-        setLiveBillNewCustomerName(null);
-        setPendingClarification(null);
-        voice.setTapeWords([]);
-        liveTalk.setTapeWords([]);
-
-        const customerDisplay = customer
-          ? `${customer.name_ta} (${customer.name})`
-          : newCustName;
-        const detail = customerDisplay
-          ? `${customerDisplay} · ₹${formatInr(totalAmount)}`
-          : `₹${formatInr(totalAmount)} · ${mode === 'upi' ? 'UPI' : 'ரொக்கம்'}`;
-        showSavedToast(detail, true);
-        await loadAll();
-
-        const shortTa = customer
-          ? `${customer.name_ta} கணக்கில் ₹${formatInr(totalAmount)} சேமிக்கப்பட்டது.`
-          : newCustName
-            ? `${newCustName} கணக்கில் ₹${formatInr(totalAmount)} சேமிக்கப்பட்டது.`
-            : `₹${formatInr(totalAmount)} பில் சேமிக்கப்பட்டது.`;
-        const shortEn = customer
-          ? `Saved Rs ${formatInr(totalAmount)} to ${customer.name}.`
-          : newCustName
-            ? `Saved Rs ${formatInr(totalAmount)} to ${newCustName}.`
-            : `Saved Rs ${formatInr(totalAmount)} bill.`;
-        await deliverShortReply(shortTa, shortEn);
+        const res = await api.createDraft({
+          intent: mode === 'credit' ? 'khata_credit' : 'general_sale',
+          items: ledgerItemsToQuotePayload(rowsToSave),
+          payment_mode: mode,
+          customer_id: mode === 'credit' ? customerId : null,
+          proposed_customer: mode === 'credit' && !customerId ? newCust : null,
+          ...(typeof totalOverride === 'number' && totalOverride > 0
+            ? { amount_paise: Math.round(totalOverride * 100) }
+            : {}),
+        });
+        setActiveDraft(res.draft);
+        setConfirmActions([]);
+        setCommitStatus('review');
+        return true;
       } catch (err) {
-        await deliverShortReply(
-          'சேமிக்க முடியவில்லை.',
-          err instanceof Error ? err.message : 'Save failed'
-        );
+        const msg = err instanceof Error ? err.message : 'Unable to prepare confirmation draft';
+        await deliverShortReply('சரிபார்க்க முடியவில்லை.', msg);
+        return false;
       } finally {
         setSavingBill(false);
       }
     },
-    [
-      buildBillConfirmAction,
-      customers,
-      deliverShortReply,
-      liveBillCustomerId,
-      liveBillNewCustomerName,
-      liveBillPaymentMode,
-      liveBillRows,
-      loadAll,
-      showSavedToast,
-      voice,
-    ]
+    [deliverShortReply, pendingClarification]
   );
 
-  const executeConfirmedActions = useCallback(
-    async (actionsToSave: ResolvedAction[]) => {
-      if (actionsToSave.length === 0) return;
-      setSubmittingConfirm(true);
+  // Helper to open a server confirmation draft for non-bill intents (repayment, add_customer, reversal)
+  const openServerDraftForAction = useCallback(
+    async (action: ResolvedAction): Promise<boolean> => {
+      if (metaRef.current?.writes_blocked) {
+        await deliverShortReply(
+          'தரவுத்தளம் இல்லை. சேமிக்க முடியாது.',
+          'Database unavailable — writes are disabled.'
+        );
+        return false;
+      }
+
+      const mappedIntent: ConfirmationDraftRecord['intent'] | null =
+        action.intent === 'undo'
+          ? 'reversal'
+          : action.intent === 'general_sale' ||
+              action.intent === 'khata_credit' ||
+              action.intent === 'khata_repayment' ||
+              action.intent === 'add_customer'
+            ? action.intent
+            : null;
+
+      if (!mappedIntent) return false;
+
+      setSavingBill(true);
       setConfirmError(null);
+      setConfirmActionResults(null);
       try {
-        const res = await api.executeActions(actionsToSave);
-        if (!res.ok) {
-          const failedMsg =
-            res.results.find((r) => !r.ok)?.error || res.message_en || 'Save failed';
-          setConfirmError(failedMsg);
-          return;
-        }
-        const wasUndo = actionsToSave.every((a) => a.intent === 'undo');
-        const firstAction = actionsToSave[0];
-        const totalAmt = actionsToSave.reduce((sum, a) => sum + (a.amount_inr || 0), 0);
-        const detail = wasUndo
-          ? 'கடைசி பதிவு ரத்து செய்யப்பட்டது'
-          : firstAction.intent === 'add_customer'
-            ? `புதிய வாடிக்கையாளர்: ${firstAction.customer_name || ''}`
-            : firstAction.customer_name_ta
-              ? `${firstAction.customer_name_ta} · ₹${formatInr(totalAmt)}`
-              : `₹${formatInr(totalAmt)}`;
+        const proposed: ProposedNewCustomer | null = action.proposed_customer
+          ? action.proposed_customer
+          : action.is_new_customer && action.customer_name
+            ? {
+                name_en: action.customer_name,
+                name_ta: action.customer_name_ta || action.customer_name,
+                area: action.customer_area || 'Local',
+                is_new: true,
+              }
+            : null;
 
+        const amountPaise =
+          typeof action.bill_total_paise === 'number' && action.bill_total_paise > 0
+            ? action.bill_total_paise
+            : typeof action.amount_paise === 'number' && action.amount_paise > 0
+              ? action.amount_paise
+              : typeof action.bill_total_inr === 'number' && action.bill_total_inr > 0
+                ? Math.round(action.bill_total_inr * 100)
+                : typeof action.amount_inr === 'number' && action.amount_inr > 0
+                  ? Math.round(action.amount_inr * 100)
+                  : undefined;
+
+        const res = await api.createDraft({
+          intent: mappedIntent,
+          items: action.items.map((it) => ({
+            item: it.item,
+            qty: it.qty,
+            unit: it.unit,
+            catalog_item_id: it.catalog_item_id,
+            explicit_price: it.explicit_price,
+            explicit_price_paise: it.explicit_price ? it.amount_paise : undefined,
+            explicit_price_inr: it.explicit_price ? it.amount_inr : undefined,
+            unit_assumed: it.unit_assumed,
+            quantity_confirmed: it.quantity_confirmed,
+          })),
+          payment_mode: action.payment_mode ?? null,
+          customer_id: action.customer_id ?? null,
+          proposed_customer: proposed,
+          amount_paise: amountPaise,
+          target_entry_id: action.target_entry_id ?? null,
+        });
+        setActiveDraft(res.draft);
         setConfirmActions([]);
-        setConfirmError(null);
-        setPendingClarification(null);
-        setLiveBillRows([]);
-        setLiveBillCustomerId(null);
-        setLiveBillNewCustomerName(null);
-        voice.setTapeWords([]);
-        liveTalk.setTapeWords([]);
-        showSavedToast(detail, !wasUndo && firstAction.intent !== 'add_customer');
-        await loadAll();
-
-        const shortTa = wasUndo
-          ? 'கடைசி பதிவு ரத்து செய்யப்பட்டது.'
-          : firstAction.intent === 'add_customer'
-            ? `புதிய வாடிக்கையாளர் ${firstAction.customer_name || ''} சேர்க்கப்பட்டார்.`
-            : firstAction.customer_name_ta
-              ? `${firstAction.customer_name_ta} ₹${formatInr(totalAmt)} சேமிக்கப்பட்டது.`
-              : `₹${formatInr(totalAmt)} சேமிக்கப்பட்டது.`;
-        await deliverShortReply(shortTa, res.message_en);
+        setCommitStatus('review');
+        return true;
       } catch (err) {
-        setConfirmError(err instanceof Error ? err.message : 'Network error');
+        const msg = err instanceof Error ? err.message : 'Unable to prepare confirmation';
+        await deliverShortReply('சரிபார்க்க முடியவில்லை.', msg);
+        return false;
       } finally {
-        setSubmittingConfirm(false);
+        setSavingBill(false);
       }
     },
-    [deliverShortReply, liveTalk, loadAll, showSavedToast, voice]
+    [deliverShortReply]
   );
 
-  executeConfirmedRef.current = executeConfirmedActions;
+  // Handle post-commit success (ONLY called after authoritative server commit confirmation)
+  const finalizeCommittedDraft = useCallback(
+    async (result: CommitDraftResult, draft: ConfirmationDraftRecord) => {
+      const shopId = metaRef.current?.shop_id || 'sri-murugan-maligai';
+      clearPendingOpStorage(shopId);
+      setRecoveredPendingOp(null);
+      setActiveDraft(null);
+      setConfirmActions([]);
+      setConfirmActionResults(null);
+      setConfirmError(null);
+      setPendingClarification(null);
+      setCommitStatus('saved');
 
+      const wasReversal = draft.intent === 'reversal';
+      const wasAddCustomer = draft.intent === 'add_customer';
+
+      if (!wasReversal && !wasAddCustomer) {
+        clearDraftStorage(shopId);
+        preClarificationRowsRef.current = [];
+        setLiveBillRows([]);
+        setLiveBillPaymentMode('cash');
+        setLiveBillCustomerId(null);
+        setProposedCustomer(null);
+        setLiveBillTotalOverride(null);
+        voice.setTapeWords([]);
+        liveTalk.setTapeWords([]);
+      }
+
+      const savedEntryId = typeof result.entry?.id === 'number' ? result.entry.id : null;
+      const detail =
+        result.message_ta ||
+        draft.summary_ta ||
+        `₹${formatPaiseDisplay(draft.total_paise)}`;
+
+      showSavedToast(detail, !wasReversal && !wasAddCustomer && savedEntryId !== null, savedEntryId);
+      await loadAll();
+      await deliverShortReply(result.message_ta, result.message_en);
+    },
+    [clearDraftStorage, clearPendingOpStorage, deliverShortReply, liveTalk, loadAll, showSavedToast, voice]
+  );
+
+  const handleConfirmCommit = useCallback(async () => {
+    if (submitLockRef.current) return;
+    if (metaRef.current?.writes_blocked) {
+      setConfirmError('Database unavailable — writes are blocked.');
+      return;
+    }
+
+    const draft = activeDraftRef.current;
+    if (draft) {
+      submitLockRef.current = true;
+      setSubmittingConfirm(true);
+      setSavingBill(true);
+      setCommitStatus('saving');
+      setConfirmError(null);
+
+      const shopId = metaRef.current?.shop_id || 'sri-murugan-maligai';
+      const pendingRec: PendingOperationRecord = {
+        draft_id: draft.id,
+        version: draft.version,
+        operation_id: draft.operation_id,
+        summary_ta: draft.summary_ta,
+        summary_en: draft.summary_en,
+        total_paise: draft.total_paise,
+        created_at: new Date().toISOString(),
+      };
+      try {
+        window.localStorage.setItem(pendingOpStorageKey(shopId), JSON.stringify(pendingRec));
+      } catch {
+        // ignore storage failure
+      }
+
+      try {
+        // If retrying after Pending/Unknown, first inspect operation_id status safely
+        if (commitStatus === 'pending_unknown') {
+          const check = await api.getOperationStatus(draft.operation_id).catch(() => null);
+          if (check?.found && check.result) {
+            await finalizeCommittedDraft(check.result, draft);
+            return;
+          }
+        }
+
+        const committed = await api.commitDraft(draft.id, draft.version, draft.operation_id);
+        await finalizeCommittedDraft(committed, draft);
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status < 500) {
+          clearPendingOpStorage(shopId);
+          setCommitStatus('review');
+          if (err.code === 'PRICE_CHANGED') {
+            setConfirmError(
+              'Catalog price changed while reviewing. Closing draft to refresh latest prices.'
+            );
+            void api
+              .getCatalog()
+              .then((c) => mergeCatalogIntoState(c.items))
+              .catch(() => {});
+            void requoteBillRows(liveBillRowsRef.current);
+          } else {
+            setConfirmError(err.message);
+          }
+        } else {
+          // Unknown outcome (network drop / timeout / 5xx): NEVER say Saved!
+          setCommitStatus('pending_unknown');
+          setConfirmError(
+            'Connection dropped — save status is unknown. Tap Check / Retry to verify safely without double-billing.'
+          );
+        }
+      } finally {
+        submitLockRef.current = false;
+        setSubmittingConfirm(false);
+        setSavingBill(false);
+      }
+      return;
+    }
+
+    // Legacy multi-action fallback (if ever returned)
+    const actionsToSave = confirmActionsRef.current;
+    if (actionsToSave.length === 0) return;
+
+    submitLockRef.current = true;
+    setSubmittingConfirm(true);
+    setSavingBill(true);
+    setCommitStatus('saving');
+    setConfirmError(null);
+    try {
+      const res = await api.executeActions(actionsToSave);
+      if (!res.ok) {
+        setConfirmActionResults(res.results);
+        setCommitStatus('review');
+        setConfirmError(
+          res.results
+            .filter((r) => !r.ok && r.error)
+            .map((r) => r.error)
+            .join('; ') ||
+            res.message_en ||
+            'Save failed'
+        );
+        return;
+      }
+      const savedEntryId =
+        res.results.find((r) => r.ok && typeof r.entry?.id === 'number')?.entry?.id ?? null;
+      setConfirmActions([]);
+      setConfirmActionResults(null);
+      setConfirmError(null);
+      setCommitStatus('saved');
+      showSavedToast(res.message_ta || 'Saved', savedEntryId !== null, savedEntryId);
+      await loadAll();
+      await deliverShortReply(res.message_ta, res.message_en);
+    } catch (err) {
+      setCommitStatus('pending_unknown');
+      setConfirmError(err instanceof Error ? err.message : 'Network error — tap Retry safely');
+    } finally {
+      submitLockRef.current = false;
+      setSubmittingConfirm(false);
+      setSavingBill(false);
+    }
+  }, [
+    clearPendingOpStorage,
+    commitStatus,
+    deliverShortReply,
+    finalizeCommittedDraft,
+    loadAll,
+    mergeCatalogIntoState,
+    requoteBillRows,
+    showSavedToast,
+  ]);
+
+  const handleCancelConfirm = useCallback(() => {
+    const draft = activeDraftRef.current;
+    if (draft) {
+      void api.cancelDraft(draft.id).catch(() => {});
+    }
+    clearPendingOpStorage(metaRef.current?.shop_id || 'sri-murugan-maligai');
+    setActiveDraft(null);
+    setConfirmActions([]);
+    setConfirmError(null);
+    setConfirmActionResults(null);
+    setCommitStatus('review');
+  }, [clearPendingOpStorage]);
+
+  const handleRetryRecoveredPendingOp = async () => {
+    if (!recoveredPendingOp) return;
+    const shopId = metaRef.current?.shop_id || 'sri-murugan-maligai';
+    setSavingBill(true);
+    try {
+      const status = await api.getOperationStatus(recoveredPendingOp.operation_id);
+      if (status.found && status.result) {
+        clearPendingOpStorage(shopId);
+        clearDraftStorage(shopId);
+        setRecoveredPendingOp(null);
+        showSavedToast(
+          status.result.message_ta || recoveredPendingOp.summary_ta,
+          typeof status.result.entry?.id === 'number',
+          status.result.entry?.id ?? null
+        );
+        await loadAll();
+        return;
+      }
+      const committed = await api.commitDraft(
+        recoveredPendingOp.draft_id,
+        recoveredPendingOp.version,
+        recoveredPendingOp.operation_id
+      );
+      clearPendingOpStorage(shopId);
+      clearDraftStorage(shopId);
+      setRecoveredPendingOp(null);
+      showSavedToast(
+        committed.message_ta || recoveredPendingOp.summary_ta,
+        typeof committed.entry?.id === 'number',
+        committed.entry?.id ?? null
+      );
+      await loadAll();
+    } catch (err) {
+      if (err instanceof ApiHttpError && err.status < 500) {
+        clearPendingOpStorage(shopId);
+        setRecoveredPendingOp(null);
+        await deliverShortReply(
+          'முந்தைய வரைவு காலாவதியானது. மீண்டும் சேமிக்கவும்.',
+          err.message
+        );
+      } else {
+        await deliverShortReply(
+          'இணைப்பு இல்லை. மீண்டும் முயற்சிக்கவும்.',
+          'Still offline — your pending operation is safely held.'
+        );
+      }
+    } finally {
+      setSavingBill(false);
+    }
+  };
+
+  // Live Talk server-validated tool actions (ZERO commit action — model cannot commit money)
   handleLiveActionRef.current = (payload: LiveTalkActionPayload) => {
     if (payload.action === 'add_items') {
       const ledgerItems: LedgerItem[] = payload.items.map((it) => ({
         item: it.canonical_item,
         qty: it.quantity,
         unit: it.unit,
+        display_qty: it.display_qty,
+        catalog_item_id: it.catalog_item_id,
+        unit_price_paise: it.unit_price_paise,
+        amount_paise: it.amount_paise,
+        ...(typeof it.explicit_price_inr === 'number' && it.explicit_price_inr > 0
+          ? { amount_inr: it.explicit_price_inr, explicit_price: true }
+          : {}),
+        ...(it.price_unknown
+          ? { price_unknown: true, price_reason: it.price_reason || 'unknown_item' }
+          : {}),
+        unit_assumed: it.unit_assumed,
+        needs_quantity_check: it.needs_quantity_check,
+        sanity_warning: it.sanity_warning,
       }));
       const addedRows = buildBillRowsFromItems(ledgerItems);
       if (addedRows.length > 0) {
-        setLiveBillRows((prev) => [...prev, ...addedRows]);
+        invalidateDraftConfirmation();
+        const nextRows = [...liveBillRowsRef.current, ...addedRows];
+        setLiveBillRows(nextRows);
+        void requoteBillRows(nextRows);
       }
       if (
         payload.payment_type === 'cash' ||
         payload.payment_type === 'upi' ||
         payload.payment_type === 'credit'
       ) {
+        invalidateDraftConfirmation();
         setLiveBillPaymentMode(payload.payment_type);
+        if (payload.payment_type !== 'credit') {
+          setLiveBillCustomerId(null);
+          setProposedCustomer(null);
+        }
       }
       if (payload.customer_name) {
         const lower = payload.customer_name.toLowerCase();
@@ -639,29 +1387,118 @@ export function App() {
             c.aliases.some((a) => a.toLowerCase() === lower)
         );
         if (matches.length === 1) {
+          invalidateDraftConfirmation();
           setLiveBillCustomerId(matches[0].id);
-          setLiveBillNewCustomerName(null);
+          setProposedCustomer(null);
           setLiveBillPaymentMode('credit');
         }
       }
       return;
     }
 
+    if (payload.action === 'update_item_quantity') {
+      invalidateDraftConfirmation();
+      const targetLower = payload.canonical_item.toLowerCase();
+      const nextRows = liveBillRowsRef.current.map((r) => {
+        if (r.item.toLowerCase() !== targetLower) return r;
+        return {
+          ...r,
+          qty: payload.quantity,
+          unit: payload.unit || r.unit,
+          displayQty: undefined,
+          explicitPrice: false,
+        };
+      });
+      setLiveBillRows(nextRows);
+      void requoteBillRows(nextRows);
+      return;
+    }
+
+    if (payload.action === 'clarify_catalog_item') {
+      invalidateDraftConfirmation();
+      const sug = payload.suggestion;
+      const isSuggestion = payload.reason === 'confirm_catalog_suggestion' && Boolean(sug);
+      const qEn =
+        isSuggestion && sug
+          ? `Did you mean ${sug.name_en} (${sug.name_ta})?`
+          : `Add '${payload.spoken_phrase}' as a new item?`;
+      const qTa =
+        isSuggestion && sug
+          ? `"${payload.spoken_phrase}" என்பது ${sug.name_ta} (${sug.name_en}) தானா?`
+          : `'${payload.spoken_phrase}' என்பதைப் புதிய பொருளாகச் சேர்க்கவா?`;
+      const quickReplies =
+        isSuggestion && sug
+          ? [
+              {
+                label: `Yes: ${sug.name_ta} (${sug.name_en})`,
+                value: `learn_alias:${sug.catalog_item_id}:${payload.spoken_phrase}`,
+              },
+              ...payload.candidates
+                .filter((c) => c.id !== sug.catalog_item_id)
+                .slice(0, 2)
+                .map((c) => ({
+                  label: `${c.name_ta} (${c.name_en})`,
+                  value: `learn_alias:${c.id}:${payload.spoken_phrase}`,
+                })),
+              {
+                label: `Add "${payload.spoken_phrase}" as new`,
+                value: `add_new_item:${payload.spoken_phrase}`,
+              },
+              { label: 'வேண்டாம் · Cancel', value: 'no' },
+            ]
+          : [
+              {
+                label: `Add '${payload.spoken_phrase}'`,
+                value: `add_new_item:${payload.spoken_phrase}`,
+              },
+              ...payload.candidates.slice(0, 2).map((c) => ({
+                label: `${c.name_ta} (${c.name_en})`,
+                value: `learn_alias:${c.id}:${payload.spoken_phrase}`,
+              })),
+              { label: 'வேண்டாம் · Cancel', value: 'no' },
+            ];
+
+      setPendingClarification({
+        action_index: 0,
+        reason: payload.reason,
+        draft: { intent: 'general_sale', items: [] },
+        remaining_drafts: [],
+        resolved_actions: [],
+        target_item: payload.spoken_phrase,
+        unresolved_item: {
+          spoken_phrase: payload.spoken_phrase,
+          qty: payload.quantity,
+          unit: payload.unit,
+          ...(typeof payload.explicit_price_inr === 'number' && payload.explicit_price_inr > 0
+            ? { amount_inr: payload.explicit_price_inr, explicit_price: true }
+            : {}),
+        },
+        catalog_suggestion: sug,
+        catalog_candidates: payload.candidates,
+        question_ta: qTa,
+        question_en: qEn,
+        quick_replies: quickReplies,
+      });
+      return;
+    }
+
     if (payload.action === 'cancel_items') {
-      setLiveBillRows((prev) =>
-        applyCancellationsToBillRows(
-          prev,
-          payload.cancellations,
-          priceListRef.current,
-          lexiconRef.current
-        )
+      invalidateDraftConfirmation();
+      const nextRows = applyCancellationsToBillRows(
+        liveBillRowsRef.current,
+        payload.cancellations,
+        priceListRef.current,
+        lexiconRef.current
       );
+      setLiveBillRows(nextRows);
+      if (nextRows.length > 0) void requoteBillRows(nextRows);
       return;
     }
 
     if (payload.action === 'disambiguate_customer') {
       const cands = payload.candidates;
       if (cands.length === 0) return;
+      invalidateDraftConfirmation();
       const streetsTa = cands.map((c) => c.area).join(' / ');
       const streetsEn = cands.map((c) => c.area).join(' or ');
       setPendingClarification({
@@ -678,7 +1515,9 @@ export function App() {
         question_ta: `${cands[0].name_ta} பெயரில் ${cands.length} பேர் உள்ளனர் — எந்த தெரு (${streetsTa})?`,
         question_en: `Two customers named ${cands[0].name} — which street: ${streetsEn}?`,
         quick_replies: cands.map((c) => ({
-          label: `${c.name} — ${c.area} • Due ₹${formatInr(c.balance_inr)}`,
+          label: `#${c.id} ${c.name} — ${c.area} • Due ₹${formatPaiseDisplay(
+            c.balance_paise ?? Math.round(c.balance_inr * 100)
+          )}`,
           value: `#${c.id}`,
         })),
       });
@@ -688,77 +1527,107 @@ export function App() {
     if (payload.action === 'select_customer') {
       setPendingClarification(null);
       if (payload.intent === 'balance_query') {
-        const bal = payload.balance_inr ?? payload.customer.balance_inr;
+        const balPaise =
+          typeof payload.balance_inr === 'number'
+            ? Math.round(payload.balance_inr * 100)
+            : payload.customer.balance_paise ?? Math.round(payload.customer.balance_inr * 100);
         showAssistantReply({
           ta:
             payload.message_ta ||
-            `${payload.customer.name_ta} (${payload.customer.area}) பாக்கி ₹${formatInr(bal)}`,
+            `${payload.customer.name_ta} (${payload.customer.area}) பாக்கி ₹${formatPaiseDisplay(balPaise)}`,
           en:
             payload.message_en ||
-            `${payload.customer.name} (${payload.customer.area}) balance Rs ${formatInr(bal)}`,
+            `${payload.customer.name} (${payload.customer.area}) balance Rs ${formatPaiseDisplay(balPaise)}`,
         });
         return;
       }
 
       if (payload.intent === 'repayment' && payload.amount_inr && payload.amount_inr > 0) {
-        const amt = payload.amount_inr;
         const payMode = payload.payment_mode === 'upi' ? 'upi' : 'cash';
-        setConfirmError(null);
-        setConfirmActions([
-          {
-            action_index: 0,
-            intent: 'khata_repayment',
-            idempotency_key: generateKey(),
-            customer_id: payload.customer.id,
-            customer_name: payload.customer.name,
-            customer_name_ta: payload.customer.name_ta,
-            customer_area: payload.customer.area,
-            current_balance_inr: payload.customer.balance_inr,
-            items: [{ item: 'repayment', qty: 1, unit: 'unit' }],
-            amount_inr: amt,
-            payment_mode: payMode,
-            confidence: 1,
-            low_confidence: false,
-            requires_confirmation: true,
-            summary_en: `${payload.customer.name} (${payload.customer.area}), Rs ${formatInr(amt)} repayment`,
-            summary_ta: `${payload.customer.name_ta} (${payload.customer.area}), ₹${formatInr(amt)} திருப்பிச் செலுத்தல்`,
-          },
-        ]);
+        void openServerDraftForAction({
+          action_index: 0,
+          intent: 'khata_repayment',
+          idempotency_key: generateKey(),
+          customer_id: payload.customer.id,
+          customer_name: payload.customer.name,
+          customer_name_ta: payload.customer.name_ta,
+          customer_area: payload.customer.area,
+          items: [{ item: 'repayment', qty: 1, unit: 'unit' }],
+          amount_paise: Math.round(payload.amount_inr * 100),
+          amount_inr: payload.amount_inr,
+          payment_mode: payMode,
+          confidence: 1,
+          low_confidence: false,
+          requires_confirmation: true,
+          summary_en: `${payload.customer.name} (${payload.customer.area}) Rs ${payload.amount_inr} repayment`,
+          summary_ta: `${payload.customer.name_ta} (${payload.customer.area}) ₹${payload.amount_inr} வரவு`,
+        });
         return;
       }
 
+      invalidateDraftConfirmation();
       setLiveBillCustomerId(payload.customer.id);
-      setLiveBillNewCustomerName(null);
+      setProposedCustomer(null);
       setLiveBillPaymentMode('credit');
       return;
     }
 
     if (payload.action === 'add_customer') {
+      invalidateDraftConfirmation();
+      const proposed: ProposedNewCustomer = {
+        name_en: payload.customer_name,
+        name_ta: payload.customer_name_ta || payload.customer_name,
+        area: payload.area || 'Local',
+        is_new: true,
+      };
       if (payload.standalone && liveBillRowsRef.current.length === 0) {
-        setConfirmError(null);
-        setConfirmActions([
-          {
-            action_index: 0,
-            intent: 'add_customer',
-            idempotency_key: generateKey(),
-            customer_id: null,
-            customer_name: payload.customer_name,
-            customer_name_ta: payload.customer_name,
-            customer_area: payload.area || 'Local',
-            is_new_customer: true,
-            items: [],
-            confidence: 1,
-            low_confidence: false,
-            requires_confirmation: true,
-            summary_en: `Add new customer: ${payload.customer_name}`,
-            summary_ta: `புதிய வாடிக்கையாளர் சேர்: ${payload.customer_name}`,
-          },
-        ]);
+        void openServerDraftForAction({
+          action_index: 0,
+          intent: 'add_customer',
+          idempotency_key: generateKey(),
+          customer_id: null,
+          customer_name: proposed.name_en,
+          customer_name_ta: proposed.name_ta,
+          customer_area: proposed.area,
+          is_new_customer: true,
+          proposed_customer: proposed,
+          items: [],
+          confidence: 1,
+          low_confidence: false,
+          requires_confirmation: true,
+          summary_en: `Add new customer: ${proposed.name_en}`,
+          summary_ta: `புதிய வாடிக்கையாளர் சேர்: ${proposed.name_ta}`,
+        });
       } else {
-        setLiveBillNewCustomerName(payload.customer_name);
+        setProposedCustomer(proposed);
         setLiveBillCustomerId(null);
         setLiveBillPaymentMode('credit');
       }
+      return;
+    }
+
+    if (payload.action === 'propose_reversal') {
+      void openServerDraftForAction({
+        action_index: 0,
+        intent: 'undo',
+        idempotency_key: generateKey(),
+        target_entry_id: payload.entry_id,
+        items: [],
+        confidence: 1,
+        low_confidence: false,
+        requires_confirmation: true,
+        summary_en: `Reverse entry #${payload.entry_id}`,
+        summary_ta: `பதிவு #${payload.entry_id} ரத்து செய்`,
+      });
+      return;
+    }
+
+    if (payload.action === 'preview_whatsapp_reminder') {
+      showAssistantReply({
+        ta: payload.message_ta,
+        en: payload.message_en,
+        whatsappUrl: payload.whatsapp_url ?? null,
+      });
       return;
     }
 
@@ -773,30 +1642,30 @@ export function App() {
           : liveBillPaymentModeRef.current;
       if (mode !== liveBillPaymentModeRef.current) {
         setLiveBillPaymentMode(mode);
+        if (mode !== 'credit') {
+          setLiveBillCustomerId(null);
+          setProposedCustomer(null);
+        }
       }
-      const action = buildBillConfirmAction(
+      const totalOverride =
+        typeof payload.bill_total_inr === 'number' && payload.bill_total_inr > 0
+          ? payload.bill_total_inr
+          : liveBillTotalOverrideRef.current;
+      if (typeof payload.bill_total_inr === 'number' && payload.bill_total_inr > 0) {
+        setLiveBillTotalOverride(payload.bill_total_inr);
+      }
+      void openConfirmForLiveBill(
         rows,
         mode,
-        liveBillCustomerIdRef.current,
-        liveBillNewCustomerNameRef.current
+        mode === 'credit' ? liveBillCustomerIdRef.current : null,
+        mode === 'credit' ? proposedCustomerRef.current : null,
+        totalOverride
       );
-      if (action) {
-        setConfirmError(null);
-        setConfirmActions([action]);
-      }
-      return;
-    }
-
-    if (payload.action === 'confirm_save') {
-      if (confirmActionsRef.current.length > 0) {
-        void executeConfirmedRef.current(confirmActionsRef.current);
-      }
       return;
     }
 
     if (payload.action === 'cancel_save') {
-      setConfirmActions([]);
-      setConfirmError(null);
+      handleCancelConfirm();
     }
   };
 
@@ -805,35 +1674,27 @@ export function App() {
       const trimmed = rawText.trim();
       if (!trimmed && !audio) return;
 
-      // 1. Voice confirmation / cancellation when ConfirmSheet is open
-      if (confirmActions.length > 0 && trimmed) {
-        if (isVoiceYes(trimmed)) {
-          setInputText('');
-          await executeConfirmedActions(confirmActions);
-          return;
-        }
+      // 1. Only cancellation allowed via voice when ConfirmSheet is open (shopkeeper taps Save explicitly)
+      if ((activeDraftRef.current || confirmActionsRef.current.length > 0) && trimmed) {
         if (isVoiceNo(trimmed)) {
           setInputText('');
-          setConfirmActions([]);
-          setConfirmError(null);
+          handleCancelConfirm();
           await deliverShortReply('சரி, ரத்து செய்யப்பட்டது.', 'Okay, cancelled.');
           return;
         }
       }
 
-      // 2. Voice confirmation / payment selection when Live Bill is active
-      if (liveBillRows.length > 0 && !pendingClarification && trimmed) {
+      // 2. Voice shortcuts when Live Bill is active (always routes via ConfirmSheet, NEVER commits blindly)
+      if (liveBillRowsRef.current.length > 0 && !pendingClarification && trimmed) {
         const lower = trimmed.toLowerCase();
         if (isVoiceYes(trimmed)) {
           setInputText('');
-          await saveLiveBill(liveBillRows, liveBillPaymentMode, liveBillCustomerId, liveBillNewCustomerName);
+          await openConfirmForLiveBill();
           return;
         }
         if (isVoiceNo(trimmed)) {
           setInputText('');
-          setLiveBillRows([]);
-          setLiveBillCustomerId(null);
-          setLiveBillNewCustomerName(null);
+          resetLiveBillDraft();
           voice.setTapeWords([]);
           await deliverShortReply('பில் நீக்கப்பட்டது.', 'Bill discarded.', null, 3000);
           return;
@@ -841,17 +1702,28 @@ export function App() {
         if (/^(கேஷ்|ரொக்கம்|cash|rokkam)$/i.test(lower)) {
           setInputText('');
           setLiveBillPaymentMode('cash');
-          await saveLiveBill(liveBillRows, 'cash', null, null);
+          setLiveBillCustomerId(null);
+          setProposedCustomer(null);
+          invalidateDraftConfirmation();
+          await deliverShortReply(
+            'ரொக்கம் தேர்வு செய்யப்பட்டது. சேமிக்கவா?',
+            'Cash selected. Tap Save to confirm.'
+          );
           return;
         }
         if (/^(யுபிஐ|ஜிபே|upi|gpay)$/i.test(lower)) {
           setInputText('');
           setLiveBillPaymentMode('upi');
-          await saveLiveBill(liveBillRows, 'upi', null, null);
+          setLiveBillCustomerId(null);
+          setProposedCustomer(null);
+          invalidateDraftConfirmation();
+          await deliverShortReply(
+            'UPI தேர்வு செய்யப்பட்டது. சேமிக்கவா?',
+            'UPI selected. Tap Save to confirm.'
+          );
           return;
         }
-        // Check if user said a single unambiguous customer's name for credit
-        const matchingCustomers = customers.filter(
+        const matchingCustomers = customersRef.current.filter(
           (c) =>
             trimmed.includes(c.name_ta) ||
             lower.includes(c.name.toLowerCase()) ||
@@ -859,25 +1731,26 @@ export function App() {
         );
         if (
           matchingCustomers.length === 1 &&
-          (/கடன்|பாக்கி|credit|khata|kanakla|kanakkula/i.test(trimmed) || liveBillPaymentMode === 'credit')
+          (/கடன்|பாக்கி|credit|khata|kanakla|kanakkula/i.test(trimmed) ||
+            liveBillPaymentModeRef.current === 'credit')
         ) {
           setInputText('');
           setLiveBillPaymentMode('credit');
-          setLiveBillNewCustomerName(null);
+          setProposedCustomer(null);
           setLiveBillCustomerId(matchingCustomers[0].id);
-          await saveLiveBill(liveBillRows, 'credit', matchingCustomers[0].id, null);
+          invalidateDraftConfirmation();
+          await openConfirmForLiveBill(
+            liveBillRowsRef.current,
+            'credit',
+            matchingCustomers[0].id,
+            null,
+            liveBillTotalOverrideRef.current
+          );
           return;
         }
       }
 
-      // Normalize fillers with active user-editable lexicon before sending
-      const normalized = trimmed ? normalizeTranscriptWithLexicon(trimmed, lexicon) : '';
-      const priceItems = Object.entries(priceList).map(([canonical, info]) => ({
-        canonical,
-        tamil: info.tamil,
-        unit: info.unit,
-        price_inr: info.unitPrice,
-      }));
+      const normalized = trimmed ? normalizeTranscriptWithLexicon(trimmed, lexiconRef.current) : '';
       setParsing(true);
       voice.setState('thinking');
 
@@ -889,15 +1762,16 @@ export function App() {
           {
             audioBase64: audio?.base64,
             audioMimeType: audio?.mimeType,
-            priceItems,
           }
         );
         setInputText('');
 
-        if (result.notice) {
-          setBasicModeNotice(result.notice);
-        } else if (result.parser_mode === 'gemini') {
+        if (result.parser_mode === 'gemini') {
+          setLastParserMode('gemini');
           setBasicModeNotice(null);
+        } else {
+          setLastParserMode('rules');
+          setBasicModeNotice(result.notice || 'Rules (fallback)');
         }
 
         const returnedTranscript = result.transcript?.trim() || '';
@@ -912,16 +1786,23 @@ export function App() {
           );
         }
 
-        // Apply any mid-sentence / follow-up cancellations to existing live bill rows
+        // Apply unit-normalized cancellations
         const updatedExistingRows =
           result.cancellations && result.cancellations.length > 0
-            ? applyCancellationsToBillRows(liveBillRows, result.cancellations, priceList, lexicon)
-            : liveBillRows;
+            ? applyCancellationsToBillRows(
+                liveBillRowsRef.current,
+                result.cancellations,
+                priceListRef.current,
+                lexiconRef.current
+              )
+            : liveBillRowsRef.current;
         if (result.cancellations && result.cancellations.length > 0) {
+          invalidateDraftConfirmation();
           setLiveBillRows(updatedExistingRows);
+          if (updatedExistingRows.length > 0) void requoteBillRows(updatedExistingRows);
         }
 
-        // Handle customer disambiguation completion when Live Bill already holds the ordered items
+        // Handle customer disambiguation completion when Live Bill already holds items
         if (
           pendingClarification?.reason === 'disambiguate_customer' &&
           updatedExistingRows.length > 0 &&
@@ -944,91 +1825,167 @@ export function App() {
 
           if (chosenCust) {
             setLiveBillCustomerId(chosenCust.id);
-            setLiveBillNewCustomerName(null);
+            setProposedCustomer(null);
             setLiveBillPaymentMode('credit');
             setPendingClarification(null);
-            const runningTotal = updatedExistingRows.reduce((s, r) => s + r.lineTotal, 0);
-            await deliverShortReply(
-              `${chosenCust.name_ta} (${chosenCust.area}) — ₹${formatInr(runningTotal)} கடன். சேமிக்கவா?`,
-              `${chosenCust.name} (${chosenCust.area}) — Rs ${formatInr(runningTotal)} credit. Save?`
+            invalidateDraftConfirmation();
+            await openConfirmForLiveBill(
+              updatedExistingRows,
+              'credit',
+              chosenCust.id,
+              null,
+              liveBillTotalOverrideRef.current
             );
             return;
           }
         }
 
-        // Check if response contains grocery items (even when amount/payment/customer is pending)
+        if (
+          pendingClarification?.reason === 'confirm_catalog_suggestion' ||
+          pendingClarification?.reason === 'confirm_new_catalog_item' ||
+          pendingClarification?.reason === 'missing_price'
+        ) {
+          void api
+            .getCatalog()
+            .then((c) => mergeCatalogIntoState(c.items))
+            .catch(() => {});
+        }
+
         const draftItems: LedgerItem[] =
           result.pending?.draft?.items && result.pending.draft.items.length > 0
             ? result.pending.draft.items
             : result.actions[0]?.items && result.actions[0].items.length > 0
               ? result.actions[0].items
               : [];
-
         const realGroceryItems = draftItems.filter((it) => it.item !== 'groceries');
 
-        // Build / append to Live Bill when item list is understood (price = Price List unitPrice * qty)
         if (
-          !pendingClarification &&
           realGroceryItems.length > 0 &&
           (result.status === 'needs_clarification' ||
-            (result.status === 'ready' && result.actions.length === 1 && result.actions[0].intent === 'general_sale'))
+            (result.status === 'ready' &&
+              result.actions.length === 1 &&
+              (result.actions[0].intent === 'general_sale' ||
+                result.actions[0].intent === 'khata_credit')))
         ) {
-          const newRows = buildBillRowsFromItems(realGroceryItems);
-
-          if (newRows.length > 0) {
+          const builtRows = buildBillRowsFromItems(realGroceryItems);
+          if (builtRows.length > 0) {
             voice.markTapeDetached();
-            const mergedRows = [...updatedExistingRows, ...newRows];
+            invalidateDraftConfirmation();
+            if (!pendingClarification && result.status === 'needs_clarification') {
+              preClarificationRowsRef.current = updatedExistingRows;
+            }
+            const mergedRows = pendingClarification
+              ? [...preClarificationRowsRef.current, ...builtRows]
+              : [...updatedExistingRows, ...builtRows];
             setLiveBillRows(mergedRows);
+            void requoteBillRows(mergedRows);
+
+            const nextTotalOverride =
+              result.actions[0]?.bill_total_inr ??
+              result.pending?.draft?.bill_total_inr ??
+              null;
+            if (typeof nextTotalOverride === 'number' && nextTotalOverride > 0) {
+              setLiveBillTotalOverride(nextTotalOverride);
+            } else if (pendingClarification && preClarificationRowsRef.current.length === 0) {
+              setLiveBillTotalOverride(null);
+            }
 
             const modeFromAction =
               result.actions[0]?.payment_mode ?? result.pending?.draft?.payment_mode ?? null;
             if (modeFromAction === 'upi' || modeFromAction === 'cash' || modeFromAction === 'credit') {
               setLiveBillPaymentMode(modeFromAction);
+              if (modeFromAction !== 'credit') {
+                setLiveBillCustomerId(null);
+                setProposedCustomer(null);
+              }
             }
 
             const matchedCustId =
               result.actions[0]?.customer_id ??
-              (result.pending?.reason === 'missing_amount' ? result.pending.candidates?.[0]?.id : undefined);
-            const newCustName =
-              result.actions[0]?.is_new_customer || result.pending?.draft?.is_new_customer
-                ? (result.actions[0]?.customer_name || result.pending?.draft?.customer_name || null)
-                : null;
+              (result.pending?.reason === 'missing_amount'
+                ? result.pending.candidates?.[0]?.id
+                : undefined);
 
-            if (newCustName) {
-              setLiveBillNewCustomerName(newCustName);
+            const nextProposed: ProposedNewCustomer | null =
+              result.actions[0]?.proposed_customer ??
+              result.pending?.draft?.proposed_customer ??
+              (result.actions[0]?.is_new_customer && result.actions[0]?.customer_name
+                ? {
+                    name_en: result.actions[0].customer_name,
+                    name_ta: result.actions[0].customer_name_ta || result.actions[0].customer_name,
+                    area: result.actions[0].customer_area || 'Local',
+                    is_new: true,
+                  }
+                : null);
+
+            if (nextProposed) {
+              setProposedCustomer(nextProposed);
               setLiveBillCustomerId(null);
               if (!modeFromAction) setLiveBillPaymentMode('credit');
             } else if (matchedCustId) {
               setLiveBillCustomerId(matchedCustId);
-              setLiveBillNewCustomerName(null);
+              setProposedCustomer(null);
+              if (!modeFromAction) setLiveBillPaymentMode('credit');
             }
 
-            // Preserve customer disambiguation / missing customer / AI clarification card even when items exist
             if (
               result.status === 'needs_clarification' &&
               result.pending &&
-              (result.pending.reason === 'disambiguate_customer' ||
-                result.pending.reason === 'missing_customer' ||
-                result.pending.reason === 'gemini_clarification')
+              result.pending.reason !== 'missing_amount'
             ) {
               setPendingClarification(result.pending);
               await deliverShortReply(result.pending.question_ta, result.pending.question_en);
               return;
             }
 
+            preClarificationRowsRef.current = [];
             setPendingClarification(null);
-            const runningTotal = mergedRows.reduce((s, r) => s + r.lineTotal, 0);
+            if (result.status === 'ready' && result.actions.length === 1) {
+              const effMode: PaymentMode =
+                modeFromAction === 'upi' || modeFromAction === 'credit' || modeFromAction === 'cash'
+                  ? modeFromAction
+                  : liveBillPaymentModeRef.current;
+              const effCustId = matchedCustId ?? liveBillCustomerIdRef.current;
+              const effProposed = nextProposed ?? proposedCustomerRef.current;
 
-            const replyTa = newCustName
-              ? `புதிய வாடிக்கையாளர் ${newCustName}, மொத்தம் ₹${formatInr(runningTotal)}. சேமிக்கவா?`
+              const hasCheckBlocker = mergedRows.some(
+                (r) => r.priceUnknown || (r.needsQuantityCheck && !r.quantityConfirmed)
+              );
+              if (!hasCheckBlocker) {
+                await openConfirmForLiveBill(
+                  mergedRows,
+                  effMode,
+                  effCustId,
+                  effProposed,
+                  typeof nextTotalOverride === 'number' && nextTotalOverride > 0
+                    ? nextTotalOverride
+                    : liveBillTotalOverrideRef.current
+                );
+              }
+              await deliverShortReply(result.message_ta, result.message_en);
+              return;
+            }
+
+            const runningPaise = mergedRows.reduce(
+              (s, r) => s + (r.priceUnknown ? 0 : (r.lineTotalPaise ?? Math.round(r.lineTotal * 100))),
+              0
+            );
+            const displayPaise =
+              typeof nextTotalOverride === 'number' && nextTotalOverride > 0
+                ? Math.round(nextTotalOverride * 100)
+                : runningPaise;
+            const amtLabel = formatPaiseDisplay(displayPaise);
+
+            const replyTa = nextProposed
+              ? `புதிய வாடிக்கையாளர் ${nextProposed.name_ta}, மொத்தம் ₹${amtLabel}. சேமிக்கவா?`
               : modeFromAction
-                ? `${mergedRows.length} பொருட்கள், ₹${formatInr(runningTotal)}. சேமிக்கவா?`
-                : `${mergedRows.length} பொருட்கள், மொத்தம் ₹${formatInr(runningTotal)}. கேஷா, கடனா?`;
-            const replyEn = newCustName
-              ? `New customer ${newCustName}, total Rs ${formatInr(runningTotal)}. Save now?`
+                ? `${mergedRows.length} பொருட்கள், ₹${amtLabel}. சேமிக்கவா?`
+                : `${mergedRows.length} பொருட்கள், மொத்தம் ₹${amtLabel}. கேஷா, கடனா?`;
+            const replyEn = nextProposed
+              ? `New customer ${nextProposed.name_en}, total Rs ${amtLabel}. Save now?`
               : modeFromAction
-                ? `${mergedRows.length} items, Rs ${formatInr(runningTotal)}. Save now?`
-                : `${mergedRows.length} items, total Rs ${formatInr(runningTotal)}. Cash or credit?`;
+                ? `${mergedRows.length} items, Rs ${amtLabel}. Save now?`
+                : `${mergedRows.length} items, total Rs ${amtLabel}. Cash or credit?`;
 
             await deliverShortReply(replyTa, replyEn);
             return;
@@ -1036,17 +1993,23 @@ export function App() {
         }
 
         if (result.status === 'needs_repeat') {
-          setPendingClarification(null);
-          await deliverShortReply('தெளிவாகக் கேட்கவில்லை. மீண்டும் சொல்லுங்கள்.', 'Please repeat clearly.');
+          await deliverShortReply(
+            'தெளிவாகக் கேட்கவில்லை. மீண்டும் சொல்லுங்கள்.',
+            'Please repeat clearly.'
+          );
           return;
         }
 
         if (result.status === 'needs_clarification' && result.pending) {
+          if (!pendingClarification) {
+            preClarificationRowsRef.current = updatedExistingRows;
+          }
           setPendingClarification(result.pending);
           await deliverShortReply(result.pending.question_ta, result.pending.question_en);
           return;
         }
 
+        preClarificationRowsRef.current = [];
         setPendingClarification(null);
 
         if (result.status === 'completed_readonly') {
@@ -1054,25 +2017,31 @@ export function App() {
             (a) => a.intent === 'whatsapp_reminder' && a.read_only_result
           );
           const waUrl = reminderAction?.read_only_result?.whatsapp_url ?? null;
-          const isPureCancel = Boolean(result.cancellations && result.cancellations.length > 0 && result.actions.length === 0);
-          await deliverShortReply(result.message_ta, result.message_en, waUrl, isPureCancel ? 3000 : undefined);
+          const isPureCancel = Boolean(
+            result.cancellations && result.cancellations.length > 0 && result.actions.length === 0
+          );
+          await deliverShortReply(
+            result.message_ta,
+            result.message_en,
+            waUrl,
+            isPureCancel ? 3000 : undefined
+          );
           return;
         }
 
-        if (result.status === 'ready' && result.actions.length > 0) {
-          const enrichedActions = result.actions.map((act) => {
-            if (!act.items || act.items.length === 0) return act;
-            const pricedItems = act.items.map((it) => {
-              if (it.item === 'groceries' || it.item === 'repayment' || typeof it.amount_inr === 'number') {
-                return it;
-              }
-              const calc = calculateRowPrice(it.item, it.qty, it.unit, priceList, lexicon);
-              return { ...it, amount_inr: calc.lineTotal };
-            });
-            return { ...act, items: pricedItems };
-          });
+        if (result.status === 'ready' && result.actions.length === 1) {
+          const opened = await openServerDraftForAction(result.actions[0]);
+          if (opened) {
+            await deliverShortReply(result.message_ta, result.message_en);
+          }
+          return;
+        }
+
+        if (result.status === 'ready' && result.actions.length > 1) {
           setConfirmError(null);
-          setConfirmActions(enrichedActions);
+          setConfirmActionResults(null);
+          setConfirmActions(result.actions);
+          setCommitStatus('review');
           await deliverShortReply(result.message_ta, result.message_en);
         }
       } catch (err) {
@@ -1082,29 +2051,27 @@ export function App() {
         );
       } finally {
         setParsing(false);
+        voice.setState('idle');
       }
     },
     [
       buildBillRowsFromItems,
-      confirmActions,
-      customers,
       deliverShortReply,
-      executeConfirmedActions,
-      lexicon,
-      liveBillCustomerId,
-      liveBillNewCustomerName,
-      liveBillPaymentMode,
-      liveBillRows,
+      handleCancelConfirm,
+      invalidateDraftConfirmation,
+      mergeCatalogIntoState,
+      openConfirmForLiveBill,
+      openServerDraftForAction,
       pendingClarification,
-      priceList,
-      saveLiveBill,
+      requoteBillRows,
+      resetLiveBillDraft,
       voice,
     ]
   );
 
   submitCommandRef.current = submitCommandText;
 
-  // Expose window.kuralkhataSay("text") for ?demo=1 automated demo recording
+  // Expose window.kuralkhataSay("text") for automated demo / E2E replay
   useEffect(() => {
     window.kuralkhataSay = async (text: string) => {
       setActiveTab('home');
@@ -1120,10 +2087,18 @@ export function App() {
     e.preventDefault();
     const text = inputText.trim();
     if (!text) return;
-    // Also show typed words briefly on the tape if live talk isn't active
     void (async () => {
       await voice.streamWordsToTape(text);
       await submitCommandText(text, 1);
+    })();
+  };
+
+  const handleRunDemoFixture = () => {
+    void (async () => {
+      resetLiveBillDraft();
+      setPendingClarification(null);
+      await voice.streamWordsToTape(DEMO_FIXTURE_SENTENCE);
+      await submitCommandText(DEMO_FIXTURE_SENTENCE, 0.98);
     })();
   };
 
@@ -1162,7 +2137,7 @@ export function App() {
         return;
       }
       setLiveTalkNotice(null);
-      void liveTalk.startSession(getPriceItemsSetup(), confirmActions.length > 0);
+      void liveTalk.startSession(getPriceItemsSetup(), Boolean(activeDraft) || confirmActions.length > 0);
       return;
     }
     voice.startConversation();
@@ -1175,28 +2150,16 @@ export function App() {
     } else {
       voice.discardUtterance();
     }
-    setLiveBillRows([]);
-    setLiveBillCustomerId(null);
-    setLiveBillNewCustomerName(null);
+    resetLiveBillDraft();
     setPendingClarification(null);
-    setConfirmActions([]);
     showAssistantReply({ ta: 'நீக்கப்பட்டது.', en: 'Discarded.' }, 3000);
   };
 
   const handleEndConversation = () => {
     if (liveTalkEnabled) {
       liveTalk.endSession();
-      if (liveBillRows.length > 0 && confirmActions.length === 0) {
-        const action = buildBillConfirmAction(
-          liveBillRows,
-          liveBillPaymentMode,
-          liveBillCustomerId,
-          liveBillNewCustomerName
-        );
-        if (action) {
-          setConfirmError(null);
-          setConfirmActions([action]);
-        }
+      if (liveBillRowsRef.current.length > 0 && !activeDraftRef.current) {
+        void openConfirmForLiveBill();
       }
       return;
     }
@@ -1210,21 +2173,8 @@ export function App() {
 
   const handlePillConfirmNow = () => {
     if (liveTalkEnabled) {
-      if (confirmActions.length > 0) {
-        void executeConfirmedActions(confirmActions);
-        return;
-      }
-      if (liveBillRows.length > 0) {
-        const action = buildBillConfirmAction(
-          liveBillRows,
-          liveBillPaymentMode,
-          liveBillCustomerId,
-          liveBillNewCustomerName
-        );
-        if (action) {
-          setConfirmError(null);
-          setConfirmActions([action]);
-        }
+      if (liveBillRowsRef.current.length > 0 && !activeDraftRef.current) {
+        void openConfirmForLiveBill();
       }
       return;
     }
@@ -1234,75 +2184,191 @@ export function App() {
         await submitCommandText(flushed.text, 0.92, flushed.audio);
         return;
       }
-      if (confirmActions.length > 0) {
-        await executeConfirmedActions(confirmActions);
-        return;
-      }
-      if (liveBillRows.length > 0) {
-        await saveLiveBill();
+      if (liveBillRowsRef.current.length > 0 && !activeDraftRef.current) {
+        await openConfirmForLiveBill();
       }
     })();
   };
 
-  const handleUpdateBillRow = (rowId: string, patch: { qty?: number; lineTotal?: number }) => {
-    setLiveBillRows((prev) =>
-      prev.map((row) => {
-        if (row.id !== rowId) return row;
-        const nextQty = patch.qty ?? row.qty;
-        const nextTotal =
-          patch.lineTotal !== undefined
-            ? patch.lineTotal
-            : calculateRowPrice(row.item, nextQty, row.unit, priceList, lexicon).lineTotal;
-        return { ...row, qty: nextQty, lineTotal: nextTotal };
-      })
-    );
+  const handleUpdateBillRow = (
+    rowId: string,
+    patch: { qty?: number; lineTotalPaise?: number; lineTotal?: number; quantityConfirmed?: boolean }
+  ) => {
+    invalidateDraftConfirmation();
+    setLiveBillTotalOverride(null);
+    const nextRows = liveBillRowsRef.current.map((row) => {
+      if (row.id !== rowId) return row;
+      const nextQty = patch.qty ?? row.qty;
+      const nextQtyConfirmed =
+        patch.quantityConfirmed !== undefined ? patch.quantityConfirmed : row.quantityConfirmed;
+
+      if (patch.lineTotalPaise !== undefined || patch.lineTotal !== undefined) {
+        const linePaise =
+          patch.lineTotalPaise !== undefined
+            ? patch.lineTotalPaise
+            : Math.round((patch.lineTotal ?? 0) * 100);
+        const unitPaise = Math.round(linePaise / Math.max(0.001, nextQty));
+        return {
+          ...row,
+          qty: nextQty,
+          unitPricePaise: unitPaise,
+          unitPrice: unitPaise / 100,
+          lineTotalPaise: linePaise,
+          lineTotal: linePaise / 100,
+          explicitPrice: true,
+          priceUnknown: linePaise <= 0,
+          priceReason: undefined,
+          quantityConfirmed: nextQtyConfirmed,
+        };
+      }
+
+      if (patch.quantityConfirmed !== undefined && patch.qty === undefined) {
+        return {
+          ...row,
+          quantityConfirmed: nextQtyConfirmed,
+        };
+      }
+
+      const priced = calculateRowPrice(row.item, nextQty, row.unit, priceListRef.current, lexiconRef.current);
+      return {
+        ...row,
+        qty: nextQty,
+        displayQty: undefined,
+        unitPrice: priced.unitPrice,
+        unitPricePaise: Math.round(priced.unitPrice * 100),
+        lineTotal: priced.lineTotal,
+        lineTotalPaise: Math.round(priced.lineTotal * 100),
+        priceUnknown: priced.priceUnknown,
+        priceReason: priced.priceReason,
+        explicitPrice: false,
+        quantityConfirmed: nextQtyConfirmed,
+      };
+    });
+    setLiveBillRows(nextRows);
+    void requoteBillRows(nextRows);
+  };
+
+  const handleAddManualItem = (spec: { catalogItem: CatalogItemRecord; qty: number; unit: string }) => {
+    invalidateDraftConfirmation();
+    setLiveBillTotalOverride(null);
+    const unitPricePaise =
+      typeof spec.catalogItem.default_price_paise === 'number' && spec.catalogItem.default_price_paise > 0
+        ? spec.catalogItem.default_price_paise
+        : typeof spec.catalogItem.default_price_inr === 'number' && spec.catalogItem.default_price_inr > 0
+          ? Math.round(spec.catalogItem.default_price_inr * 100)
+          : 0;
+    const estPaise = unitPricePaise > 0 ? Math.round(unitPricePaise * spec.qty) : 0;
+    const newRow: LiveBillRow = {
+      id: generateKey(),
+      item: spec.catalogItem.name_en,
+      tamilLabel: spec.catalogItem.name_ta || spec.catalogItem.name_en,
+      qty: spec.qty,
+      unit: spec.unit || spec.catalogItem.unit,
+      catalogItemId: spec.catalogItem.id,
+      unitPricePaise,
+      unitPrice: unitPricePaise / 100,
+      lineTotalPaise: estPaise,
+      lineTotal: estPaise / 100,
+      priceUnknown: unitPricePaise <= 0,
+      priceReason: unitPricePaise <= 0 ? 'unknown_item' : undefined,
+    };
+    const nextRows = [...liveBillRowsRef.current, newRow];
+    setLiveBillRows(nextRows);
+    void requoteBillRows(nextRows);
   };
 
   const handleRemoveBillRow = (rowId: string) => {
-    setLiveBillRows((prev) => prev.filter((r) => r.id !== rowId));
+    invalidateDraftConfirmation();
+    setLiveBillTotalOverride(null);
+    const nextRows = liveBillRowsRef.current.filter((r) => r.id !== rowId);
+    setLiveBillRows(nextRows);
   };
 
-  const handleRequestUndoEntry = (entry: LedgerEntryRecord) => {
-    const desc = entry.customer_name
-      ? `${entry.customer_name_ta || entry.customer_name} ₹${formatInr(entry.amount_inr)}`
-      : `பில் ₹${formatInr(entry.amount_inr)}`;
-    setConfirmError(null);
-    setConfirmActions([
-      {
-        action_index: 0,
-        intent: 'undo',
-        idempotency_key: generateKey(),
-        target_entry_id: entry.id,
-        items: entry.items,
-        amount_inr: entry.amount_inr,
-        confidence: 1,
-        low_confidence: false,
-        requires_confirmation: true,
-        summary_en: `Undo entry #${entry.id}: ${desc}`,
-        summary_ta: `பதிவு #${entry.id} (${desc}) ரத்து செய்யவா?`,
-      },
-    ]);
-  };
-
-  const handleUndoLatest = () => {
-    const latestEffective = entries.find((e) => e.entry_type !== 'reversal' && !e.is_reversed);
-    if (latestEffective) {
-      handleRequestUndoEntry(latestEffective);
+  const handlePaymentModeSelect = (mode: PaymentMode) => {
+    invalidateDraftConfirmation();
+    setLiveBillPaymentMode(mode);
+    if (mode !== 'credit') {
+      setLiveBillCustomerId(null);
+      setProposedCustomer(null);
+      if (pendingClarification?.reason === 'missing_payment_mode') {
+        setPendingClarification(null);
+      }
     }
+  };
+
+  const handleCustomerSelect = (id: number | null) => {
+    invalidateDraftConfirmation();
+    setLiveBillCustomerId(id);
+    if (id) {
+      setProposedCustomer(null);
+      if (
+        pendingClarification &&
+        (pendingClarification.reason === 'disambiguate_customer' ||
+          pendingClarification.reason === 'missing_customer' ||
+          pendingClarification.reason === 'new_customer_confirm')
+      ) {
+        setPendingClarification(null);
+      }
+    }
+  };
+
+  // Explicit entry_id reversal via immutable server confirmation draft
+  const handleRequestUndoEntry = (entry: LedgerEntryRecord) => {
+    void openServerDraftForAction({
+      action_index: 0,
+      intent: 'undo',
+      idempotency_key: generateKey(),
+      target_entry_id: entry.id,
+      items: entry.items,
+      amount_paise: entry.amount_paise ?? Math.round(entry.amount_inr * 100),
+      amount_inr: entry.amount_inr,
+      confidence: 1,
+      low_confidence: false,
+      requires_confirmation: true,
+      summary_en: `Reverse entry #${entry.id}`,
+      summary_ta: `பதிவு #${entry.id} ரத்து செய்யவா?`,
+    });
+  };
+
+  const handleUndoToastEntry = () => {
+    if (!savedToast?.entryId) return;
+    const target = entries.find((e) => e.id === savedToast.entryId);
+    if (target) {
+      if (!target.is_reversed) handleRequestUndoEntry(target);
+      return;
+    }
+    void openServerDraftForAction({
+      action_index: 0,
+      intent: 'undo',
+      idempotency_key: generateKey(),
+      target_entry_id: savedToast.entryId,
+      items: [],
+      confidence: 1,
+      low_confidence: false,
+      requires_confirmation: true,
+      summary_en: `Reverse entry #${savedToast.entryId}`,
+      summary_ta: `பதிவு #${savedToast.entryId} ரத்து செய்யவா?`,
+    });
   };
 
   const handleResetDemo = async () => {
     setResettingDemo(true);
     try {
       await api.resetDemo();
-      setConfirmActions([]);
+      clearPendingOpStorage(currentShopId);
+      setRecoveredPendingOp(null);
       setPendingClarification(null);
-      setLiveBillRows([]);
+      resetLiveBillDraft();
       setAssistantReply({
         ta: 'மாதிரி தரவுகள் மீட்டமைக்கப்பட்டன.',
         en: 'Demo data reset.',
       });
       await loadAll();
+    } catch (err) {
+      setAssistantReply({
+        ta: 'மாதிரி தரவை மீட்டமைக்க முடியவில்லை.',
+        en: err instanceof Error ? err.message : 'Demo reset failed',
+      });
     } finally {
       setResettingDemo(false);
     }
@@ -1310,45 +2376,70 @@ export function App() {
 
   const timezone = meta?.timezone || 'Asia/Kolkata';
 
-  // Compute Home totals directly from the same entries & customers rendered in Sales and Khata tabs
-  const todayKey = getDateKey(new Date().toISOString(), timezone);
-  const todaySalesInr = entries.reduce((sum, e) => {
-    if (
-      e.ledger === 'general' &&
-      e.entry_type === 'sale' &&
-      !e.is_reversed &&
-      getDateKey(e.created_at, timezone) === todayKey
-    ) {
-      return sum + e.amount_inr;
-    }
-    return sum;
-  }, 0);
-  const todayCreditGivenInr = entries.reduce((sum, e) => {
-    if (
-      e.ledger === 'khata' &&
-      e.entry_type === 'credit' &&
-      !e.is_reversed &&
-      getDateKey(e.created_at, timezone) === todayKey
-    ) {
-      return sum + e.amount_inr;
-    }
-    return sum;
-  }, 0);
-  const totalDuesInr = customers.reduce((sum, c) => sum + c.balance_inr, 0);
-  const showBasicModeNote =
-    Boolean(basicModeNotice) || Boolean(meta && !meta.gemini_configured);
+  // Authoritative daily summary — NEVER show ₹0 when dashboard failed to load; show "unavailable"!
+  const dashboardUnavailable = Boolean(loadError) || (!loadingData && !dashboard);
+  const todaySalesPaise =
+    dashboard?.today_total_sales_paise ??
+    (typeof dashboard?.today_total_sales_inr === 'number'
+      ? Math.round(dashboard.today_total_sales_inr * 100)
+      : null);
+  const todayRepaymentsPaise =
+    dashboard?.today_repayments_paise ??
+    (typeof dashboard?.today_repayments_inr === 'number'
+      ? Math.round(dashboard.today_repayments_inr * 100)
+      : null);
+  const todayCreditPaise =
+    dashboard?.today_credit_given_paise ??
+    (typeof dashboard?.today_credit_given_inr === 'number'
+      ? Math.round(dashboard.today_credit_given_inr * 100)
+      : null);
+  const totalOutstandingPaise =
+    dashboard?.total_pending_credit_paise ??
+    (typeof dashboard?.total_pending_credit_inr === 'number'
+      ? Math.round(dashboard.total_pending_credit_inr * 100)
+      : null);
 
-  const activeVoiceConversation = liveTalkEnabled ? liveTalk.conversationActive : voice.conversationActive;
+  const activeVoiceConversation = liveTalkEnabled
+    ? liveTalk.conversationActive
+    : voice.conversationActive;
   const activeVoiceState = liveTalkEnabled ? liveTalk.state : voice.state;
   const activeTapeWords = liveTalkEnabled ? liveTalk.tapeWords : voice.tapeWords;
   const activeWaveformBars = liveTalkEnabled ? liveTalk.waveformBars : voice.waveformBars;
   const activeSpeechError = liveTalkEnabled ? liveTalk.speechError : voice.speechError;
 
+  // Distinct visible flow state
+  const currentFlowStage: FlowStage = submittingConfirm
+    ? 'saving'
+    : commitStatus === 'pending_unknown'
+      ? 'pending_unknown'
+      : activeDraft || confirmActions.length > 0
+        ? 'review'
+        : parsing || activeVoiceState === 'thinking'
+          ? 'processing'
+          : activeVoiceState === 'listening'
+            ? 'listening'
+            : savedToast
+              ? 'saved'
+              : 'idle';
+  const flowBadge = flowStageBadge(currentFlowStage);
+
+  const storageBadge =
+    meta?.storage_mode === 'postgres'
+      ? { label: 'Postgres', tone: 'bg-[#DCFCE7] text-[#166534] border-[#86EFAC]' }
+      : meta?.storage_mode === 'volatile_demo'
+        ? { label: 'DEMO DATA - NOT SAVED', tone: 'bg-[#FEF3C7] text-[#92400E] border-[#D99B00]' }
+        : { label: 'Offline', tone: 'bg-[#FEE2E2] text-[#991B1B] border-[#FCA5A5]' };
+
+  const parserBadge =
+    lastParserMode === 'gemini' || (lastParserMode === null && voiceHealth?.parse.status === 'ready')
+      ? { label: 'Gemini', tone: 'bg-[#DCFCE7] text-[#166534] border-[#86EFAC]' }
+      : { label: 'Rules (fallback)', tone: 'bg-[#FEF3C7] text-[#92400E] border-[#FCD34D]' };
+
   return (
     <div className="min-h-[100dvh] flex flex-col khata-paper text-[#1C1917] overflow-x-hidden">
-      {/* Minimal Clean Top Bar — No badge rows, no AI labels, no marketing copy */}
+      {/* Clean Top Bar */}
       <header className="sticky top-0 z-30 border-b-2 border-[#C7B797] bg-[#FAF5E6] safe-top">
-        <div className="mx-auto max-w-5xl px-4 h-[60px] flex items-center justify-between gap-3">
+        <div className="mx-auto max-w-5xl px-4 h-[60px] flex items-center justify-between gap-2">
           <div className="min-w-0">
             <h1 className="text-[20px] font-extrabold tracking-tight text-[#1C1917] truncate leading-tight">
               குரல் கணக்கு
@@ -1358,20 +2449,43 @@ export function App() {
             </p>
           </div>
 
-          <button
-            type="button"
-            data-testid="settings-btn"
-            onClick={() => setActiveTab(activeTab === 'settings' ? 'home' : 'settings')}
-            aria-label="Open Settings"
-            className={`min-h-[52px] min-w-[52px] inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 font-bold text-[14px] ${
-              activeTab === 'settings'
-                ? 'bg-[#1C1917] border-[#1C1917] text-[#FAF5E6]'
-                : 'bg-[#FFFDF5] border-[#C7B797] text-[#1C1917]'
-            }`}
-          >
-            <Settings className="h-5 w-5 shrink-0" />
-            <span className="hidden sm:inline">அமைப்புகள்</span>
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span
+              data-testid="flow-stage-badge"
+              className={`rounded-lg border px-2 py-1 text-[11px] font-extrabold ${flowBadge.tone}`}
+            >
+              {flowBadge.label}
+            </span>
+
+            <button
+              type="button"
+              data-testid="quick-mute-btn"
+              onClick={() => handleVoiceEnabledChange(!voiceEnabled)}
+              aria-label={voiceEnabled ? 'Mute voice replies' : 'Unmute voice replies'}
+              className={`min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl border ${
+                voiceEnabled
+                  ? 'bg-[#FFFDF5] border-[#C7B797] text-[#1C1917]'
+                  : 'bg-[#FEE2E2] border-[#FCA5A5] text-[#991B1B]'
+              }`}
+            >
+              {voiceEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+            </button>
+
+            <button
+              type="button"
+              data-testid="settings-btn"
+              onClick={() => setActiveTab(activeTab === 'settings' ? 'home' : 'settings')}
+              aria-label="Open Settings"
+              className={`min-h-[44px] min-w-[44px] inline-flex items-center justify-center gap-1.5 rounded-xl border px-2.5 font-bold text-[14px] ${
+                activeTab === 'settings'
+                  ? 'bg-[#1C1917] border-[#1C1917] text-[#FAF5E6]'
+                  : 'bg-[#FFFDF5] border-[#C7B797] text-[#1C1917]'
+              }`}
+            >
+              <Settings className="h-5 w-5 shrink-0" />
+              <span className="hidden sm:inline">அமைப்புகள்</span>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -1381,438 +2495,806 @@ export function App() {
           activeVoiceState === 'listening' ? 'pb-44' : 'pb-28'
         }`}
       >
-        {activeTab === 'home' && (
-          <div className="space-y-4 lg:grid lg:grid-cols-12 lg:gap-6 lg:space-y-0 lg:items-start">
-            {/* Primary Column: Today's Khata Totals + Live Voice Conversation + Bill Tape + Typed Backup */}
-            <div className="space-y-4 lg:col-span-7">
-              {/* Today's Sales (from Sales tab) & Credit Given (from Khata tab) + Separate Total Dues Line */}
-              <section
-                aria-label="Today's Totals"
-                data-testid="summary-grid"
-                className="khata-card rounded-2xl overflow-hidden"
+        {/* Storage & Read-Only Banners */}
+        {meta?.storage_mode === 'volatile_demo' && (
+          <div
+            data-testid="storage-mode-banner"
+            role="status"
+            className="mb-3 rounded-xl border-2 border-[#D99B00] bg-[#FEF9E7] px-3.5 py-2 text-[13px] font-extrabold text-[#92400E]"
+          >
+            DEMO DATA - NOT SAVED · தற்காலிக மாதிரி தரவு (in-memory demo resets on restart)
+          </div>
+        )}
+        {(meta?.storage_mode === 'postgres_unavailable' || meta?.writes_blocked) && (
+          <div
+            data-testid="db-unavailable-banner"
+            role="alert"
+            className="mb-3 rounded-xl border border-[#FCA5A5] bg-[#FEE2E2] px-3.5 py-2.5 text-[14px] font-extrabold text-[#991B1B]"
+          >
+            தரவுத்தளம் இணைக்கப்படவில்லை · Database unavailable — read-only mode, writes disabled until PostgreSQL reconnects.
+          </div>
+        )}
+
+        {/* Pending/Unknown Operation Recovery Banner across reloads */}
+        {recoveredPendingOp && !authLocked && (
+          <div
+            data-testid="recovered-pending-op-banner"
+            role="alert"
+            className="mb-3 rounded-xl border-2 border-[#B91C1C] bg-[#FEE2E2] p-3.5 flex flex-wrap items-center justify-between gap-2"
+          >
+            <div className="min-w-0">
+              <p className="text-[14px] font-extrabold text-[#991B1B]">
+                Pending / Unknown save · நிலை உறுதிப்படுத்தப்படவில்லை
+              </p>
+              <p className="text-[12px] font-bold text-[#7F1D1D]">
+                {recoveredPendingOp.summary_ta} (₹{formatPaiseDisplay(recoveredPendingOp.total_paise)}) · Op {recoveredPendingOp.operation_id.slice(0, 8)}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleRetryRecoveredPendingOp()}
+                disabled={savingBill}
+                className="min-h-[44px] rounded-xl bg-[#B91C1C] text-white px-3.5 text-[13px] font-extrabold"
               >
-                <div className="grid grid-cols-2 divide-x divide-[#DFD3B8]">
-                  <div className="p-3.5 sm:p-4">
-                    <div className="text-[14px] font-extrabold text-[#1C1917]">இன்றைய விற்பனை</div>
-                    <div className="text-[11px] font-semibold text-[#574C3F]">Today&apos;s Sales</div>
-                    <div
-                      data-testid="card-total-sales"
-                      className="mt-1 font-slab tabular-nums text-[28px] sm:text-[32px] font-bold text-[#15803D] leading-none"
-                    >
-                      {loadingData ? '—' : `₹${formatInr(todaySalesInr)}`}
-                    </div>
-                  </div>
+                Check / Retry
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  clearPendingOpStorage(currentShopId);
+                  setRecoveredPendingOp(null);
+                }}
+                className="min-h-[44px] rounded-xl border border-[#B91C1C] bg-white text-[#991B1B] px-3 text-[13px] font-bold"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
 
-                  <div className="p-3.5 sm:p-4">
-                    <div className="text-[14px] font-extrabold text-[#1C1917]">இன்றைய கடன்</div>
-                    <div className="text-[11px] font-semibold text-[#574C3F]">Credit Given</div>
-                    <div
-                      data-testid="card-credit-given"
-                      className="mt-1 font-slab tabular-nums text-[28px] sm:text-[32px] font-bold text-[#B91C1C] leading-none"
-                    >
-                      {loadingData ? '—' : `₹${formatInr(todayCreditGivenInr)}`}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Separate Total Dues Line */}
-                <div className="border-t border-[#DFD3B8] bg-[#FAF5E6] px-3.5 sm:px-4 py-2.5 flex items-baseline justify-between gap-2">
-                  <div className="text-[13px] font-extrabold text-[#574C3F]">
-                    மொத்த பாக்கி · Total dues
-                  </div>
-                  <div
-                    data-testid="card-pending-credit"
-                    className="font-slab tabular-nums text-[22px] font-bold text-[#B91C1C]"
-                  >
-                    {loadingData ? '—' : `₹${formatInr(totalDuesInr)}`}
-                  </div>
-                </div>
-              </section>
-
-              {/* Error State Banner */}
-              {loadError && (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-[#FCA5A5] bg-[#FEE2E2] p-3.5 flex items-center justify-between gap-3"
-                >
-                  <div className="flex items-center gap-2 text-[#991B1B] font-bold text-[15px]">
-                    <AlertCircle className="h-5 w-5 shrink-0" />
-                    <span>{loadError}</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void loadAll()}
-                    className="min-h-[48px] shrink-0 rounded-xl bg-[#B91C1C] px-4 text-white font-bold text-[14px]"
-                  >
-                    மீண்டும் / Retry
-                  </button>
-                </div>
-              )}
-
-              {/* Assistant Short Reply Card (Large Tamil text, especially clear when phone has no Tamil TTS) */}
-              {assistantReply && (
-                <div
-                  data-testid="assistant-reply"
-                  className="khata-card rounded-2xl p-4 space-y-2 border-[#D99B00]"
-                >
-                  <p className="text-[22px] font-extrabold text-[#1C1917] leading-snug">
-                    {assistantReply.ta}
-                  </p>
-                  <p className="text-[14px] font-semibold text-[#574C3F]">{assistantReply.en}</p>
-                  {assistantReply.whatsappUrl && (
-                    <a
-                      href={assistantReply.whatsappUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex min-h-[56px] items-center justify-center gap-2 rounded-xl bg-[#15803D] px-4 py-2 text-[16px] font-extrabold text-white"
-                    >
-                      <MessageCircle className="h-5 w-5" />
-                      <span>வாட்ஸ்அப்பில் அனுப்பு · Open WhatsApp</span>
-                    </a>
-                  )}
-                </div>
-              )}
-
-              {/* Clarification / Disambiguation Card */}
-              {pendingClarification && (
-                <ClarificationCard
-                  pending={pendingClarification}
-                  disabled={parsing}
-                  onQuickReply={(val) => {
-                    if (
-                      liveTalk.conversationActive &&
-                      pendingClarification.reason === 'disambiguate_customer'
-                    ) {
-                      const hashMatch = val.match(/#(\d+)/);
-                      const chosen = hashMatch
-                        ? pendingClarification.candidates?.find((c) => c.id === Number(hashMatch[1]))
-                        : undefined;
-                      if (chosen) {
-                        setLiveBillCustomerId(chosen.id);
-                        setLiveBillNewCustomerName(null);
-                        setLiveBillPaymentMode('credit');
-                        setPendingClarification(null);
-                        liveTalk.sendText(`${chosen.name} ${chosen.area}`);
-                        return;
-                      }
-                    }
-                    void submitCommandText(val);
-                  }}
-                  onDismiss={() => setPendingClarification(null)}
-                />
-              )}
-
-              {/* Optional Live Talk Toggle (OFF by default; tap-to-record remains default) */}
-              <div className="khata-card rounded-2xl px-4 py-3 space-y-1.5">
-                <div className="flex items-center justify-between gap-3">
-                  <span
-                    id="live-talk-label"
-                    className="text-[15px] font-extrabold text-[#1C1917] leading-snug"
-                  >
-                    பேசிக்கொண்டே இருங்கள் · Live talk
-                  </span>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={liveTalkEnabled}
-                    aria-labelledby="live-talk-label"
-                    data-testid="live-talk-toggle"
-                    onClick={handleToggleLiveTalk}
-                    className={`relative inline-flex h-8 w-14 shrink-0 cursor-pointer items-center rounded-full border-2 transition-colors ${
-                      liveTalkEnabled
-                        ? 'border-[#14532D] bg-[#15803D]'
-                        : 'border-[#C7B797] bg-[#EDE3CC]'
-                    }`}
-                  >
-                    <span
-                      className={`inline-block h-6 w-6 transform rounded-full bg-[#FFFDF5] border border-[#1C1917]/20 transition-transform ${
-                        liveTalkEnabled ? 'translate-x-6' : 'translate-x-0.5'
-                      }`}
-                    />
-                  </button>
-                </div>
-                {liveTalkNotice && (
-                  <p
-                    data-testid="live-talk-notice"
-                    role="status"
-                    className="text-[13px] font-bold text-[#991B1B]"
-                  >
-                    {liveTalkNotice}
-                  </p>
-                )}
+        {authLocked ? (
+          <section
+            aria-label="Shop Sign In Required"
+            data-testid="auth-lock-card"
+            className="mx-auto max-w-md khata-card rounded-2xl p-6 space-y-4 mt-4"
+          >
+            <div className="flex items-center gap-3">
+              <div className="h-11 w-11 rounded-xl bg-[#F7EED8] border border-[#C7B797] flex items-center justify-center">
+                <Lock className="h-5 w-5 text-[#1C1917]" />
               </div>
-
-              {/* THE "BILL TAPE" VOICE VISUAL & LIVE CONVERSATION CONTROLS */}
-              <BillTapeVoice
-                conversationActive={activeVoiceConversation}
-                state={activeVoiceState}
-                tapeWords={activeTapeWords}
-                waveformBars={activeWaveformBars}
-                micSupported={voice.micSupported}
-                disabledReason={voice.disabledReason}
-                speechError={activeSpeechError}
-                hasDraftToSave={liveBillRows.length > 0 || confirmActions.length > 0}
-                onStartConversation={handleStartVoice}
-                onEndConversation={handleEndConversation}
-                onInterruptAndListen={
-                  liveTalkEnabled ? liveTalk.interruptAndListen : voice.interruptAndListen
-                }
-                onCancelUtterance={handlePillCancel}
-                onConfirmNow={handlePillConfirmNow}
+              <div>
+                <h2 className="text-[20px] font-extrabold text-[#1C1917]">
+                  கடை உள்நுழைவு · Shop Sign In
+                </h2>
+                <p className="text-[13px] font-semibold text-[#574C3F]">
+                  Enter shop code &amp; PIN to unlock {meta?.shop_name || 'KuralKhata'}
+                </p>
+              </div>
+            </div>
+            <form onSubmit={(e) => void handlePasscodeUnlock(e)} className="space-y-3">
+              <input
+                type="text"
+                data-testid="shop-code-input"
+                value={shopCodeInput}
+                onChange={(e) => setShopCodeInput(e.target.value)}
+                placeholder="Shop Code (optional, e.g. MURUGAN01)"
+                autoComplete="username"
+                className="w-full min-h-[52px] rounded-xl border border-[#C7B797] bg-white px-4 text-[16px] font-bold text-[#1C1917]"
               />
-
-              {/* Mobile Live Bill (renders directly below controls on portrait phone) */}
-              <div className="lg:hidden">
-                <LiveBillLedger
-                  rows={liveBillRows}
-                  paymentMode={liveBillPaymentMode}
-                  selectedCustomerId={liveBillCustomerId}
-                  newCustomerName={liveBillNewCustomerName}
-                  customers={customers}
-                  saving={savingBill}
-                  onPaymentModeChange={setLiveBillPaymentMode}
-                  onCustomerChange={(id) => {
-                    setLiveBillCustomerId(id);
-                    if (id) setLiveBillNewCustomerName(null);
-                  }}
-                  onUpdateRow={handleUpdateBillRow}
-                  onRemoveRow={handleRemoveBillRow}
-                  onClearBill={() => {
-                    setLiveBillRows([]);
-                    setLiveBillCustomerId(null);
-                    setLiveBillNewCustomerName(null);
-                  }}
-                  onSaveBill={() => void saveLiveBill()}
-                />
-              </div>
-
-              {/* Always-Visible Typed Input Backup */}
-              <form
-                onSubmit={handleFormSubmit}
-                className="khata-card rounded-2xl p-3 flex items-center gap-2"
-              >
-                <label htmlFor="command-input" className="sr-only">
-                  Type Tamil or English shop bill
-                </label>
-                <input
-                  id="command-input"
-                  data-testid="command-input"
-                  type="text"
-                  value={inputText}
-                  onChange={(e) => setInputText(e.target.value)}
-                  placeholder="தட்டச்சு: அஞ்சு கிலோ பருப்பு... / Type here"
-                  className="min-w-0 flex-1 min-h-[56px] rounded-xl border border-[#C7B797] bg-white px-3.5 py-2 text-[17px] font-semibold text-[#1C1917] placeholder:text-[#7A6D5A] focus:border-[#1C1917] focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  data-testid="send-btn"
-                  disabled={parsing || !inputText.trim()}
-                  className="min-h-[56px] min-w-[72px] shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#EAB308] hover:bg-[#D99B00] border border-[#1C1917] px-4 text-[16px] font-extrabold text-[#1C1917] disabled:opacity-45"
-                >
-                  <Send className="h-5 w-5" />
-                  <span className="hidden sm:inline">{parsing ? '...' : 'அனுப்பு'}</span>
-                </button>
-              </form>
-
-              {/* Scripted Demo Runner Bar when ?demo=1 is present */}
-              {isDemoMode && (
-                <div className="khata-card rounded-2xl p-3.5 space-y-2 border-[#D99B00]">
-                  <p className="text-[14px] font-extrabold text-[#1C1917]">
-                    Demo Mode (?demo=1) · window.kuralkhataSay(...)
-                  </p>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      data-testid="demo-4item-btn"
-                      onClick={() => void window.kuralkhataSay?.(DEMO_FOUR_ITEM_SENTENCE)}
-                      className="min-h-[48px] inline-flex items-center gap-1.5 rounded-xl bg-[#1C1917] text-[#FAF5E6] px-3.5 text-[14px] font-bold"
-                    >
-                      <Play className="h-4 w-4" />
-                      <span>4-Item Tamil Bill</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void window.kuralkhataSay?.('முருகன் குமரன் கணக்கில் இருநூறு ரூபா கடன் எழுதிக்கோ')
-                      }
-                      className="min-h-[48px] inline-flex items-center gap-1.5 rounded-xl border border-[#1C1917] bg-[#FFFDF5] text-[#1C1917] px-3.5 text-[14px] font-bold"
-                    >
-                      <Play className="h-4 w-4" />
-                      <span>Murugan Credit</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Small quiet note when using basic mode; hidden when Gemini works */}
-              {showBasicModeNote && (
-                <p
-                  data-testid="home-key-status"
-                  className="px-1 text-[13px] font-semibold text-[#574C3F]"
-                >
-                  {basicModeNotice || 'Basic mode'}
+              <input
+                type="password"
+                data-testid="shop-passcode-input"
+                value={passcodeInput}
+                onChange={(e) => setPasscodeInput(e.target.value)}
+                placeholder="Shop PIN"
+                autoComplete="current-password"
+                className="w-full min-h-[56px] rounded-xl border border-[#C7B797] bg-white px-4 text-[18px] font-bold text-[#1C1917]"
+              />
+              {passcodeError && (
+                <p className="text-[14px] font-bold text-[#B91C1C]" role="alert">
+                  {passcodeError}
                 </p>
               )}
-            </div>
-
-            {/* Desktop Secondary Column: Live Bill + Quick Khata Dues Glance */}
-            <aside className="hidden lg:block lg:col-span-5 space-y-4">
-              {liveBillRows.length > 0 ? (
-                <LiveBillLedger
-                  rows={liveBillRows}
-                  paymentMode={liveBillPaymentMode}
-                  selectedCustomerId={liveBillCustomerId}
-                  newCustomerName={liveBillNewCustomerName}
-                  customers={customers}
-                  saving={savingBill}
-                  onPaymentModeChange={setLiveBillPaymentMode}
-                  onCustomerChange={(id) => {
-                    setLiveBillCustomerId(id);
-                    if (id) setLiveBillNewCustomerName(null);
-                  }}
-                  onUpdateRow={handleUpdateBillRow}
-                  onRemoveRow={handleRemoveBillRow}
-                  onClearBill={() => {
-                    setLiveBillRows([]);
-                    setLiveBillCustomerId(null);
-                    setLiveBillNewCustomerName(null);
-                  }}
-                  onSaveBill={() => void saveLiveBill()}
-                />
-              ) : (
-                <div className="khata-card rounded-2xl p-5 space-y-3">
-                  <div>
-                    <h2 className="text-[19px] font-extrabold text-[#1C1917]">
-                      தற்போதைய பில் · Live Bill
-                    </h2>
-                    <p className="text-[13px] font-semibold text-[#574C3F]">
-                      Spoken items drop here with prices from your Price List
-                    </p>
-                  </div>
-                  <div className="rounded-xl border border-dashed border-[#C7B797] bg-[#FAF5E6] p-4 text-[15px] text-[#574C3F]">
-                    <p className="font-bold text-[#1C1917]">
-                      உதாரணம்: &ldquo;அஞ்சு கிலோ பருப்பு, பத்து கிலோ அரிசி, மூணு கிலோ வெங்காயம், ஒன்றரை கிலோ தக்காளி&rdquo;
-                    </p>
-                  </div>
-                </div>
-              )}
-
-              {/* Quick Customer Dues Notebook Page */}
-              <div className="khata-card rounded-2xl p-4 space-y-2.5">
-                <div className="flex items-baseline justify-between">
-                  <h2 className="text-[18px] font-extrabold text-[#1C1917]">
-                    பாக்கி கணக்கு · Khata Dues
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('khata')}
-                    className="text-[14px] font-extrabold text-[#B91C1C] underline"
+              <button
+                type="submit"
+                data-testid="shop-passcode-submit"
+                disabled={unlockingAuth || !passcodeInput.trim()}
+                className="w-full min-h-[56px] rounded-xl bg-[#15803D] text-white font-extrabold text-[17px] disabled:opacity-50"
+              >
+                {unlockingAuth ? 'திறக்கிறது...' : 'திற · Unlock Shop'}
+              </button>
+            </form>
+          </section>
+        ) : (
+          <>
+            {activeTab === 'home' && (
+              <div className="space-y-4 lg:grid lg:grid-cols-12 lg:gap-6 lg:space-y-0 lg:items-start">
+                {/* Primary Column */}
+                <div className="space-y-4 lg:col-span-7">
+                  {/* Asia/Kolkata Daily Summary Card */}
+                  <section
+                    aria-label="Today's Totals"
+                    data-testid="summary-grid"
+                    className="khata-card rounded-2xl overflow-hidden"
                   >
-                    அனைத்தும் →
-                  </button>
+                    <div className="grid grid-cols-2 divide-x divide-[#DFD3B8]">
+                      <div className="p-3.5 sm:p-4">
+                        <div className="text-[14px] font-extrabold text-[#1C1917]">
+                          இன்றைய விற்பனை
+                        </div>
+                        <div className="text-[11px] font-semibold text-[#574C3F]">
+                          Today&apos;s Sales ({dashboard?.date_ist || 'IST'})
+                        </div>
+                        <div
+                          data-testid="card-total-sales"
+                          className="mt-1 font-slab tabular-nums text-[26px] sm:text-[30px] font-bold text-[#15803D] leading-none"
+                        >
+                          {loadingData
+                            ? '—'
+                            : dashboardUnavailable || todaySalesPaise === null
+                              ? 'unavailable'
+                              : `₹${formatPaiseDisplay(todaySalesPaise)}`}
+                        </div>
+                      </div>
+
+                      <div className="p-3.5 sm:p-4">
+                        <div className="text-[14px] font-extrabold text-[#1C1917]">
+                          இன்றைய கடன்
+                        </div>
+                        <div className="text-[11px] font-semibold text-[#574C3F]">Credit Given</div>
+                        <div
+                          data-testid="card-credit-given"
+                          className="mt-1 font-slab tabular-nums text-[26px] sm:text-[30px] font-bold text-[#B91C1C] leading-none"
+                        >
+                          {loadingData
+                            ? '—'
+                            : dashboardUnavailable || todayCreditPaise === null
+                              ? 'unavailable'
+                              : `₹${formatPaiseDisplay(todayCreditPaise)}`}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Collections + Total Outstanding Strip */}
+                    <div className="border-t border-[#DFD3B8] bg-[#FAF5E6] px-3.5 sm:px-4 py-2.5 grid grid-cols-2 gap-2">
+                      <div>
+                        <div className="text-[11px] font-extrabold text-[#574C3F]">
+                          இன்றைய வரவு · Collections
+                        </div>
+                        <div
+                          data-testid="card-today-collections"
+                          className="font-slab tabular-nums text-[19px] font-bold text-[#15803D]"
+                        >
+                          {loadingData
+                            ? '—'
+                            : dashboardUnavailable || todayRepaymentsPaise === null
+                              ? 'unavailable'
+                              : `₹${formatPaiseDisplay(todayRepaymentsPaise)}`}
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-[11px] font-extrabold text-[#574C3F]">
+                          மொத்த பாக்கி · Outstanding
+                        </div>
+                        <div
+                          data-testid="card-pending-credit"
+                          className="font-slab tabular-nums text-[19px] font-bold text-[#B91C1C]"
+                        >
+                          {loadingData
+                            ? '—'
+                            : dashboardUnavailable || totalOutstandingPaise === null
+                              ? 'unavailable'
+                              : `₹${formatPaiseDisplay(totalOutstandingPaise)}`}
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+
+                  {/* Pre-Flight Status Card + Demo Fixture Replay */}
+                  <section
+                    data-testid="preflight-status-card"
+                    aria-label="Shop & Voice Status"
+                    className="khata-card rounded-2xl px-3.5 py-2.5 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          data-testid="storage-badge"
+                          className={`rounded-md border px-2 py-0.5 text-[11px] font-extrabold ${storageBadge.tone}`}
+                        >
+                          {storageBadge.label}
+                        </span>
+                        <span
+                          data-testid="parser-mode-badge"
+                          className={`rounded-md border px-2 py-0.5 text-[11px] font-extrabold ${parserBadge.tone}`}
+                        >
+                          {parserBadge.label}
+                        </span>
+                        <span className="rounded-md border border-[#DFD3B8] bg-[#FAF5E6] px-2 py-0.5 text-[11px] font-bold text-[#574C3F]">
+                          Mic: {voice.micSupported ? 'Ready' : 'Type mode'}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="demo-fixture-btn"
+                          onClick={handleRunDemoFixture}
+                          disabled={parsing || submittingConfirm}
+                          className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-[#1C1917] text-[#FAF5E6] px-2.5 text-[12px] font-extrabold disabled:opacity-50"
+                        >
+                          <Play className="h-3.5 w-3.5" />
+                          <span>Demo fixture</span>
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="Refresh voice status"
+                          onClick={() => void refreshVoiceHealth(true)}
+                          className="min-h-[34px] min-w-[34px] inline-flex items-center justify-center rounded-lg border border-[#C7B797] bg-[#FFFDF5] text-[#574C3F]"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {voiceHealth && (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-bold text-[#574C3F]">
+                        <span className="inline-flex items-center gap-1">
+                          <span className={`h-2 w-2 rounded-full ${modelDotColor(voiceHealth.parse.status)}`} />
+                          Parse: {voiceHealth.parse.status}
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className={`h-2 w-2 rounded-full ${modelDotColor(voiceHealth.transcribe.status)}`} />
+                          Transcribe: {voiceHealth.transcribe.status}
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className={`h-2 w-2 rounded-full ${modelDotColor(voiceHealth.live.status)}`} />
+                          Live: {voiceHealth.live.status}
+                        </span>
+                      </div>
+                    )}
+                  </section>
+
+                  {/* Error State Banner */}
+                  {loadError && (
+                    <div
+                      role="alert"
+                      className="rounded-xl border border-[#FCA5A5] bg-[#FEE2E2] p-3.5 flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-2 text-[#991B1B] font-bold text-[15px]">
+                        <AlertCircle className="h-5 w-5 shrink-0" />
+                        <span>{loadError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void loadAll()}
+                        className="min-h-[48px] shrink-0 rounded-xl bg-[#B91C1C] px-4 text-white font-bold text-[14px]"
+                      >
+                        மீண்டும் / Retry
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Assistant Short Reply Card */}
+                  {assistantReply && (
+                    <div
+                      data-testid="assistant-reply"
+                      className="khata-card rounded-2xl p-4 space-y-2 border-[#D99B00]"
+                    >
+                      <p className="text-[20px] font-extrabold text-[#1C1917] leading-snug">
+                        {assistantReply.ta}
+                      </p>
+                      <p className="text-[14px] font-semibold text-[#574C3F]">{assistantReply.en}</p>
+                      {assistantReply.whatsappUrl && (
+                        <a
+                          href={assistantReply.whatsappUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex min-h-[52px] items-center justify-center gap-2 rounded-xl bg-[#15803D] px-4 py-2 text-[15px] font-extrabold text-white"
+                        >
+                          <MessageCircle className="h-5 w-5" />
+                          <span>வாட்ஸ்அப்பில் அனுப்பு · Open WhatsApp</span>
+                        </a>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Clarification / Disambiguation Card */}
+                  {pendingClarification && (
+                    <ClarificationCard
+                      pending={pendingClarification}
+                      disabled={parsing}
+                      onQuickReply={(val) => {
+                        if (
+                          liveTalk.conversationActive &&
+                          pendingClarification.reason === 'disambiguate_customer'
+                        ) {
+                          const hashMatch = val.match(/#(\d+)/);
+                          const chosen = hashMatch
+                            ? pendingClarification.candidates?.find(
+                                (c) => c.id === Number(hashMatch[1])
+                              )
+                            : undefined;
+                          if (chosen) {
+                            setLiveBillCustomerId(chosen.id);
+                            setProposedCustomer(null);
+                            setLiveBillPaymentMode('credit');
+                            setPendingClarification(null);
+                            liveTalk.sendText(`${chosen.name} ${chosen.area}`);
+                            return;
+                          }
+                        }
+
+                        if (
+                          liveTalk.conversationActive &&
+                          (pendingClarification.reason === 'confirm_catalog_suggestion' ||
+                            pendingClarification.reason === 'confirm_new_catalog_item')
+                        ) {
+                          const spec = pendingClarification.unresolved_item;
+                          if (val === 'no') {
+                            setPendingClarification(null);
+                            liveTalk.sendText('no, skip that item');
+                            return;
+                          }
+                          if (val.startsWith('learn_alias:') && spec) {
+                            const rest = val.slice('learn_alias:'.length);
+                            const sepIdx = rest.indexOf(':');
+                            const itemId = Number(sepIdx > 0 ? rest.slice(0, sepIdx) : rest);
+                            const alias = (
+                              sepIdx > 0 ? rest.slice(sepIdx + 1) : spec.spoken_phrase
+                            ).trim();
+                            if (Number.isInteger(itemId) && itemId > 0 && alias) {
+                              void (async () => {
+                                try {
+                                  const saved = await api.saveCatalogAlias({ item_id: itemId, alias });
+                                  const catalogRes = await api.getCatalog().catch(() => null);
+                                  if (catalogRes?.items) mergeCatalogIntoState(catalogRes.items);
+                                  invalidateDraftConfirmation();
+                                  const nextRows: LiveBillRow[] = [
+                                    ...liveBillRowsRef.current,
+                                    {
+                                      id: generateKey(),
+                                      item: saved.item.name_en,
+                                      tamilLabel: saved.item.name_ta,
+                                      qty: spec.qty,
+                                      unit: spec.unit || saved.item.unit,
+                                      catalogItemId: saved.item.id,
+                                      unitPrice: saved.item.default_price_inr ?? 0,
+                                      unitPricePaise: saved.item.default_price_paise ?? 0,
+                                      lineTotal: spec.explicit_price ? spec.amount_inr ?? 0 : 0,
+                                      lineTotalPaise: spec.explicit_price
+                                        ? Math.round((spec.amount_inr ?? 0) * 100)
+                                        : 0,
+                                      explicitPrice: Boolean(spec.explicit_price),
+                                      priceUnknown: !spec.explicit_price && !saved.item.default_price_paise,
+                                    },
+                                  ];
+                                  setLiveBillRows(nextRows);
+                                  void requoteBillRows(nextRows);
+                                  setPendingClarification(null);
+                                  liveTalk.sendText(
+                                    `Confirmed: "${alias}" is ${saved.item.name_en}. Added ${spec.qty} ${spec.unit}.`
+                                  );
+                                } catch {
+                                  void submitCommandText(val);
+                                }
+                              })();
+                              return;
+                            }
+                          }
+                          if (val.startsWith('add_new_item:') && spec) {
+                            const newName =
+                              val.slice('add_new_item:'.length).trim() || spec.spoken_phrase;
+                            void (async () => {
+                              try {
+                                const perUnitPaise =
+                                  spec.explicit_price &&
+                                  typeof spec.amount_inr === 'number' &&
+                                  spec.qty > 0
+                                    ? Math.round((spec.amount_inr * 100) / spec.qty)
+                                    : null;
+                                const created = await api.saveCatalogAlias({
+                                  new_item: {
+                                    name_en: newName,
+                                    name_ta: newName,
+                                    unit: spec.unit || 'unit',
+                                    default_price_paise: perUnitPaise,
+                                    alias: spec.spoken_phrase,
+                                  },
+                                });
+                                const catalogRes = await api.getCatalog().catch(() => null);
+                                if (catalogRes?.items) mergeCatalogIntoState(catalogRes.items);
+                                invalidateDraftConfirmation();
+                                const rowPaise =
+                                  spec.explicit_price && typeof spec.amount_inr === 'number'
+                                    ? Math.round(spec.amount_inr * 100)
+                                    : 0;
+                                const nextRows: LiveBillRow[] = [
+                                  ...liveBillRowsRef.current,
+                                  {
+                                    id: generateKey(),
+                                    item: created.item.name_en,
+                                    tamilLabel: created.item.name_ta,
+                                    qty: spec.qty,
+                                    unit: spec.unit || created.item.unit,
+                                    catalogItemId: created.item.id,
+                                    unitPricePaise: perUnitPaise ?? 0,
+                                    unitPrice: (perUnitPaise ?? 0) / 100,
+                                    lineTotalPaise: rowPaise,
+                                    lineTotal: rowPaise / 100,
+                                    explicitPrice: Boolean(spec.explicit_price),
+                                    priceUnknown: rowPaise <= 0,
+                                    priceReason: rowPaise <= 0 ? 'unknown_item' : undefined,
+                                  },
+                                ];
+                                setLiveBillRows(nextRows);
+                                void requoteBillRows(nextRows);
+                                setPendingClarification(null);
+                                liveTalk.sendText(
+                                  rowPaise > 0
+                                    ? `Added new item ${created.item.name_en}, Rs ${formatPaiseDisplay(rowPaise)}.`
+                                    : `Added new item ${created.item.name_en}. Ask the shopkeeper for its rupee price.`
+                                );
+                              } catch {
+                                void submitCommandText(val);
+                              }
+                            })();
+                            return;
+                          }
+                        }
+
+                        void submitCommandText(val);
+                      }}
+                      onDismiss={() => {
+                        preClarificationRowsRef.current = [];
+                        setPendingClarification(null);
+                      }}
+                    />
+                  )}
+
+                  {/* Optional Live Talk Toggle */}
+                  <div className="khata-card rounded-2xl px-4 py-3 space-y-1.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <span
+                        id="live-talk-label"
+                        className="text-[15px] font-extrabold text-[#1C1917] leading-snug"
+                      >
+                        பேசிக்கொண்டே இருங்கள் · Live talk
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={liveTalkEnabled}
+                        aria-labelledby="live-talk-label"
+                        data-testid="live-talk-toggle"
+                        onClick={handleToggleLiveTalk}
+                        className={`relative inline-flex h-8 w-14 shrink-0 cursor-pointer items-center rounded-full border-2 transition-colors ${
+                          liveTalkEnabled
+                            ? 'border-[#14532D] bg-[#15803D]'
+                            : 'border-[#C7B797] bg-[#EDE3CC]'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-6 w-6 transform rounded-full bg-[#FFFDF5] border border-[#1C1917]/20 transition-transform ${
+                            liveTalkEnabled ? 'translate-x-6' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
+                    </div>
+                    {liveTalkNotice && (
+                      <p
+                        data-testid="live-talk-notice"
+                        role="status"
+                        className="text-[13px] font-bold text-[#991B1B]"
+                      >
+                        {liveTalkNotice}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Bill Tape Voice Visual & Live Conversation Controls */}
+                  <BillTapeVoice
+                    conversationActive={activeVoiceConversation}
+                    state={activeVoiceState}
+                    tapeWords={activeTapeWords}
+                    waveformBars={activeWaveformBars}
+                    micSupported={voice.micSupported}
+                    disabledReason={voice.disabledReason}
+                    speechError={activeSpeechError}
+                    hasDraftToSave={liveBillRows.length > 0 || Boolean(activeDraft)}
+                    onStartConversation={handleStartVoice}
+                    onEndConversation={handleEndConversation}
+                    onInterruptAndListen={
+                      liveTalkEnabled ? liveTalk.interruptAndListen : voice.interruptAndListen
+                    }
+                    onCancelUtterance={handlePillCancel}
+                    onConfirmNow={handlePillConfirmNow}
+                  />
+
+                  {/* Mobile Live Bill */}
+                  <div className="lg:hidden">
+                    <LiveBillLedger
+                      rows={liveBillRows}
+                      paymentMode={liveBillPaymentMode}
+                      selectedCustomerId={liveBillCustomerId}
+                      proposedCustomer={proposedCustomer}
+                      explicitBillTotal={liveBillTotalOverride}
+                      writesBlocked={Boolean(meta?.writes_blocked)}
+                      blockedReason={
+                        pendingClarification
+                          ? 'கேள்விக்கு பதில் அளிக்கவும் / Answer Question'
+                          : null
+                      }
+                      customers={customers}
+                      catalogItems={catalogItems}
+                      saving={savingBill}
+                      onPaymentModeChange={handlePaymentModeSelect}
+                      onCustomerChange={handleCustomerSelect}
+                      onProposedCustomerChange={(next) => {
+                        invalidateDraftConfirmation();
+                        setProposedCustomer(next);
+                        if (next) setLiveBillCustomerId(null);
+                      }}
+                      onUpdateRow={handleUpdateBillRow}
+                      onRemoveRow={handleRemoveBillRow}
+                      onAddManualItem={handleAddManualItem}
+                      onClearBill={resetLiveBillDraft}
+                      onSaveBill={() => void openConfirmForLiveBill()}
+                    />
+                  </div>
+
+                  {/* Always-Visible Typed Input Backup */}
+                  <form
+                    onSubmit={handleFormSubmit}
+                    className="khata-card rounded-2xl p-3 flex items-center gap-2"
+                  >
+                    <label htmlFor="command-input" className="sr-only">
+                      Type Tamil or English shop bill
+                    </label>
+                    <input
+                      id="command-input"
+                      data-testid="command-input"
+                      type="text"
+                      value={inputText}
+                      onChange={(e) => setInputText(e.target.value)}
+                      placeholder="தட்டச்சு: ஒன்றரை கிலோ சர்க்கரை... / Type here"
+                      className="min-w-0 flex-1 min-h-[56px] rounded-xl border border-[#C7B797] bg-white px-3.5 py-2 text-[17px] font-semibold text-[#1C1917] placeholder:text-[#7A6D5A] focus:border-[#1C1917] focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      data-testid="send-btn"
+                      disabled={parsing || !inputText.trim()}
+                      className="min-h-[56px] min-w-[72px] shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#EAB308] hover:bg-[#D99B00] border border-[#1C1917] px-4 text-[16px] font-extrabold text-[#1C1917] disabled:opacity-45"
+                    >
+                      <Send className="h-5 w-5" />
+                      <span className="hidden sm:inline">{parsing ? '...' : 'அனுப்பு'}</span>
+                    </button>
+                  </form>
+
+                  {/* Scripted Demo Runner Bar when ?demo=1 is present */}
+                  {isDemoMode && (
+                    <div className="khata-card rounded-2xl p-3.5 space-y-2 border-[#D99B00]">
+                      <p className="text-[14px] font-extrabold text-[#1C1917]">
+                        Demo Mode (?demo=1) · window.kuralkhataSay(...)
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          data-testid="demo-4item-btn"
+                          onClick={() => void window.kuralkhataSay?.(DEMO_FOUR_ITEM_SENTENCE)}
+                          className="min-h-[48px] inline-flex items-center gap-1.5 rounded-xl bg-[#1C1917] text-[#FAF5E6] px-3.5 text-[14px] font-bold"
+                        >
+                          <Play className="h-4 w-4" />
+                          <span>4-Item Tamil Bill</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void window.kuralkhataSay?.(
+                              'முருகன் குமரன் கணக்கில் இருநூறு ரூபா கடன் எழுதிக்கோ'
+                            )
+                          }
+                          className="min-h-[48px] inline-flex items-center gap-1.5 rounded-xl border border-[#1C1917] bg-[#FFFDF5] text-[#1C1917] px-3.5 text-[14px] font-bold"
+                        >
+                          <Play className="h-4 w-4" />
+                          <span>Murugan Credit</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {basicModeNotice && (
+                    <p
+                      data-testid="home-key-status"
+                      className="px-1 text-[12px] font-semibold text-[#574C3F]"
+                    >
+                      {basicModeNotice}
+                    </p>
+                  )}
                 </div>
 
-                {loadingData ? (
-                  <div className="py-4 text-center text-[14px] text-[#574C3F]">
-                    <RefreshCw className="h-4 w-4 inline animate-spin mr-1.5" />
-                    Loading...
+                {/* Desktop Secondary Column */}
+                <aside className="hidden lg:block lg:col-span-5 space-y-4">
+                  {liveBillRows.length > 0 ? (
+                    <LiveBillLedger
+                      rows={liveBillRows}
+                      paymentMode={liveBillPaymentMode}
+                      selectedCustomerId={liveBillCustomerId}
+                      proposedCustomer={proposedCustomer}
+                      explicitBillTotal={liveBillTotalOverride}
+                      writesBlocked={Boolean(meta?.writes_blocked)}
+                      blockedReason={
+                        pendingClarification
+                          ? 'கேள்விக்கு பதில் அளிக்கவும் / Answer Question'
+                          : null
+                      }
+                      customers={customers}
+                      catalogItems={catalogItems}
+                      saving={savingBill}
+                      onPaymentModeChange={handlePaymentModeSelect}
+                      onCustomerChange={handleCustomerSelect}
+                      onProposedCustomerChange={(next) => {
+                        invalidateDraftConfirmation();
+                        setProposedCustomer(next);
+                        if (next) setLiveBillCustomerId(null);
+                      }}
+                      onUpdateRow={handleUpdateBillRow}
+                      onRemoveRow={handleRemoveBillRow}
+                      onAddManualItem={handleAddManualItem}
+                      onClearBill={resetLiveBillDraft}
+                      onSaveBill={() => void openConfirmForLiveBill()}
+                    />
+                  ) : (
+                    <div className="khata-card rounded-2xl p-5 space-y-3">
+                      <div>
+                        <h2 className="text-[19px] font-extrabold text-[#1C1917]">
+                          தற்போதைய பில் · Live Bill
+                        </h2>
+                        <p className="text-[13px] font-semibold text-[#574C3F]">
+                          Spoken items drop here priced from the server catalog
+                        </p>
+                      </div>
+                      <div className="rounded-xl border border-dashed border-[#C7B797] bg-[#FAF5E6] p-4 text-[14px] text-[#574C3F]">
+                        <p className="font-bold text-[#1C1917]">
+                          உதாரணம்: &ldquo;{DEMO_FIXTURE_SENTENCE}&rdquo;
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Quick Customer Dues Notebook Page */}
+                  <div className="khata-card rounded-2xl p-4 space-y-2.5">
+                    <div className="flex items-baseline justify-between">
+                      <h2 className="text-[18px] font-extrabold text-[#1C1917]">
+                        பாக்கி கணக்கு · Khata Dues
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('khata')}
+                        className="text-[14px] font-extrabold text-[#B91C1C] underline"
+                      >
+                        அனைத்தும் →
+                      </button>
+                    </div>
+
+                    {loadingData ? (
+                      <div className="py-4 text-center text-[14px] text-[#574C3F]">
+                        <RefreshCw className="h-4 w-4 inline animate-spin mr-1.5" />
+                        Loading...
+                      </div>
+                    ) : loadError ? (
+                      <p className="text-[14px] font-bold text-[#991B1B]">
+                        Balances unavailable
+                      </p>
+                    ) : (
+                      <div className="divide-y divide-[#EDE3CC]">
+                        {customers.slice(0, 5).map((cust) => {
+                          const balPaise = cust.balance_paise ?? Math.round(cust.balance_inr * 100);
+                          const hasDue = balPaise > 0;
+                          return (
+                            <button
+                              key={cust.id}
+                              type="button"
+                              onClick={() => setActiveTab('khata')}
+                              className="w-full py-2.5 flex items-end gap-1 text-left"
+                            >
+                              <span className="text-[16px] font-extrabold text-[#1C1917]">
+                                {cust.name_ta}
+                                <span className="ml-1.5 text-[12px] font-semibold text-[#574C3F]">
+                                  {cust.area}
+                                </span>
+                              </span>
+                              <span className="dotted-leader" aria-hidden="true" />
+                              <span
+                                className={`font-slab tabular-nums text-[19px] font-bold shrink-0 ${
+                                  hasDue ? 'text-[#B91C1C]' : 'text-[#15803D]'
+                                }`}
+                              >
+                                ₹{formatPaiseDisplay(balPaise)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
-                ) : (
-                  <div className="divide-y divide-[#EDE3CC]">
-                    {customers.slice(0, 5).map((cust) => {
-                      const hasDue = cust.balance_inr > 0;
-                      return (
-                        <button
-                          key={cust.id}
-                          type="button"
-                          onClick={() => setActiveTab('khata')}
-                          className="w-full py-2.5 flex items-end gap-1 text-left"
-                        >
-                          <span className="text-[17px] font-extrabold text-[#1C1917]">
-                            {cust.name_ta}
-                            <span className="ml-1.5 text-[12px] font-semibold text-[#574C3F]">
-                              {cust.area}
-                            </span>
-                          </span>
-                          <span className="dotted-leader" aria-hidden="true" />
-                          <span
-                            className={`font-slab tabular-nums text-[20px] font-bold shrink-0 ${
-                              hasDue ? 'text-[#B91C1C]' : 'text-[#15803D]'
-                            }`}
-                          >
-                            ₹{formatInr(cust.balance_inr)}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
+                </aside>
               </div>
-            </aside>
-          </div>
-        )}
+            )}
 
-        {activeTab === 'sales' && (
-          <div className="mx-auto max-w-2xl">
-            <SalesTab
-              entries={entries}
-              timezone={timezone}
-              filter={salesFilter}
-              loading={loadingData}
-              error={loadError}
-              lexicon={lexicon}
-              priceList={priceList}
-              onFilterChange={setSalesFilter}
-              onUndo={handleRequestUndoEntry}
-              onRetry={() => void loadAll()}
-            />
-          </div>
-        )}
+            {activeTab === 'sales' && (
+              <div className="mx-auto max-w-2xl">
+                <SalesTab
+                  entries={entries}
+                  timezone={timezone}
+                  filter={salesFilter}
+                  loading={loadingData}
+                  error={loadError}
+                  lexicon={lexicon}
+                  priceList={priceList}
+                  onFilterChange={setSalesFilter}
+                  onUndo={handleRequestUndoEntry}
+                  onRetry={() => void loadAll()}
+                />
+              </div>
+            )}
 
-        {activeTab === 'khata' && (
-          <div className="mx-auto max-w-2xl">
-            <KhataTab
-              customers={customers}
-              entries={entries}
-              timezone={timezone}
-              loading={loadingData}
-              error={loadError}
-              lexicon={lexicon}
-              priceList={priceList}
-              onQuickCommand={(text) => {
-                setInputText(text);
-                setActiveTab('home');
-              }}
-              onUndoEntry={handleRequestUndoEntry}
-              onRetry={() => void loadAll()}
-            />
-          </div>
-        )}
+            {activeTab === 'khata' && (
+              <div className="mx-auto max-w-2xl">
+                <KhataTab
+                  customers={customers}
+                  entries={entries}
+                  timezone={timezone}
+                  loading={loadingData}
+                  error={loadError}
+                  lexicon={lexicon}
+                  priceList={priceList}
+                  onQuickCommand={(text) => {
+                    setInputText(text);
+                    setActiveTab('home');
+                  }}
+                  onUndoEntry={handleRequestUndoEntry}
+                  onRetry={() => void loadAll()}
+                />
+              </div>
+            )}
 
-        {activeTab === 'settings' && (
-          <div className="mx-auto max-w-2xl">
-            <SettingsPanel
-              meta={meta}
-              lang={lang}
-              voiceEnabled={voiceEnabled}
-              hasTamilVoice={voice.hasTamilVoice}
-              priceList={priceList}
-              lexicon={lexicon}
-              resettingDemo={resettingDemo}
-              onBack={() => setActiveTab('home')}
-              onLangChange={handleLangChange}
-              onVoiceEnabledChange={handleVoiceEnabledChange}
-              onPriceListChange={handlePriceListChange}
-              onResetPriceList={() => handlePriceListChange(buildDefaultPriceList(lexicon))}
-              onLexiconChange={handleLexiconChange}
-              onResetLexicon={() => handleLexiconChange(DEFAULT_LEXICON)}
-              onResetDemo={() => void handleResetDemo()}
-            />
-          </div>
+            {activeTab === 'settings' && (
+              <div className="mx-auto max-w-2xl">
+                <SettingsPanel
+                  meta={meta}
+                  voiceHealth={voiceHealth}
+                  onRefreshVoiceHealth={() => refreshVoiceHealth(true)}
+                  lang={lang}
+                  voiceEnabled={voiceEnabled}
+                  hasTamilVoice={voice.hasTamilVoice}
+                  catalogItems={catalogItems}
+                  onCatalogUpdated={(items) => {
+                    mergeCatalogIntoState(items);
+                    if (liveBillRowsRef.current.length > 0) {
+                      void requoteBillRows(liveBillRowsRef.current);
+                    }
+                  }}
+                  priceList={priceList}
+                  lexicon={lexicon}
+                  resettingDemo={resettingDemo}
+                  onBack={() => setActiveTab('home')}
+                  onLangChange={handleLangChange}
+                  onVoiceEnabledChange={handleVoiceEnabledChange}
+                  onPriceListChange={handlePriceListChange}
+                  onLexiconChange={handleLexiconChange}
+                  onResetLexicon={() => handleLexiconChange(DEFAULT_LEXICON)}
+                  onResetDemo={() => void handleResetDemo()}
+                  onSignOut={() => void handleSignOut()}
+                />
+              </div>
+            )}
+          </>
         )}
       </main>
 
-      {/* Small Green Save Toast: "சேமிக்கப்பட்டது / Saved" */}
+      {/* Green Save Toast: ONLY shown after committed server response */}
       {savedToast && (
         <div
           role="status"
@@ -1831,10 +3313,11 @@ export function App() {
             </div>
           </div>
 
-          {savedToast.canUndo && (
+          {savedToast.canUndo && savedToast.entryId !== null && (
             <button
               type="button"
-              onClick={handleUndoLatest}
+              data-testid="toast-undo-btn"
+              onClick={handleUndoToastEntry}
               className="min-h-[44px] shrink-0 inline-flex items-center gap-1 rounded-lg bg-[#FFFDF5] text-[#1C1917] px-3 text-[13px] font-extrabold"
             >
               <RotateCcw className="h-3.5 w-3.5" />
@@ -1844,7 +3327,7 @@ export function App() {
         </div>
       )}
 
-      {/* Bottom Tab Bar (முகப்பு Home, விற்பனை Sales, கடன் Khata) — solid cream, no blur */}
+      {/* Bottom Tab Bar */}
       <nav
         aria-label="Primary navigation"
         className="fixed bottom-0 inset-x-0 z-30 border-t-2 border-[#C7B797] bg-[#FAF5E6] px-2 py-1.5 safe-bottom"
@@ -1881,16 +3364,16 @@ export function App() {
         </div>
       </nav>
 
-      {/* Confirmation Receipt Sheet for Khata Credit / Repayment / Undo */}
+      {/* Immutable Server-Priced Confirmation Receipt Sheet */}
       <ConfirmSheet
+        draft={activeDraft}
         actions={confirmActions}
+        actionResults={confirmActionResults}
         submitting={submittingConfirm}
+        commitStatus={commitStatus}
         errorMessage={confirmError}
-        onConfirm={() => void executeConfirmedActions(confirmActions)}
-        onCancel={() => {
-          setConfirmActions([]);
-          setConfirmError(null);
-        }}
+        onConfirm={() => void handleConfirmCommit()}
+        onCancel={handleCancelConfirm}
       />
     </div>
   );

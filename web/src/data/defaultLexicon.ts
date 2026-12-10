@@ -195,11 +195,11 @@ function levenshtein(a: string, b: string): number {
   return prev[b.length];
 }
 
-export function resolvePriceEntry(
+export function findCatalogPriceEntry(
   itemName: string,
   priceList: PriceListMap,
   lexicon: TamilShopLexicon = DEFAULT_LEXICON
-): { canonical: string; unitPrice: number; unit: string; tamil: string } {
+): { canonical: string; unitPrice: number; unit: string; tamil: string } | null {
   const clean = itemName.trim().toLowerCase();
   if (priceList[itemName]) {
     return { canonical: itemName, ...priceList[itemName] };
@@ -225,7 +225,7 @@ export function resolvePriceEntry(
       tamil: lexMatch.tamil,
     };
   }
-  if (/^[a-z]{4,}$/.test(clean)) {
+  if (/^[a-z]{5,}$/.test(clean)) {
     const maxDist = clean.length >= 6 ? 2 : 1;
     let best: { item: (typeof lexicon.items)[number]; dist: number } | null = null;
     for (const it of lexicon.items) {
@@ -251,7 +251,32 @@ export function resolvePriceEntry(
       };
     }
   }
-  return { canonical: itemName, unitPrice: 50, unit: 'unit', tamil: itemName };
+  return null;
+}
+
+export function resolvePriceEntry(
+  itemName: string,
+  priceList: PriceListMap,
+  lexicon: TamilShopLexicon = DEFAULT_LEXICON
+): { canonical: string; unitPrice: number; unit: string; tamil: string } {
+  return (
+    findCatalogPriceEntry(itemName, priceList, lexicon) ?? {
+      canonical: itemName,
+      unitPrice: 0,
+      unit: 'unit',
+      tamil: itemName,
+    }
+  );
+}
+
+function isCompatibleUnitPair(catalogUnitRaw: string, spokenUnitRaw: string): boolean {
+  const c = catalogUnitRaw.trim().toLowerCase();
+  const s = spokenUnitRaw.trim().toLowerCase();
+  if (c === s) return true;
+  if ((c === 'kg' && s === 'g') || (c === 'g' && s === 'kg')) return true;
+  if ((c === 'litre' && s === 'ml') || (c === 'ml' && s === 'litre')) return true;
+  if ((c === 'bag' && s === 'kg') || (c === 'kg' && s === 'bag')) return true;
+  return false;
 }
 
 export function calculateRowPrice(
@@ -260,19 +285,49 @@ export function calculateRowPrice(
   unit: string,
   priceList: PriceListMap,
   lexicon: TamilShopLexicon = DEFAULT_LEXICON
-): { unitPrice: number; lineTotal: number } {
-  const entry = resolvePriceEntry(canonicalItem, priceList, lexicon);
+): {
+  unitPrice: number;
+  lineTotal: number;
+  priceUnknown: boolean;
+  priceReason?: 'unknown_item' | 'unit_mismatch';
+} {
+  const entry = findCatalogPriceEntry(canonicalItem, priceList, lexicon);
+  if (!entry || entry.unitPrice <= 0) {
+    return {
+      unitPrice: 0,
+      lineTotal: 0,
+      priceUnknown: true,
+      priceReason: 'unknown_item',
+    };
+  }
+  if (!isCompatibleUnitPair(entry.unit, unit)) {
+    return {
+      unitPrice: 0,
+      lineTotal: 0,
+      priceUnknown: true,
+      priceReason: 'unit_mismatch',
+    };
+  }
+
+  const c = entry.unit.trim().toLowerCase();
+  const s = unit.trim().toLowerCase();
   const unitPrice = entry.unitPrice;
   let multiplier = qty;
-  if (unit === 'g' && entry.unit === 'kg') {
+  if (s === 'g' && c === 'kg') {
     multiplier = qty / 1000;
-  } else if (unit === 'ml' && entry.unit === 'litre') {
+  } else if (s === 'kg' && c === 'g') {
+    multiplier = qty * 1000;
+  } else if (s === 'ml' && c === 'litre') {
     multiplier = qty / 1000;
-  } else if (unit === 'bag' && entry.unit === 'kg') {
+  } else if (s === 'litre' && c === 'ml') {
+    multiplier = qty * 1000;
+  } else if (s === 'bag' && c === 'kg') {
     multiplier = qty * 25;
+  } else if (s === 'kg' && c === 'bag') {
+    multiplier = qty / 25;
   }
   const lineTotal = Math.max(1, Math.round(unitPrice * multiplier));
-  return { unitPrice, lineTotal };
+  return { unitPrice, lineTotal, priceUnknown: false };
 }
 
 /**

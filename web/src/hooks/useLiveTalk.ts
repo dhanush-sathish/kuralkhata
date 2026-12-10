@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { getAuthToken } from '../api/client';
 import type {
+  CatalogSuggestionInfo,
   ConversationState,
   CustomerCandidate,
   PaymentMode,
@@ -26,6 +28,32 @@ export type LiveTalkActionPayload =
     }
   | {
       type: 'action';
+      action: 'update_item_quantity';
+      canonical_item: string;
+      quantity: number;
+      unit: string;
+    }
+  | {
+      type: 'action';
+      action: 'clarify_catalog_item';
+      reason: 'confirm_catalog_suggestion' | 'confirm_new_catalog_item';
+      spoken_phrase: string;
+      quantity: number;
+      unit: string;
+      explicit_price_inr: number | null;
+      suggestion: CatalogSuggestionInfo | null;
+      candidates: Array<{
+        id: number;
+        name_en: string;
+        name_ta: string;
+        unit: string;
+        default_price_inr: number | null;
+        default_price_paise?: number | null;
+        score: number;
+      }>;
+    }
+  | {
+      type: 'action';
       action: 'cancel_items';
       cancellations: VoiceParsedCancellation[];
     }
@@ -42,11 +70,13 @@ export type LiveTalkActionPayload =
         name: string;
         name_ta: string;
         area: string;
+        balance_paise?: number;
         balance_inr: number;
       };
       intent: 'credit' | 'repayment' | 'balance_query';
       amount_inr?: number | null;
       payment_mode?: PaymentMode;
+      balance_paise?: number;
       balance_inr?: number;
       message_ta?: string;
       message_en?: string;
@@ -55,18 +85,36 @@ export type LiveTalkActionPayload =
       type: 'action';
       action: 'add_customer';
       customer_name: string;
+      customer_name_ta?: string;
       area: string;
       standalone?: boolean;
+    }
+  | {
+      type: 'action';
+      action: 'propose_reversal';
+      entry_id: number;
+    }
+  | {
+      type: 'action';
+      action: 'preview_whatsapp_reminder';
+      customer: {
+        id: number;
+        name: string;
+        name_ta: string;
+        area: string;
+        balance_paise?: number;
+        balance_inr: number;
+      };
+      message_ta: string;
+      message_en: string;
+      whatsapp_url: string | null;
     }
   | {
       type: 'action';
       action: 'request_save';
       payment_type?: PaymentMode | null;
       customer_name?: string | null;
-    }
-  | {
-      type: 'action';
-      action: 'confirm_save';
+      bill_total_inr?: number | null;
     }
   | {
       type: 'action';
@@ -82,6 +130,7 @@ export interface LivePriceItemSetup {
 
 interface UseLiveTalkOptions {
   lang: SpeechLang;
+  voiceEnabled?: boolean;
   onAction: (payload: LiveTalkActionPayload) => void;
   onUnavailable: (message: string) => void;
   onModelTranscript?: (text: string) => void;
@@ -143,6 +192,7 @@ function base64ToFloat32Pcm(base64: string): Float32Array {
 
 export function useLiveTalk({
   lang,
+  voiceEnabled = true,
   onAction,
   onUnavailable,
   onModelTranscript,
@@ -172,11 +222,13 @@ export function useLiveTalk({
   const stateRef = useRef<ConversationState>('idle');
   const manualStopRef = useRef(false);
   const langRef = useRef<SpeechLang>(lang);
+  const voiceEnabledRef = useRef<boolean>(voiceEnabled);
   const onActionRef = useRef(onAction);
   const onUnavailableRef = useRef(onUnavailable);
   const onModelTranscriptRef = useRef(onModelTranscript);
 
   langRef.current = lang;
+  voiceEnabledRef.current = voiceEnabled;
   onActionRef.current = onAction;
   onUnavailableRef.current = onUnavailable;
   onModelTranscriptRef.current = onModelTranscript;
@@ -280,6 +332,7 @@ export function useLiveTalk({
 
   const playAudioChunk = useCallback(
     (base64Audio: string) => {
+      if (!voiceEnabledRef.current) return;
       const outCtx = outputAudioCtxRef.current;
       if (!outCtx || !activeRef.current) return;
       if (outCtx.state === 'suspended') {
@@ -401,6 +454,7 @@ export function useLiveTalk({
               lang: langRef.current,
               price_items: priceItems,
               confirmationOpen,
+              auth_token: getAuthToken(),
             })
           );
         };
@@ -578,7 +632,15 @@ export function useLiveTalk({
   }, []);
 
   useEffect(() => {
+    const onHide = () => {
+      if (activeRef.current) {
+        manualStopRef.current = true;
+        teardownSession();
+      }
+    };
+    window.addEventListener('pagehide', onHide);
     return () => {
+      window.removeEventListener('pagehide', onHide);
       manualStopRef.current = true;
       teardownSession();
     };

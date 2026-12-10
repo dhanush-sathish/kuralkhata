@@ -29,6 +29,19 @@ export function ClarificationCard({
             {pending.question_ta}
           </p>
           <p className="text-[14px] font-semibold text-[#574C3F] mt-0.5">{pending.question_en}</p>
+          {(pending.reason === 'confirm_catalog_suggestion' ||
+            pending.reason === 'confirm_new_catalog_item') &&
+            pending.unresolved_item && (
+              <div
+                data-testid="clarify-spoken-word"
+                className="mt-2 inline-flex items-center gap-2 rounded-lg border border-[#C7B797] bg-[#FFFDF5] px-2.5 py-1 text-[13px] font-extrabold text-[#1C1917]"
+              >
+                <span>&ldquo;{pending.unresolved_item.spoken_phrase}&rdquo;</span>
+                <span className="text-[#574C3F]">
+                  · {pending.unresolved_item.qty} {pending.unresolved_item.unit}
+                </span>
+              </div>
+            )}
         </div>
         <button
           type="button"

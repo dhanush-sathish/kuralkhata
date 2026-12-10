@@ -74,7 +74,7 @@ test('WS /api/live bridges 16kHz audio, relays 24kHz audio + interruption, and e
   const liveConfig = {
     ...baseConfig,
     geminiApiKey: 'test-live-key',
-    geminiLiveModel: 'gemini-3.8-live',
+    geminiLiveModel: DEFAULT_GEMINI_LIVE_MODEL,
   };
   const pool = createMemoryPool();
   await seedDemoDataOnce(pool, liveConfig.shopTimezone);
@@ -209,7 +209,7 @@ test('WS /api/live bridges 16kHz audio, relays 24kHz audio + interruption, and e
       FunctionResponseScheduling.WHEN_IDLE
     );
 
-    // 3. Premature confirm_save(true) BEFORE ConfirmSheet opens must emit request_save first
+    // 3. Model MUST NEVER have commit power: confirm_save is rejected with MODEL_COMMIT_FORBIDDEN
     onmessage({
       toolCall: {
         functionCalls: [{ id: 'call-3', name: 'confirm_save', args: { confirm: true } }],
@@ -217,19 +217,22 @@ test('WS /api/live bridges 16kHz audio, relays 24kHz audio + interruption, and e
     } as unknown as LiveServerMessage);
 
     await new Promise((r) => setTimeout(r, 20));
-    const reqSaveAction = messages.find((m) => m.type === 'action' && m.action === 'request_save');
-    assert.ok(reqSaveAction);
     assert.equal(messages.some((m) => m.type === 'action' && m.action === 'confirm_save'), false);
+    const forbiddenResp = sentToolResponses
+      .flatMap((r) => r.functionResponses ?? [])
+      .find((fr) => fr.id === 'call-3');
+    assert.equal(forbiddenResp?.response?.code, 'MODEL_COMMIT_FORBIDDEN');
 
-    // 4. Subsequent confirm_save(true) AFTER ConfirmSheet opened executes save
+    // 4. request_save opens review sheet only (never commits)
     onmessage({
       toolCall: {
-        functionCalls: [{ id: 'call-4', name: 'confirm_save', args: { confirm: true } }],
+        functionCalls: [{ id: 'call-4', name: 'request_save', args: { payment_type: 'cash' } }],
       },
     } as unknown as LiveServerMessage);
 
     await new Promise((r) => setTimeout(r, 20));
-    assert.ok(messages.some((m) => m.type === 'action' && m.action === 'confirm_save'));
+    assert.ok(messages.some((m) => m.type === 'action' && m.action === 'request_save'));
+    assert.equal(messages.some((m) => m.type === 'action' && m.action === 'confirm_save'), false);
 
     // 5. Relay 24kHz audio and interruption signal
     onmessage({
@@ -250,3 +253,267 @@ test('WS /api/live bridges 16kHz audio, relays 24kHz audio + interruption, and e
     await pool.end().catch(() => {});
   }
 });
+
+test('WS /api/live enforces SHOP_PASSCODE token and invalidates confirmationShown when draft changes', async () => {
+  const { issueShopSessionToken } = await import('../src/services/auth.js');
+  const baseConfig = loadConfig();
+  const securedLiveConfig = {
+    ...baseConfig,
+    geminiApiKey: 'test-live-key',
+    geminiLiveModel: 'gemini-3.8-live',
+    shopPasscode: '4321',
+    sessionSecret: 'ws-test-secret-0123456789abcdef',
+  };
+  const pool = createMemoryPool();
+  await seedDemoDataOnce(pool, securedLiveConfig.shopTimezone);
+  configureLedgerService({
+    pool,
+    shopName: securedLiveConfig.shopName,
+    timezone: securedLiveConfig.shopTimezone,
+  });
+
+  let capturedParams: LiveConnectParameters | null = null;
+  const mockSession = {
+    sendRealtimeInput() {},
+    sendToolResponse() {},
+    close() {},
+  } as unknown as Session;
+
+  const app = createApp({ pool, config: securedLiveConfig, isReady: () => true });
+  const server = http.createServer(app);
+  const liveWss = attachLiveWebSocketServer(server, {
+    pool,
+    config: securedLiveConfig,
+    connectLiveFn: async (params) => {
+      capturedParams = params;
+      return mockSession;
+    },
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') throw new Error('Bind failed');
+
+  try {
+    // 1. Unauthenticated WS setup must be rejected with UNAUTHORIZED
+    const unauthWs = new WebSocket(`ws://127.0.0.1:${addr.port}/api/live`);
+    await new Promise<void>((resolve, reject) => {
+      unauthWs.once('open', () => resolve());
+      unauthWs.once('error', reject);
+    });
+    unauthWs.send(JSON.stringify({ type: 'setup', lang: 'ta-IN', auth_token: 'bad-token' }));
+    const errMsg = await nextMessage(unauthWs);
+    assert.equal(errMsg.type, 'error');
+    assert.equal(errMsg.code, 'UNAUTHORIZED');
+    await new Promise<void>((resolve) => {
+      if (unauthWs.readyState === WebSocket.CLOSED) return resolve();
+      unauthWs.once('close', () => resolve());
+    });
+
+    // 2. Authenticated WS setup connects and invalidates confirmation when draft mutates
+    const { token } = issueShopSessionToken(securedLiveConfig);
+    const authWs = new WebSocket(`ws://127.0.0.1:${addr.port}/api/live`);
+    const messages: Array<Record<string, unknown>> = [];
+    authWs.on('message', (buf) => {
+      messages.push(JSON.parse(buf.toString()) as Record<string, unknown>);
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      authWs.once('open', () => resolve());
+      authWs.once('error', reject);
+    });
+    authWs.send(JSON.stringify({ type: 'setup', lang: 'ta-IN', auth_token: token }));
+    await new Promise<void>((resolve) => {
+      const check = () => {
+        if (messages.some((m) => m.type === 'ready')) return resolve();
+        setTimeout(check, 10);
+      };
+      check();
+    });
+
+    const onmessage = (capturedParams as LiveConnectParameters).callbacks?.onmessage;
+    assert.ok(onmessage);
+
+    // Wait helper for async WS/tool responses
+    const waitForCondition = async (pred: () => boolean, timeoutMs = 1500) => {
+      const start = Date.now();
+      while (!pred()) {
+        if (Date.now() - start > timeoutMs) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    // request_save opens confirmation, then add_items invalidates confirmation
+    onmessage({
+      toolCall: { functionCalls: [{ id: 'c1', name: 'request_save', args: { payment_type: 'cash' } }] },
+    } as unknown as LiveServerMessage);
+    await waitForCondition(() => messages.some((m) => m.type === 'action' && m.action === 'request_save'));
+
+    onmessage({
+      toolCall: {
+        functionCalls: [
+          {
+            id: 'c2',
+            name: 'add_items',
+            args: {
+              items: [{ canonical_item: 'dragonfruit', spoken_alias: 'dragonfruit', quantity: 1, unit: 'kg' }],
+            },
+          },
+        ],
+      },
+    } as unknown as LiveServerMessage);
+    await waitForCondition(() =>
+      messages.some((m) => m.type === 'action' && m.action === 'clarify_catalog_item')
+    );
+    // Unlisted/low-confidence word triggers clarify_catalog_item instead of adding an unconfirmed bill line
+    assert.equal(messages.some((m) => m.type === 'action' && m.action === 'add_items'), false);
+    const clarifyCatalog = messages.find(
+      (m) => m.type === 'action' && m.action === 'clarify_catalog_item'
+    );
+    assert.ok(clarifyCatalog);
+    assert.equal(clarifyCatalog.reason, 'confirm_new_catalog_item');
+    assert.equal(clarifyCatalog.spoken_phrase, 'dragonfruit');
+
+    // Calling confirm_save(true) MUST always be rejected with MODEL_COMMIT_FORBIDDEN (never commits)
+    onmessage({
+      toolCall: { functionCalls: [{ id: 'c3', name: 'confirm_save', args: { confirm: true } }] },
+    } as unknown as LiveServerMessage);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(messages.some((m) => m.type === 'action' && m.action === 'confirm_save'), false);
+
+    // match_item tool enforces candidate_ids and rejects hallucinated IDs
+    const sentMatchResponses: Array<{
+      functionResponses?: Array<{ id?: string; name?: string; response?: Record<string, unknown> }>;
+    }> = [];
+    const origSendToolResponse = mockSession.sendToolResponse.bind(mockSession);
+    mockSession.sendToolResponse = ((resp: unknown) => {
+      sentMatchResponses.push(resp as (typeof sentMatchResponses)[number]);
+      return origSendToolResponse(resp as never);
+    }) as typeof mockSession.sendToolResponse;
+
+    onmessage({
+      toolCall: {
+        functionCalls: [
+          {
+            id: 'c-match-bad',
+            name: 'match_item',
+            args: { spoken_phrase: 'pappu', candidate_ids: [1, 2], chosen_id: '9999' },
+          },
+          {
+            id: 'c-match-ok',
+            name: 'match_item',
+            args: { spoken_phrase: 'pappu', candidate_ids: [1, 2], chosen_id: '1' },
+          },
+        ],
+      },
+    } as unknown as LiveServerMessage);
+    await waitForCondition(() => sentMatchResponses.length >= 2);
+    const badMatchResp = sentMatchResponses
+      .flatMap((r) => r.functionResponses ?? [])
+      .find((fr) => fr.id === 'c-match-bad');
+    const okMatchResp = sentMatchResponses
+      .flatMap((r) => r.functionResponses ?? [])
+      .find((fr) => fr.id === 'c-match-ok');
+    assert.equal(badMatchResp?.response?.rejected_invalid_id, true);
+    assert.equal(badMatchResp?.response?.chosen_id, null);
+    assert.equal(okMatchResp?.response?.rejected_invalid_id, false);
+    assert.equal(okMatchResp?.response?.chosen_id, 1);
+
+    // Balance query reads live DB balance for Selvi (Rs 480)
+    onmessage({
+      toolCall: {
+        functionCalls: [
+          { id: 'c4', name: 'select_customer', args: { customer_name: 'Selvi', intent: 'balance_query' } },
+        ],
+      },
+    } as unknown as LiveServerMessage);
+    await waitForCondition(() =>
+      messages.some(
+        (m) => m.type === 'action' && m.action === 'select_customer' && m.intent === 'balance_query'
+      )
+    );
+    const balAction = messages.find(
+      (m) => m.type === 'action' && m.action === 'select_customer' && m.intent === 'balance_query'
+    );
+    assert.ok(balAction);
+    assert.equal(balAction.balance_inr, 480);
+
+    authWs.close();
+  } finally {
+    await liveWss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await pool.end().catch(() => {});
+  }
+});
+
+test('WS /api/live blocks saves when storageMode is postgres_unavailable', async () => {
+  const baseConfig = loadConfig();
+  const liveConfig = { ...baseConfig, geminiApiKey: 'test-live-key' };
+  const pool = createMemoryPool();
+  await seedDemoDataOnce(pool, liveConfig.shopTimezone);
+  configureLedgerService({
+    pool,
+    shopName: liveConfig.shopName,
+    timezone: liveConfig.shopTimezone,
+  });
+
+  let capturedParams: LiveConnectParameters | null = null;
+  const toolResponses: Array<{ functionResponses?: Array<{ response?: Record<string, unknown> }> }> = [];
+  const mockSession = {
+    sendRealtimeInput() {},
+    sendToolResponse(resp: unknown) {
+      toolResponses.push(resp as (typeof toolResponses)[number]);
+    },
+    close() {},
+  } as unknown as Session;
+
+  const app = createApp({ pool, config: liveConfig, isReady: () => true, storageMode: 'postgres_unavailable' });
+  const server = http.createServer(app);
+  const liveWss = attachLiveWebSocketServer(server, {
+    pool,
+    config: liveConfig,
+    storageMode: 'postgres_unavailable',
+    connectLiveFn: async (params) => {
+      capturedParams = params;
+      return mockSession;
+    },
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') throw new Error('Bind failed');
+
+  try {
+    const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/api/live`);
+    const messages: Array<Record<string, unknown>> = [];
+    ws.on('message', (buf) => {
+      messages.push(JSON.parse(buf.toString()) as Record<string, unknown>);
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    ws.send(JSON.stringify({ type: 'setup', lang: 'ta-IN' }));
+    await new Promise<void>((resolve) => {
+      const check = () => {
+        if (messages.some((m) => m.type === 'ready')) return resolve();
+        setTimeout(check, 10);
+      };
+      check();
+    });
+
+    const onmessage = (capturedParams as LiveConnectParameters).callbacks?.onmessage;
+    onmessage?.({
+      toolCall: { functionCalls: [{ id: 's1', name: 'request_save', args: { payment_type: 'cash' } }] },
+    } as unknown as LiveServerMessage);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(messages.some((m) => m.type === 'action' && m.action === 'request_save'), false);
+    assert.equal(toolResponses[0]?.functionResponses?.[0]?.response?.writes_blocked, true);
+    ws.close();
+  } finally {
+    await liveWss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await pool.end().catch(() => {});
+  }
+});
+
