@@ -625,3 +625,123 @@ test('matchItemWithGemini & resolveActions strictly validate candidate_ids and r
   assert.equal(resolvedUnknown.pending?.reason, 'confirm_new_catalog_item');
   assert.equal(resolvedUnknown.pending?.draft.items.length, 0);
 });
+
+test('Cross-script Devanagari/Tamil/Latin phonetic matching resolves unlisted spellings and flags ambiguous बेंगाल', () => {
+  const catalog = buildCatalogFromLexicon();
+
+  // Unlisted Devanagari phonetic spelling of thakkali ("थक्काली") -> high match to tomato without alias entry
+  const unlistedTomato = matchCatalogCandidates('थक्काली', catalog);
+  assert.equal(unlistedTomato.tier, 'high', `Expected high for थक्काली, got ${unlistedTomato.tier} (${unlistedTomato.top?.score})`);
+  assert.equal(unlistedTomato.top?.item.name_en, 'tomato');
+
+  // Unlisted Devanagari phonetic spelling of pacharisi ("पच्चरसी") -> high match to raw rice
+  const unlistedRawRice = matchCatalogCandidates('पचरसी', catalog);
+  assert.equal(unlistedRawRice.tier, 'high');
+  assert.equal(unlistedRawRice.top?.item.name_en, 'raw rice');
+
+  // Ambiguous truncated "बेंगाल" -> medium match to chana dal (via "bengal gram" token overlap), never blind guess
+  const bengal = matchCatalogCandidates('बेंगाल', catalog);
+  assert.equal(bengal.tier, 'medium', `Expected medium for बेंगाल, got ${bengal.tier} (${bengal.top?.score})`);
+  assert.equal(bengal.top?.item.name_en, 'chana dal');
+});
+
+test('Mixed-script HTTP /api/parse resolves तकली, बेंगाल (confirm+learn), पचरसी, and bare பச்சரிசி missing_quantity', async () => {
+  // 1. Bare "பச்சரிசி" -> asks missing_quantity (never needs_repeat or invented 1 kg)
+  const bareStep1 = await apiJson<{
+    status: string;
+    pending: { reason: string; target_item: string | null; question_en: string; draft: { items: Array<{ item: string; missing_quantity?: boolean }> } };
+  }>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({ text: 'பச்சரிசி' }),
+  });
+  assert.equal(bareStep1.status, 200);
+  assert.equal(bareStep1.body.status, 'needs_clarification');
+  assert.equal(bareStep1.body.pending.reason, 'missing_quantity');
+  assert.equal(bareStep1.body.pending.target_item, 'raw rice');
+  assert.equal(bareStep1.body.pending.draft.items[0]?.missing_quantity, true);
+
+  // Follow-up quantity answer "2 kg" resolves raw rice 2 kg
+  const bareStep2 = await apiJson<{
+    status: string;
+    pending: { reason: string; draft: { items: Array<{ item: string; qty: number; unit: string; missing_quantity?: boolean }> } };
+  }>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({ text: '2 kg', context: { pending: bareStep1.body.pending } }),
+  });
+  assert.equal(bareStep2.status, 200);
+  assert.equal(bareStep2.body.status, 'needs_clarification');
+  assert.equal(bareStep2.body.pending.reason, 'missing_payment_mode');
+  assert.deepEqual(
+    bareStep2.body.pending.draft.items.map((it) => ({ item: it.item, qty: it.qty, unit: it.unit })),
+    [{ item: 'raw rice', qty: 2, unit: 'kg' }]
+  );
+
+  // 2. Combined mixed-script utterance: "half kilo तकली, three kilo बेंगाल, पचरसी two kilo"
+  const combo1 = await apiJson<{
+    status: string;
+    pending: {
+      reason: string;
+      target_item: string | null;
+      catalog_suggestion?: { name_en: string };
+      draft: { items: Array<{ item: string; qty: number; unit: string }> };
+      remaining_unresolved_items?: Array<{ spoken_phrase: string; qty: number; unit: string }>;
+    };
+  }>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({ text: 'half kilo तकली, three kilo बेंगाल, पचरसी two kilo' }),
+  });
+  assert.equal(combo1.status, 200);
+  assert.equal(combo1.body.status, 'needs_clarification');
+  assert.equal(combo1.body.pending.reason, 'confirm_catalog_suggestion');
+  assert.equal(combo1.body.pending.target_item, 'बेंगाल');
+  assert.equal(combo1.body.pending.catalog_suggestion?.name_en, 'chana dal');
+  // Tomato already grounded in draft while awaiting confirmation of बेंगाल
+  assert.deepEqual(
+    combo1.body.pending.draft.items.map((it) => ({ item: it.item, qty: it.qty, unit: it.unit })),
+    [{ item: 'tomato', qty: 0.5, unit: 'kg' }]
+  );
+  assert.equal(combo1.body.pending.remaining_unresolved_items?.[0]?.spoken_phrase, 'पचरसी');
+
+  // Confirming "yes" learns "बेंगाल" -> chana dal and immediately grounds पचरसी -> raw rice 2 kg
+  const combo2 = await apiJson<{
+    status: string;
+    pending: {
+      reason: string;
+      draft: { items: Array<{ item: string; qty: number; unit: string }> };
+    };
+  }>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({ text: 'yes', context: { pending: combo1.body.pending } }),
+  });
+  assert.equal(combo2.status, 200);
+  assert.equal(combo2.body.status, 'needs_clarification');
+  assert.equal(combo2.body.pending.reason, 'missing_payment_mode');
+  assert.deepEqual(
+    combo2.body.pending.draft.items.map((it) => ({ item: it.item, qty: it.qty, unit: it.unit })),
+    [
+      { item: 'tomato', qty: 0.5, unit: 'kg' },
+      { item: 'chana dal', qty: 3, unit: 'kg' },
+      { item: 'raw rice', qty: 2, unit: 'kg' },
+    ]
+  );
+
+  // Subsequent utterance with "बेंगाल" now resolves all 3 immediately without asking again
+  const comboRepeat = await apiJson<{
+    status: string;
+    actions: Array<{ items: Array<{ item: string; qty: number; unit: string }> }>;
+  }>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({ text: 'half kilo तकली, three kilo बेंगाल, पचरसी two kilo cash' }),
+  });
+  assert.equal(comboRepeat.status, 200);
+  assert.equal(comboRepeat.body.status, 'ready');
+  assert.deepEqual(
+    comboRepeat.body.actions[0].items.map((it) => ({ item: it.item, qty: it.qty, unit: it.unit })),
+    [
+      { item: 'tomato', qty: 0.5, unit: 'kg' },
+      { item: 'chana dal', qty: 3, unit: 'kg' },
+      { item: 'raw rice', qty: 2, unit: 'kg' },
+    ]
+  );
+});
+

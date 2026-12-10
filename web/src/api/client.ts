@@ -160,10 +160,12 @@ export const api = {
     opts?: {
       audioBase64?: string;
       audioMimeType?: string;
+      signal?: AbortSignal;
     }
   ) =>
     requestJson<ParseResponse>('/api/parse', {
       method: 'POST',
+      signal: opts?.signal,
       body: JSON.stringify({
         text,
         ...(typeof sttConfidence === 'number' ? { stt_confidence: sttConfidence } : {}),

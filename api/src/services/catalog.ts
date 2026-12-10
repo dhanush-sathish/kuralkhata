@@ -1,5 +1,12 @@
 import type pg from 'pg';
 import { DEFAULT_SHOP_ID } from '../config.js';
+import {
+  crossScriptConsonantKey,
+  crossScriptPhoneticKey,
+  hasDevanagariScript,
+  hasTamilScript,
+  normalizeIndicDigitsAndUnicode,
+} from './scriptNormalizer.js';
 import { loadTamilLexicon } from './skillLoader.js';
 
 export type CatalogAliasSource = 'seed' | 'learned';
@@ -183,11 +190,21 @@ export function tanglishPhoneticKey(input: string): string {
     .join('');
 }
 
+export function normalizeDevanagariText(input: string): string {
+  return normalizeIndicDigitsAndUnicode(input)
+    .replace(/[.,;!?'"`~()[\]{}]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function normalizeCatalogPhrase(input: string): string {
-  const trimmed = input.trim();
+  const trimmed = normalizeIndicDigitsAndUnicode(input).trim();
   if (!trimmed) return '';
-  if (/[\u0B80-\u0BFF]/.test(trimmed)) {
+  if (hasTamilScript(trimmed)) {
     return normalizeTamilText(trimmed);
+  }
+  if (hasDevanagariScript(trimmed)) {
+    return normalizeDevanagariText(trimmed);
   }
   return normalizeTanglishText(trimmed);
 }
@@ -230,11 +247,13 @@ function scoreAliasAgainstPhrase(
   normPhrase: string,
   tamilKeyPhrase: string,
   tanglishKeyPhrase: string,
+  crossKeyPhrase: string,
+  crossConsKeyPhrase: string,
   aliasText: string,
   aliasSource: CatalogAliasSource
 ): { score: number; reason: CatalogMatchReason } {
-  const rawLower = rawPhrase.trim().toLowerCase();
-  const aliasLower = aliasText.trim().toLowerCase();
+  const rawLower = normalizeIndicDigitsAndUnicode(rawPhrase).trim().toLowerCase();
+  const aliasLower = normalizeIndicDigitsAndUnicode(aliasText).trim().toLowerCase();
   const learnedBonus = aliasSource === 'learned' ? CATALOG_MATCH_CONFIG.weights.learnedAliasBonus : 0;
 
   if (rawLower === aliasLower) {
@@ -249,10 +268,14 @@ function scoreAliasAgainstPhrase(
     };
   }
 
-  const phraseHasTamil = /[\u0B80-\u0BFF]/.test(rawPhrase);
-  const aliasHasTamil = /[\u0B80-\u0BFF]/.test(aliasText);
+  const phraseHasTamil = hasTamilScript(rawPhrase);
+  const aliasHasTamil = hasTamilScript(aliasText);
+  const phraseHasDev = hasDevanagariScript(rawPhrase);
+  const aliasHasDev = hasDevanagariScript(aliasText);
+  const phraseIsLatin = !phraseHasTamil && !phraseHasDev;
+  const aliasIsLatin = !aliasHasTamil && !aliasHasDev;
 
-  if (phraseHasTamil && aliasHasTamil) {
+  if (phraseHasTamil && aliasHasTamil && !phraseHasDev && !aliasHasDev) {
     const aliasTamilKey = tamilPhoneticKey(aliasText);
     const charSim = stringSimilarity(normPhrase, normAlias);
     if (
@@ -288,7 +311,7 @@ function scoreAliasAgainstPhrase(
     return { score: 0, reason: 'edit_distance' };
   }
 
-  if (!phraseHasTamil && !aliasHasTamil) {
+  if (phraseIsLatin && aliasIsLatin) {
     const aliasTanglishKey = tanglishPhoneticKey(aliasText);
     const charSim = stringSimilarity(normPhrase, normAlias);
 
@@ -335,6 +358,77 @@ function scoreAliasAgainstPhrase(
         learnedBonus;
       return { score: Math.min(0.84, Math.max(0, blended)), reason: 'edit_distance' };
     }
+
+    return { score: 0, reason: 'edit_distance' };
+  }
+
+  // Cross-script (Devanagari <-> Tamil <-> Latin) and Devanagari <-> Devanagari phonetic matching
+  const crossKeyAlias = crossScriptPhoneticKey(aliasText);
+  if (!crossKeyPhrase || !crossKeyAlias) {
+    return { score: 0, reason: 'edit_distance' };
+  }
+
+  if (
+    crossKeyPhrase === crossKeyAlias &&
+    crossKeyPhrase.length >= CATALOG_MATCH_CONFIG.limits.minSubstringLength
+  ) {
+    return {
+      score: Math.min(1, CATALOG_MATCH_CONFIG.weights.tamilPhoneticExact + learnedBonus),
+      reason: 'phonetic_key',
+    };
+  }
+
+  const crossConsKeyAlias = crossScriptConsonantKey(aliasText);
+  const crossSim = stringSimilarity(crossKeyPhrase, crossKeyAlias);
+  if (
+    crossConsKeyPhrase &&
+    crossConsKeyAlias &&
+    crossConsKeyPhrase === crossConsKeyAlias &&
+    crossConsKeyPhrase.length >= CATALOG_MATCH_CONFIG.limits.minSubstringLength &&
+    crossSim >= 0.84
+  ) {
+    return {
+      score: Math.min(1, CATALOG_MATCH_CONFIG.weights.tanglishPhoneticExact + learnedBonus),
+      reason: 'phonetic_key',
+    };
+  }
+
+  // Only allow token-overlap & tight fuzzy matching across scripts when Devanagari is involved
+  // (preserves strict unknown-word rejection for pure Tamil words like பன்னீர்/குர்குரே/கொத்தமல்லி)
+  if (phraseHasDev || aliasHasDev) {
+    const phraseWords = crossKeyPhrase.split(' ').filter(Boolean);
+    const aliasWords = crossKeyAlias.split(' ').filter(Boolean);
+    if (
+      phraseWords.length > 0 &&
+      aliasWords.length > 1 &&
+      phraseWords.every((pw) => pw.length >= CATALOG_MATCH_CONFIG.limits.minSubstringLength)
+    ) {
+      const overlap = phraseWords.filter((pw) =>
+        aliasWords.some((aw) => aw === pw || (aw.length >= 4 && stringSimilarity(pw, aw) >= 0.82))
+      ).length;
+      if (overlap > 0 && overlap === phraseWords.length) {
+        const ratio = overlap / aliasWords.length;
+        const score = Math.min(
+          CATALOG_MATCH_CONFIG.weights.tokenOverlapMax,
+          0.62 + ratio * 0.22 + learnedBonus
+        );
+        return { score, reason: 'token_overlap' };
+      }
+    }
+
+    if (
+      crossKeyPhrase.length >= CATALOG_MATCH_CONFIG.limits.minSubstringLength &&
+      crossKeyAlias.length >= CATALOG_MATCH_CONFIG.limits.minSubstringLength
+    ) {
+      const consSim = stringSimilarity(crossConsKeyPhrase, crossConsKeyAlias);
+      if (crossSim >= 0.72 && consSim >= 0.72) {
+        const blended =
+          crossSim * CATALOG_MATCH_CONFIG.weights.editDistanceBlendCharWeight +
+          consSim * CATALOG_MATCH_CONFIG.weights.editDistanceBlendPhoneticWeight +
+          learnedBonus;
+        return { score: Math.min(0.8, Math.max(0, blended)), reason: 'edit_distance' };
+      }
+    }
   }
 
   return { score: 0, reason: 'edit_distance' };
@@ -345,10 +439,12 @@ export function matchCatalogCandidates(
   catalogItems: CatalogItemRecord[],
   limit = CATALOG_MATCH_CONFIG.limits.topCandidates
 ): CatalogMatchResult {
-  const trimmed = spokenPhrase.trim();
+  const trimmed = normalizeIndicDigitsAndUnicode(spokenPhrase).trim();
   const normPhrase = normalizeCatalogPhrase(trimmed);
   const tamilKey = tamilPhoneticKey(trimmed);
   const tanglishKey = tanglishPhoneticKey(trimmed);
+  const crossKey = crossScriptPhoneticKey(trimmed);
+  const crossConsKey = crossScriptConsonantKey(trimmed);
 
   if (!trimmed) {
     return {
@@ -380,6 +476,8 @@ export function matchCatalogCandidates(
         normPhrase,
         tamilKey,
         tanglishKey,
+        crossKey,
+        crossConsKey,
         candidateAlias.text,
         candidateAlias.source
       );

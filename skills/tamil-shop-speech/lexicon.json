@@ -124,7 +124,25 @@
     "eighty": 80,
     "ninety": 90,
     "hundred": 100,
-    "thousand": 1000
+    "thousand": 1000,
+    "एक": 1,
+    "दो": 2,
+    "तीन": 3,
+    "चार": 4,
+    "पांच": 5,
+    "पाँच": 5,
+    "छह": 6,
+    "सात": 7,
+    "आठ": 8,
+    "नौ": 9,
+    "दस": 10,
+    "बीस": 20,
+    "पचास": 50,
+    "सौ": 100,
+    "ek": 1,
+    "teen": 3,
+    "chaar": 4,
+    "paanch": 5
   },
   "fractions": {
     "ஒண்ணே முக்கால்": 1.75,
@@ -175,24 +193,40 @@
     "ढाई": 2.5,
     "आधा": 0.5,
     "पाव": 0.25,
-    "पौना": 0.75
+    "पौना": 0.75,
+    "one and a half": 1.5,
+    "two and a half": 2.5,
+    "three and a half": 3.5,
+    "one and half": 1.5,
+    "two and half": 2.5,
+    "three quarter": 0.75,
+    "three quarters": 0.75,
+    "three-quarter": 0.75,
+    "a half": 0.5,
+    "a quarter": 0.25
   },
   "units": {
     "கிலோ": "kg",
     "கிலோகிராம்": "kg",
     "இச்சு": "kg",
     "किलो": "kg",
+    "किग्रा": "kg",
+    "किलोग्राम": "kg",
     "கிராம்": "g",
     "ग्राम": "g",
     "லிட்டர்": "litre",
     "लीटर": "litre",
     "மில்லி": "ml",
+    "मिली": "ml",
     "பாக்கெட்": "packet",
     "पैकेट": "packet",
     "டஜன்": "dozen",
+    "दर्जन": "dozen",
     "மூட்டை": "bag",
     "பீஸ்": "piece",
+    "पीस": "piece",
     "பாட்டில்": "bottle",
+    "बोतल": "bottle",
     "kg": "kg",
     "kilo": "kg",
     "kilos": "kg",
@@ -234,28 +268,42 @@
       "tamil": "அரிசி",
       "defaultUnit": "kg",
       "defaultPriceInr": 65,
-      "synonyms": ["பொன்னி அரிசி", "அரிசி", "ponni arisi", "ponni rice", "arisi", "arici", "ponni", "rice", "chawal", "चावल"]
+      "synonyms": ["பொன்னி அரிசி", "அரிசி", "ponni arisi", "ponni rice", "arisi", "arici", "ponni", "rice", "chawal", "चावल", "अरिसी", "पोन्नी अरिसी"]
+    },
+    {
+      "canonical": "raw rice",
+      "tamil": "பச்சரிசி",
+      "defaultUnit": "kg",
+      "defaultPriceInr": 62,
+      "synonyms": ["பச்சரிசி", "பச்சை அரிசி", "pacharisi", "pachcharisi", "pacharasi", "pachai arisi", "raw rice", "पचरसी", "पच्चरिसी", "पचारिसी", "कच्चा चावल"]
     },
     {
       "canonical": "toor dal",
       "tamil": "பருப்பு",
       "defaultUnit": "kg",
       "defaultPriceInr": 160,
-      "synonyms": ["துவரம் பருப்பு", "பருப்பு", "thuvaram paruppu", "thuvaram", "toor dal", "tur dal", "tur dhal", "paruppu", "parupu", "parppu", "perppu", "dal", "dhal", "दाल"]
+      "synonyms": ["துவரம் பருப்பு", "பருப்பு", "thuvaram paruppu", "thuvaram", "toor dal", "tur dal", "tur dhal", "paruppu", "parupu", "parppu", "perppu", "dal", "dhal", "दाल", "तूर दाल", "तुअर दाल", "परुप्पु"]
+    },
+    {
+      "canonical": "chana dal",
+      "tamil": "கடலைப்பருப்பு",
+      "defaultUnit": "kg",
+      "defaultPriceInr": 110,
+      "synonyms": ["கடலைப்பருப்பு", "கடலை பருப்பு", "kadalai paruppu", "kadala paruppu", "chana dal", "channa dal", "bengal gram", "bengal gram dal", "चना दाल", "चने की दाल", "बंगाल ग्राम", "बेंगाल ग्राम", "कडलाई परुप्पु"]
     },
     {
       "canonical": "onion",
       "tamil": "வெங்காயம்",
       "defaultUnit": "kg",
       "defaultPriceInr": 45,
-      "synonyms": ["சின்ன வெங்காயம்", "பெரிய வெங்காயம்", "வெங்காயம்", "vengayam", "vengaiyam", "vengaym", "onion", "onions", "pyaaz", "प्याज"]
+      "synonyms": ["சின்ன வெங்காயம்", "பெரிய வெங்காயம்", "வெங்காயம்", "vengayam", "vengaiyam", "vengaym", "onion", "onions", "pyaaz", "प्याज", "वेंगायम"]
     },
     {
       "canonical": "tomato",
       "tamil": "தக்காளி",
       "defaultUnit": "kg",
       "defaultPriceInr": 40,
-      "synonyms": ["தக்காளி", "thakkali", "thakkaali", "thakali", "takali", "tomato", "tomatoes", "tamatar", "टमाटर"]
+      "synonyms": ["தக்காளி", "thakkali", "thakkaali", "thakali", "takali", "tomato", "tomatoes", "tamatar", "टमाटर", "तकली", "तक्काली", "तकाली", "तक्कली"]
     },
     {
       "canonical": "cooking oil",

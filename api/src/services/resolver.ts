@@ -45,6 +45,7 @@ import {
   convertSpokenNumbersToDigits,
   extractAreaHint,
   normalizeAscii,
+  resolveValidUnit,
   stripCustomerSuffixes,
 } from './parser.js';
 
@@ -173,6 +174,17 @@ function extractRupeesFromAnswer(text: string): number | null {
   if (!m) return null;
   const val = Math.round(Number(m[0]));
   return Number.isFinite(val) && val > 0 ? val : null;
+}
+
+function extractQuantityAndUnitFromAnswer(text: string): { qty: number; unit: string | null } | null {
+  const converted = convertSpokenNumbersToDigits(text.replace(/,/g, ''));
+  const glued = converted.match(/(\d+(?:\.\d+)?)\s*([^\d\s,;!?]+)?/);
+  if (!glued) return null;
+  const qty = Number(glued[1]);
+  if (!Number.isFinite(qty) || qty <= 0 || qty > 10_000) return null;
+  const rawUnit = glued[2]?.trim() || '';
+  const unit = rawUnit ? resolveValidUnit(rawUnit) : null;
+  return { qty: Math.round(qty * 1000) / 1000, unit };
 }
 
 function matchCustomersForDraft(
@@ -366,6 +378,30 @@ function applyShortAnswerToPending(
     draft.raw_clause = `${draft.raw_clause} ${trimmed}`;
     draft.confidence = Math.max(draft.confidence, 0.85);
     return { updatedDraft: draft };
+  }
+
+  if (pending.reason === 'missing_quantity') {
+    const parsedQty = extractQuantityAndUnitFromAnswer(trimmed);
+    if (parsedQty) {
+      const targetLower = (pending.target_item || '').trim().toLowerCase();
+      let updated = false;
+      draft.items = draft.items.map((it) => {
+        if (!updated && ((targetLower && it.item.toLowerCase() === targetLower) || it.missing_quantity)) {
+          updated = true;
+          const cat = catalogMap.get(it.item.toLowerCase());
+          const nextUnit = parsedQty.unit ?? it.unit ?? cat?.unit ?? 'kg';
+          const { missing_quantity: _mq, ...rest } = it;
+          return {
+            ...rest,
+            qty: parsedQty.qty,
+            unit: nextUnit,
+          };
+        }
+        return it;
+      });
+      draft.confidence = Math.max(draft.confidence, 0.92);
+      return { updatedDraft: draft };
+    }
   }
 
   if (pending.reason === 'missing_price') {
@@ -594,6 +630,7 @@ export async function resolveActions(params: {
               item: learned.item.name_en,
               qty: unresolved.qty,
               unit: unresolved.unit || learned.item.unit,
+              ...(unresolved.missing_quantity ? { missing_quantity: true } : {}),
               ...(unresolved.explicit_price &&
               typeof unresolved.amount_inr === 'number' &&
               unresolved.amount_inr > 0
@@ -626,6 +663,7 @@ export async function resolveActions(params: {
           item: created.item.name_en,
           qty: unresolved.qty,
           unit: unresolved.unit || created.item.unit,
+          ...(unresolved.missing_quantity ? { missing_quantity: true } : {}),
           ...(unresolved.explicit_price &&
           typeof unresolved.amount_inr === 'number' &&
           unresolved.amount_inr > 0
@@ -821,6 +859,7 @@ export async function resolveActions(params: {
                 spoken_phrase: (draft.spoken_aliases?.[idx] ?? it.item).trim() || it.item,
                 qty: it.qty,
                 unit: it.unit,
+                ...(it.missing_quantity ? { missing_quantity: true } : {}),
                 ...(typeof it.amount_inr === 'number' ? { amount_inr: it.amount_inr } : {}),
                 ...(it.explicit_price ? { explicit_price: true } : {}),
               }));
@@ -839,6 +878,7 @@ export async function resolveActions(params: {
               item: pickedCandidate.item.name_en,
               qty: itemSpec.qty,
               unit: itemSpec.unit || pickedCandidate.item.unit,
+              ...(itemSpec.missing_quantity ? { missing_quantity: true } : {}),
               ...(itemSpec.explicit_price && typeof itemSpec.amount_inr === 'number'
                 ? { amount_inr: itemSpec.amount_inr, explicit_price: true }
                 : {}),
@@ -1035,6 +1075,67 @@ export async function resolveActions(params: {
           quickReplies
         ),
       };
+    }
+
+    // 0c. Missing quantity check (e.g. bare item name like "பச்சரிசி" / "पचरसी" without qty or explicit price)
+    if (
+      (draft.intent === 'general_sale' || draft.intent === 'khata_credit') &&
+      draft.items.length > 0
+    ) {
+      const firstMissingQty = draft.items.find((it) => it.missing_quantity);
+      if (firstMissingQty) {
+        const catEntry = catalogItems.find(
+          (c) => c.name_en.toLowerCase() === firstMissingQty.item.toLowerCase()
+        );
+        const labelTa = catEntry?.name_ta || firstMissingQty.item;
+        const unit = catEntry?.unit || firstMissingQty.unit || 'kg';
+        const qEn = `How much ${firstMissingQty.item} (${labelTa})?`;
+        const qTa = `${labelTa} (${firstMissingQty.item}) எவ்வளவு வேண்டும்?`;
+        const quickReplies =
+          unit === 'kg'
+            ? [
+                { label: '250 g', value: '250 g' },
+                { label: '500 g', value: '500 g' },
+                { label: '1 kg', value: '1 kg' },
+                { label: '2 kg', value: '2 kg' },
+                { label: 'வேண்டாம் · Cancel', value: 'no' },
+              ]
+            : unit === 'litre'
+              ? [
+                  { label: '500 ml', value: '500 ml' },
+                  { label: '1 litre', value: '1 litre' },
+                  { label: '2 litre', value: '2 litre' },
+                  { label: 'வேண்டாம் · Cancel', value: 'no' },
+                ]
+              : [
+                  { label: `1 ${unit}`, value: `1 ${unit}` },
+                  { label: `2 ${unit}`, value: `2 ${unit}` },
+                  { label: `3 ${unit}`, value: `3 ${unit}` },
+                  { label: 'வேண்டாம் · Cancel', value: 'no' },
+                ];
+        return {
+          status: 'needs_clarification',
+          parser_mode: parserMode,
+          notice,
+          transcript,
+          message_ta: qTa,
+          message_en: qEn,
+          actions: resolved,
+          cancellations,
+          pending: buildClarification(
+            actionIndex,
+            'missing_quantity',
+            draft,
+            remaining,
+            resolved,
+            qEn,
+            qTa,
+            quickReplies,
+            undefined,
+            firstMissingQty.item
+          ),
+        };
+      }
     }
 
     // Deterministic integer-paise pricing & unit compatibility check (ZERO ₹50 fallback)

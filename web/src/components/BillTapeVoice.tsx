@@ -197,10 +197,25 @@ export function BillTapeVoice({
                   <Volume2 className="h-5 w-5 shrink-0" />
                   <span>பேச தட்டுக · Tap to interrupt &amp; speak</span>
                 </button>
-              ) : (
+              ) : state === 'thinking' ? (
                 <div className="flex-1 min-h-[48px] flex items-center justify-center text-[15px] font-bold text-[#B45309]">
                   யோசிக்கிறேன் · Thinking...
                 </div>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="mic-btn"
+                  disabled={!micSupported}
+                  onClick={onStartConversation}
+                  className={`flex-1 min-h-[48px] inline-flex items-center justify-center gap-2 rounded-lg border px-3 font-extrabold text-[15px] ${
+                    micSupported
+                      ? 'bg-[#EAB308] hover:bg-[#D99B00] border-[#1C1917] text-[#1C1917]'
+                      : 'bg-[#E7DEC8] border-[#C7B797] text-[#786B59] cursor-not-allowed'
+                  }`}
+                >
+                  <Mic className="h-5 w-5 shrink-0" />
+                  <span>பேச தட்டுக · Tap to speak</span>
+                </button>
               )}
               {hasDraftToSave && (
                 <button
