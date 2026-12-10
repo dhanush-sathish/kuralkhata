@@ -45,6 +45,7 @@ export interface LedgerItem {
   price_unknown?: boolean;
   price_reason?: 'unknown_item' | 'unit_mismatch';
   unit_assumed?: boolean;
+  missing_quantity?: boolean;
   needs_quantity_check?: boolean;
   quantity_confirmed?: boolean;
   sanity_warning?: string;

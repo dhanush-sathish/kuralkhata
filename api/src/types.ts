@@ -22,6 +22,7 @@ export interface LedgerItem {
   price_unknown?: boolean;
   price_reason?: 'unknown_item' | 'unit_mismatch';
   unit_assumed?: boolean;
+  missing_quantity?: boolean;
   needs_quantity_check?: boolean;
   quantity_confirmed?: boolean;
   sanity_warning?: string | null;
@@ -299,6 +300,7 @@ export interface PendingUnresolvedCatalogItem {
   amount_paise?: number;
   explicit_price?: boolean;
   unit_assumed?: boolean;
+  missing_quantity?: boolean;
   needs_quantity_check?: boolean;
 }
 
@@ -327,6 +329,7 @@ export interface PendingClarification {
     | 'missing_payment_mode'
     | 'missing_credit_or_repayment'
     | 'repayment_exceeds_due'
+    | 'missing_quantity'
     | 'check_quantity'
     | 'gemini_clarification';
   draft: ParsedActionDraft;

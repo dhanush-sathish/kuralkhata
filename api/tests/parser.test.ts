@@ -577,3 +577,181 @@ test('Fractional Tamil quantities (அரை, ஒன்றரை, கால்) 
   );
 });
 
+test('Mixed Tamil/Hindi/Devanagari/English phrases normalize and extract items without corruption', () => {
+  const thakkaliDev = parseStrictVoiceWithRules('half kilo तकली');
+  assert.deepEqual(
+    thakkaliDev.drafts[0].items.map((it) => [it.item, it.qty, it.unit]),
+    [['tomato', 0.5, 'kg']]
+  );
+
+  const chanaHindi = parseStrictVoiceWithRules('तीन किलो चना दाल');
+  assert.deepEqual(
+    chanaHindi.drafts[0].items.map((it) => [it.item, it.qty, it.unit]),
+    [['chana dal', 3, 'kg']]
+  );
+
+  const bengalGram = parseStrictVoiceWithRules('three kilo bengal gram');
+  assert.deepEqual(
+    bengalGram.drafts[0].items.map((it) => [it.item, it.qty, it.unit]),
+    [['chana dal', 3, 'kg']]
+  );
+
+  const kadalaiTa = parseStrictVoiceWithRules('மூணு கிலோ கடலைப்பருப்பு');
+  assert.deepEqual(
+    kadalaiTa.drafts[0].items.map((it) => [it.item, it.qty, it.unit]),
+    [['chana dal', 3, 'kg']]
+  );
+
+  const pacharisiDev = parseStrictVoiceWithRules('two kilo पचरसी');
+  assert.deepEqual(
+    pacharisiDev.drafts[0].items.map((it) => [it.item, it.qty, it.unit]),
+    [['raw rice', 2, 'kg']]
+  );
+
+  const indicDigits = parseStrictVoiceWithRules('३ किलो तकली, one and a half kg onion');
+  assert.deepEqual(
+    indicDigits.drafts[0].items.map((it) => [it.item, it.qty, it.unit]),
+    [
+      ['tomato', 3, 'kg'],
+      ['onion', 1.5, 'kg'],
+    ]
+  );
+
+  // Bare item without qty or explicit price flags missing_quantity instead of customer fallback
+  for (const bare of ['பச்சரிசி', 'पचरसी', 'pacharisi']) {
+    const bareRes = parseStrictVoiceWithRules(bare);
+    assert.equal(bareRes.drafts[0].intent, 'general_sale', `bare "${bare}" intent`);
+    assert.equal(bareRes.drafts[0].customer_name, null, `bare "${bare}" must not become customer_name`);
+    assert.equal(bareRes.drafts[0].items[0]?.item, 'raw rice');
+    assert.equal(bareRes.drafts[0].items[0]?.missing_quantity, true);
+  }
+});
+
+test('Gemini empty items or low confidence (<0.55) without clarification falls back to rules parser', async () => {
+  const emptyGeminiFetch = (async () =>
+    new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    transcript: 'half kilo तकली',
+                    customer_name: null,
+                    is_new_customer: false,
+                    items: [],
+                    cancellations: [],
+                    payment_type: null,
+                    intent: 'sale',
+                    clarification_question: null,
+                    confidence: 0.9,
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200 }
+    )) as unknown as typeof fetch;
+
+  const emptyRes = await extractActions(
+    'half kilo तकली',
+    { geminiApiKey: 'valid-test-key', geminiModel: 'gemini-2.5-flash' },
+    emptyGeminiFetch
+  );
+  assert.equal(emptyRes.parser_mode, 'rules');
+  assert.equal(emptyRes.notice, 'Basic mode');
+  assert.deepEqual(
+    emptyRes.actions[0].items.map((it) => [it.item, it.qty, it.unit]),
+    [['tomato', 0.5, 'kg']]
+  );
+
+  const lowConfGeminiFetch = (async () =>
+    new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    transcript: 'two kilo पचरसी',
+                    customer_name: null,
+                    is_new_customer: false,
+                    items: [{ canonical_item: 'sugar', spoken_alias: 'पचरसी', quantity: 1, unit: 'kg' }],
+                    cancellations: [],
+                    payment_type: null,
+                    intent: 'sale',
+                    clarification_question: null,
+                    confidence: 0.35,
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200 }
+    )) as unknown as typeof fetch;
+
+  const lowRes = await extractActions(
+    'two kilo पचरसी',
+    { geminiApiKey: 'valid-test-key', geminiModel: 'gemini-2.5-flash' },
+    lowConfGeminiFetch
+  );
+  assert.equal(lowRes.parser_mode, 'rules');
+  assert.deepEqual(
+    lowRes.actions[0].items.map((it) => [it.item, it.qty, it.unit]),
+    [['raw rice', 2, 'kg']]
+  );
+});
+
+test('Pure speech capture endpointing flushes interim text on silence or onend and blocks double-submit', async () => {
+  const {
+    createCaptureSegment,
+    isTerminalSpeechError,
+    onRecognitionEnd,
+    onRecognitionResult,
+    onSilenceTimeout,
+  } = await import('../../web/src/hooks/speechCaptureState.ts');
+
+  // 1. Interim speech -> silence timeout submits once, subsequent onend does NOT double-submit
+  let seg = createCaptureSegment();
+  const r1 = onRecognitionResult(seg, { finalText: '', interimText: 'half kilo तकली', confidence: 0.85 });
+  seg = r1.next;
+  assert.equal(r1.shouldSubmitNow, false);
+  assert.equal(r1.shouldArmSilenceTimer, true);
+
+  const t1 = onSilenceTimeout(seg);
+  seg = t1.next;
+  assert.equal(t1.shouldSubmit, true);
+  assert.equal(t1.utterance, 'half kilo तकली');
+
+  const endAfterTimeout = onRecognitionEnd(seg);
+  assert.equal(endAfterTimeout.shouldSubmit, false);
+  assert.equal(endAfterTimeout.shouldRestart, false);
+
+  // 2. Android Chrome fires onend before isFinal -> flushes buffered interim text instead of discarding
+  let seg2 = createCaptureSegment();
+  const r2 = onRecognitionResult(seg2, { finalText: '', interimText: 'three kilo बेंगाल', confidence: 0.82 });
+  seg2 = r2.next;
+  const endFlushed = onRecognitionEnd(seg2);
+  assert.equal(endFlushed.shouldSubmit, true);
+  assert.equal(endFlushed.utterance, 'three kilo बेंगाल');
+  assert.equal(endFlushed.shouldRestart, false);
+
+  // 3. Empty onend -> restarts listening cleanly without submitting
+  const emptyEnd = onRecognitionEnd(createCaptureSegment());
+  assert.equal(emptyEnd.shouldSubmit, false);
+  assert.equal(emptyEnd.shouldRestart, true);
+
+  // 4. Terminal speech errors vs recoverable errors
+  assert.equal(isTerminalSpeechError('not-allowed'), true);
+  assert.equal(isTerminalSpeechError('service-not-allowed'), true);
+  assert.equal(isTerminalSpeechError('audio-capture'), true);
+  assert.equal(isTerminalSpeechError('no-speech'), false);
+});
+
+

@@ -78,6 +78,9 @@ type TabKey = 'home' | 'sales' | 'khata' | 'settings';
 const DEMO_FIXTURE_SENTENCE =
   'அண்ணா, எனக்கு பத்து kilo சர்க்கரை, அஞ்சு kilo பருப்பு, ரெண்டு kilo தக்காளி';
 
+const DEMO_MIXED_SCRIPT_SENTENCE =
+  'half kilo तकली, three kilo बेंगाल, पचरसी two kilo';
+
 const DEMO_FOUR_ITEM_SENTENCE =
   'அஞ்சு கிலோ பருப்பு, ஆ... பத்து கிலோ அரிசி, மூணு கிலோ வெங்காயம், ஒன்றரை கிலோ தக்காளி';
 
@@ -309,6 +312,13 @@ export function App() {
   const [unlockingAuth, setUnlockingAuth] = useState(false);
   const [inputText, setInputText] = useState('');
   const [parsing, setParsing] = useState(false);
+  const [utteranceStatus, setUtteranceStatus] = useState<{
+    phase: 'parsing' | 'added' | 'clarify' | 'error';
+    heard: string;
+    detail: string;
+    parserMode?: 'gemini' | 'rules';
+    retryPayload?: { text: string; confidence?: number; audio?: AudioCapturePayload };
+  } | null>(null);
 
   // Optional Gemini Live mode toggle (OFF by default; tap-to-record stays default)
   const [liveTalkEnabled, setLiveTalkEnabled] = useState(false);
@@ -349,6 +359,7 @@ export function App() {
   // Refs
   const preClarificationRowsRef = useRef<LiveBillRow[]>([]);
   const submitLockRef = useRef<boolean>(false);
+  const parseAbortRef = useRef<AbortController | null>(null);
   const quoteSeqRef = useRef<number>(0);
   const restoredShopIdRef = useRef<string | null>(null);
 
@@ -800,7 +811,7 @@ export function App() {
   // Convert parsed/server-priced LedgerItem[] into LiveBillRow[] (preserving exact paise & flags)
   const buildBillRowsFromItems = useCallback(
     (items: LedgerItem[]): LiveBillRow[] => {
-      const validItems = items.filter((it) => it.item && it.item !== 'groceries');
+      const validItems = items.filter((it) => it.item && it.item !== 'groceries' && !it.missing_quantity);
       if (validItems.length === 0) return [];
 
       return validItems.map((it) => {
@@ -918,6 +929,9 @@ export function App() {
       void submitCommandRef.current(transcript, confidence, audio);
     },
   });
+
+  const voiceConversationActiveRef = useRef(false);
+  voiceConversationActiveRef.current = voice.conversationActive;
 
   const liveTalkActiveRef = useRef(false);
   const handleLiveActionRef = useRef<(payload: LiveTalkActionPayload) => void>(() => {});
@@ -1751,8 +1765,21 @@ export function App() {
       }
 
       const normalized = trimmed ? normalizeTranscriptWithLexicon(trimmed, lexiconRef.current) : '';
+      parseAbortRef.current?.abort();
+      const controller = new AbortController();
+      parseAbortRef.current = controller;
+      const heardPreview = trimmed.startsWith('learn_alias:')
+        ? `Confirmed "${trimmed.split(':').slice(2).join(':') || 'item'}"`
+        : trimmed.startsWith('new_catalog_item:')
+          ? `New item "${trimmed.slice('new_catalog_item:'.length)}"`
+          : trimmed || '(audio)';
       setParsing(true);
       voice.setState('thinking');
+      setUtteranceStatus({
+        phase: 'parsing',
+        heard: heardPreview,
+        detail: 'Parsing...',
+      });
 
       try {
         const result = await api.parseCommand(
@@ -1762,6 +1789,7 @@ export function App() {
           {
             audioBase64: audio?.base64,
             audioMimeType: audio?.mimeType,
+            signal: controller.signal,
           }
         );
         setInputText('');
@@ -1774,7 +1802,12 @@ export function App() {
           setBasicModeNotice(result.notice || 'Rules (fallback)');
         }
 
-        const returnedTranscript = result.transcript?.trim() || '';
+        const rawReturnedTranscript = result.transcript?.trim() || '';
+        const returnedTranscript = rawReturnedTranscript.startsWith('learn_alias:')
+          ? `Confirmed "${rawReturnedTranscript.split(':').slice(2).join(':') || 'item'}"`
+          : rawReturnedTranscript.startsWith('new_catalog_item:')
+            ? `New item "${rawReturnedTranscript.slice('new_catalog_item:'.length)}"`
+            : rawReturnedTranscript;
         if (returnedTranscript && !trimmed) {
           const tokens = returnedTranscript.split(/\s+/).filter(Boolean).slice(-12);
           voice.setTapeWords(
@@ -1857,7 +1890,7 @@ export function App() {
             : result.actions[0]?.items && result.actions[0].items.length > 0
               ? result.actions[0].items
               : [];
-        const realGroceryItems = draftItems.filter((it) => it.item !== 'groceries');
+        const realGroceryItems = draftItems.filter((it) => it.item !== 'groceries' && !it.missing_quantity);
 
         if (
           realGroceryItems.length > 0 &&
@@ -1934,12 +1967,24 @@ export function App() {
               result.pending.reason !== 'missing_amount'
             ) {
               setPendingClarification(result.pending);
+              setUtteranceStatus({
+                phase: 'clarify',
+                heard: returnedTranscript || heardPreview,
+                detail: `Added ${builtRows.length} · ${result.pending.question_en}`,
+                parserMode: result.parser_mode,
+              });
               await deliverShortReply(result.pending.question_ta, result.pending.question_en);
               return;
             }
 
             preClarificationRowsRef.current = [];
             setPendingClarification(null);
+            setUtteranceStatus({
+              phase: 'added',
+              heard: returnedTranscript || heardPreview,
+              detail: `Added ${builtRows.length} item${builtRows.length === 1 ? '' : 's'} to bill`,
+              parserMode: result.parser_mode,
+            });
             if (result.status === 'ready' && result.actions.length === 1) {
               const effMode: PaymentMode =
                 modeFromAction === 'upi' || modeFromAction === 'credit' || modeFromAction === 'cash'
@@ -1993,6 +2038,12 @@ export function App() {
         }
 
         if (result.status === 'needs_repeat') {
+          setUtteranceStatus({
+            phase: 'clarify',
+            heard: returnedTranscript || heardPreview,
+            detail: result.message_en || 'Please repeat clearly.',
+            parserMode: result.parser_mode,
+          });
           await deliverShortReply(
             'தெளிவாகக் கேட்கவில்லை. மீண்டும் சொல்லுங்கள்.',
             'Please repeat clearly.'
@@ -2005,6 +2056,12 @@ export function App() {
             preClarificationRowsRef.current = updatedExistingRows;
           }
           setPendingClarification(result.pending);
+          setUtteranceStatus({
+            phase: 'clarify',
+            heard: returnedTranscript || heardPreview,
+            detail: result.pending.question_en,
+            parserMode: result.parser_mode,
+          });
           await deliverShortReply(result.pending.question_ta, result.pending.question_en);
           return;
         }
@@ -2020,6 +2077,12 @@ export function App() {
           const isPureCancel = Boolean(
             result.cancellations && result.cancellations.length > 0 && result.actions.length === 0
           );
+          setUtteranceStatus({
+            phase: 'added',
+            heard: returnedTranscript || heardPreview,
+            detail: result.message_en || 'Updated',
+            parserMode: result.parser_mode,
+          });
           await deliverShortReply(
             result.message_ta,
             result.message_en,
@@ -2030,6 +2093,12 @@ export function App() {
         }
 
         if (result.status === 'ready' && result.actions.length === 1) {
+          setUtteranceStatus({
+            phase: 'added',
+            heard: returnedTranscript || heardPreview,
+            detail: result.message_en || 'Ready to confirm',
+            parserMode: result.parser_mode,
+          });
           const opened = await openServerDraftForAction(result.actions[0]);
           if (opened) {
             await deliverShortReply(result.message_ta, result.message_en);
@@ -2042,16 +2111,37 @@ export function App() {
           setConfirmActionResults(null);
           setConfirmActions(result.actions);
           setCommitStatus('review');
+          setUtteranceStatus({
+            phase: 'added',
+            heard: returnedTranscript || heardPreview,
+            detail: `Prepared ${result.actions.length} actions`,
+            parserMode: result.parser_mode,
+          });
           await deliverShortReply(result.message_ta, result.message_en);
         }
       } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+        const reasonText = err instanceof Error ? err.message : 'Could not understand speech';
+        setUtteranceStatus({
+          phase: 'error',
+          heard: heardPreview,
+          detail: reasonText,
+          retryPayload: { text: trimmed, confidence: sttConfidence, audio },
+        });
         await deliverShortReply(
           'புரிந்துகொள்ள முடியவில்லை. மீண்டும் சொல்லுங்கள்.',
-          err instanceof Error ? err.message : 'Could not understand speech'
+          reasonText
         );
       } finally {
-        setParsing(false);
-        voice.setState('idle');
+        if (parseAbortRef.current === controller) {
+          parseAbortRef.current = null;
+          setParsing(false);
+          if (!voiceConversationActiveRef.current) {
+            voice.setState('idle');
+          }
+        }
       }
     },
     [
@@ -2099,6 +2189,15 @@ export function App() {
       setPendingClarification(null);
       await voice.streamWordsToTape(DEMO_FIXTURE_SENTENCE);
       await submitCommandText(DEMO_FIXTURE_SENTENCE, 0.98);
+    })();
+  };
+
+  const handleRunMixedScriptDemo = () => {
+    void (async () => {
+      resetLiveBillDraft();
+      setPendingClarification(null);
+      await voice.streamWordsToTape(DEMO_MIXED_SCRIPT_SENTENCE);
+      await submitCommandText(DEMO_MIXED_SCRIPT_SENTENCE, 0.96);
     })();
   };
 
@@ -2716,7 +2815,7 @@ export function App() {
                         </span>
                       </div>
 
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
                           data-testid="demo-fixture-btn"
@@ -2726,6 +2825,16 @@ export function App() {
                         >
                           <Play className="h-3.5 w-3.5" />
                           <span>Demo fixture</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="mixed-script-demo-btn"
+                          onClick={handleRunMixedScriptDemo}
+                          disabled={parsing || submittingConfirm}
+                          className="min-h-[34px] inline-flex items-center gap-1 rounded-lg border border-[#C7B797] bg-[#FFFDF5] text-[#1C1917] px-2.5 text-[12px] font-extrabold disabled:opacity-50"
+                        >
+                          <Play className="h-3.5 w-3.5" />
+                          <span>Mixed script demo</span>
                         </button>
                         <button
                           type="button"
@@ -2752,6 +2861,58 @@ export function App() {
                           <span className={`h-2 w-2 rounded-full ${modelDotColor(voiceHealth.live.status)}`} />
                           Live: {voiceHealth.live.status}
                         </span>
+                      </div>
+                    )}
+
+                    {utteranceStatus && (
+                      <div
+                        data-testid="utterance-status"
+                        role="status"
+                        className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[12px] font-bold ${
+                          utteranceStatus.phase === 'error'
+                            ? 'border-[#FCA5A5] bg-[#FEE2E2] text-[#991B1B]'
+                            : utteranceStatus.phase === 'clarify'
+                              ? 'border-[#FCD34D] bg-[#FEF9E7] text-[#92400E]'
+                              : utteranceStatus.phase === 'added'
+                                ? 'border-[#86EFAC] bg-[#DCFCE7] text-[#166534]'
+                                : 'border-[#DFD3B8] bg-[#FAF5E6] text-[#1C1917]'
+                        }`}
+                      >
+                        <div className="min-w-0 truncate">
+                          <span className="opacity-75">
+                            {utteranceStatus.phase === 'parsing'
+                              ? 'Parsing'
+                              : utteranceStatus.phase === 'added'
+                                ? 'Added'
+                                : utteranceStatus.phase === 'clarify'
+                                  ? 'Needs check'
+                                  : 'Failed'}
+                            :
+                          </span>{' '}
+                          <span className="font-extrabold">“{utteranceStatus.heard}”</span>
+                          {' · '}
+                          <span>{utteranceStatus.detail}</span>
+                          {utteranceStatus.parserMode && (
+                            <span className="ml-1.5 opacity-80">
+                              ({utteranceStatus.parserMode === 'gemini' ? 'Gemini' : 'Rules fallback'})
+                            </span>
+                          )}
+                        </div>
+                        {utteranceStatus.phase === 'error' && utteranceStatus.retryPayload && (
+                          <button
+                            type="button"
+                            data-testid="utterance-retry-btn"
+                            onClick={() => {
+                              const rp = utteranceStatus.retryPayload;
+                              if (rp) {
+                                void submitCommandText(rp.text, rp.confidence, rp.audio);
+                              }
+                            }}
+                            className="shrink-0 rounded-md bg-[#991B1B] px-2.5 py-1 text-[11px] font-extrabold text-white"
+                          >
+                            Retry
+                          </button>
+                        )}
                       </div>
                     )}
                   </section>

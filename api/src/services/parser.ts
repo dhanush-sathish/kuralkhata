@@ -34,6 +34,12 @@ import {
   subtractQuantitiesNormalized,
   toMilliUnits,
 } from './quantityGrammar.js';
+import {
+  crossScriptPhoneticKey,
+  hasDevanagariScript,
+  hasTamilScript,
+  normalizeIndicDigitsAndUnicode,
+} from './scriptNormalizer.js';
 import { loadTamilLexicon, loadTamilSkillPrompt } from './skillLoader.js';
 
 export interface VoiceParseExtras {
@@ -349,13 +355,17 @@ function getLexiconLookups(shopContext?: ShopParseContext) {
     lex.fillers.flatMap((f) => [f.replace(/\.+$/g, '').trim(), normalizeAscii(f.replace(/\.+$/g, '').trim())])
   );
 
-  const nonNameWords = new Set<string>([
+  const nonItemWords = new Set<string>([
     ...EXTRA_NON_NAME_WORDS.map(normalizeAscii),
     ...Object.keys(numberValues).map(normalizeAscii),
     ...Object.keys(lex.fractions).map(normalizeAscii),
     ...Object.keys(unitMap).map(normalizeAscii),
     ...lex.money_words.map(normalizeAscii),
     ...Array.from(fillerSet),
+  ]);
+
+  const nonNameWords = new Set<string>([
+    ...Array.from(nonItemWords),
     ...itemAliases.flatMap((it) => it.normAlias.split(/\s+/)),
   ]);
 
@@ -367,6 +377,7 @@ function getLexiconLookups(shopContext?: ShopParseContext) {
     synonymToCanonical,
     fractions,
     fillerSet,
+    nonItemWords,
     nonNameWords,
   };
 }
@@ -466,7 +477,7 @@ export function resolveCanonicalItemName(
   shopContext?: ShopParseContext
 ): string | null {
   if (typeof rawName !== 'string') return null;
-  const trimmed = rawName.trim();
+  const trimmed = normalizeIndicDigitsAndUnicode(rawName).trim();
   if (!trimmed) return null;
   const { synonymToCanonical, itemAliases } = getLexiconLookups(shopContext);
   const lower = trimmed.toLowerCase();
@@ -474,7 +485,20 @@ export function resolveCanonicalItemName(
   const direct = synonymToCanonical.get(lower) ?? synonymToCanonical.get(ascii);
   if (direct) return direct;
   const fuzzy = fuzzyMatchItemAlias(ascii, itemAliases);
-  return fuzzy ? fuzzy.canonical : lower;
+  if (fuzzy) return fuzzy.canonical;
+
+  if (hasDevanagariScript(trimmed) || hasTamilScript(trimmed)) {
+    const crossKey = crossScriptPhoneticKey(trimmed);
+    if (crossKey.length >= 4) {
+      for (const entry of itemAliases) {
+        if (crossScriptPhoneticKey(entry.alias) === crossKey) {
+          return entry.canonical;
+        }
+      }
+    }
+  }
+
+  return lower;
 }
 
 /**
@@ -769,7 +793,7 @@ function extractItemsAndAmountFromSegment(
   bill_total_inr: number | null;
   conflicting_amount: boolean;
 } {
-  const { lex, unitMap, itemAliases, nonNameWords } = getLexiconLookups(shopContext);
+  const { lex, unitMap, itemAliases, nonItemWords, nonNameWords } = getLexiconLookups(shopContext);
   const rawTokens = normalizedSegment.split(/\s+/).filter(Boolean);
   const cleanTokens = rawTokens.map((t) => t.replace(/^[,;!?]+|[,;!?]+$/g, ''));
   const normTokens = cleanTokens.map((t) => normalizeAscii(t));
@@ -884,6 +908,21 @@ function extractItemsAndAmountFromSegment(
           defaultUnit: fuzzy.defaultUnit,
           span: 1,
         };
+      } else if (hasDevanagariScript(cleanTokens[idx]) || hasTamilScript(cleanTokens[idx])) {
+        const tokenCrossKey = crossScriptPhoneticKey(cleanTokens[idx]);
+        if (tokenCrossKey.length >= 4) {
+          for (const entry of itemAliases) {
+            if (!entry.alias.includes(' ') && crossScriptPhoneticKey(entry.alias) === tokenCrossKey) {
+              matchedEntry = {
+                alias: cleanTokens[idx],
+                canonical: entry.canonical,
+                defaultUnit: entry.defaultUnit,
+                span: 1,
+              };
+              break;
+            }
+          }
+        }
       }
     }
 
@@ -1019,7 +1058,7 @@ function extractItemsAndAmountFromSegment(
     const norm = normalizeAscii(tok);
     const normStripped = normalizeAscii(stripped);
     if (norm.length < 2) return false;
-    if (nonNameWords.has(norm) || nonNameWords.has(normStripped) || nonNameWords.has(tok)) {
+    if (nonItemWords.has(norm) || nonItemWords.has(normStripped) || nonItemWords.has(tok)) {
       return false;
     }
     if (unitMap[tok] || unitMap[norm]) return false;
@@ -1548,18 +1587,27 @@ export function parseSingleClauseWithRules(
   }));
 
   const netItems = applyCancellationsToItems(
-    rawExtractedItems.map((it) => ({
-      item: it.item,
-      qty: it.qty,
-      unit: it.unit,
-      ...(it.unit_assumed ? { unit_assumed: true } : {}),
-      ...(it.needs_quantity_check
-        ? { needs_quantity_check: true, sanity_warning: it.sanity_warning }
-        : {}),
-      ...(it.explicit_price && typeof it.amount_inr === 'number'
-        ? { amount_inr: it.amount_inr, explicit_price: true }
-        : {}),
-    })),
+    rawExtractedItems.map((it) => {
+      const isBareMissingQty =
+        !it.hasExplicitQty &&
+        !it.explicit_price &&
+        !amount_inr &&
+        !bill_total_inr &&
+        cancellations.length === 0;
+      return {
+        item: it.item,
+        qty: it.qty,
+        unit: it.unit,
+        ...(isBareMissingQty ? { missing_quantity: true } : {}),
+        ...(it.unit_assumed ? { unit_assumed: true } : {}),
+        ...(it.needs_quantity_check
+          ? { needs_quantity_check: true, sanity_warning: it.sanity_warning }
+          : {}),
+        ...(it.explicit_price && typeof it.amount_inr === 'number'
+          ? { amount_inr: it.amount_inr, explicit_price: true }
+          : {}),
+      };
+    }),
     cancellations
   );
 
@@ -1930,7 +1978,7 @@ function strictVoiceJsonToDraft(
 
 export async function parseVoiceTranscriptStrict(
   text: string,
-  config: Pick<AppConfig, 'geminiApiKey' | 'geminiModel'>,
+  config: Pick<AppConfig, 'geminiApiKey' | 'geminiModel'> & { geminiTranscribeModel?: string },
   fetchImpl?: typeof fetch,
   extras?: VoiceParseExtras
 ): Promise<{
@@ -1952,11 +2000,13 @@ export async function parseVoiceTranscriptStrict(
 
   const systemInstruction = loadTamilSkillPrompt();
   const model = config.geminiModel || DEFAULT_GEMINI_MODEL;
+  const transcribeModel = config.geminiTranscribeModel || model;
 
   const transcribePromise =
     !fetchImpl && hasAudio && extras?.audioBase64 && extras?.audioMimeType
       ? transcribeAudioWithGemini({
           apiKey: config.geminiApiKey,
+          model: transcribeModel,
           audioBase64: extras.audioBase64,
           audioMimeType: extras.audioMimeType,
           timeoutMs: GEMINI_TIMEOUT_MS,
@@ -2115,6 +2165,28 @@ export async function parseVoiceTranscriptStrict(
       validated.items = groundedItems;
     }
 
+    // Fallback to deterministic rules parser if Gemini returned empty items or low confidence
+    // without a clarification question, while the rules parser extracts concrete items/cancellations.
+    const effectiveTextForRules = (validated.transcript || trimmed).trim();
+    const geminiEmptyOnSale =
+      validated.intent === 'sale' &&
+      validated.items.length === 0 &&
+      validated.cancellations.length === 0 &&
+      !validated.customer_name &&
+      !validated.bill_total_inr &&
+      !validated.clarification_question;
+    const geminiLowConfidence = validated.confidence < 0.55 && !validated.clarification_question;
+    if ((geminiEmptyOnSale || geminiLowConfidence) && effectiveTextForRules) {
+      const rulesCheck = parseStrictVoiceWithRules(effectiveTextForRules, extras?.shopContext);
+      if (rulesCheck.strict.items.length > 0 || rulesCheck.strict.cancellations.length > 0) {
+        return {
+          strict: rulesCheck.strict,
+          parser_mode: 'rules',
+          notice: BASIC_MODE_NOTICE,
+        };
+      }
+    }
+
     return {
       strict: validated,
       parser_mode: 'gemini',
@@ -2133,7 +2205,7 @@ export async function parseVoiceTranscriptStrict(
 
 export async function extractActions(
   text: string,
-  config: Pick<AppConfig, 'geminiApiKey' | 'geminiModel'>,
+  config: Pick<AppConfig, 'geminiApiKey' | 'geminiModel'> & { geminiTranscribeModel?: string },
   fetchImpl?: typeof fetch,
   extras?: VoiceParseExtras
 ): Promise<ParseExtractionResult> {

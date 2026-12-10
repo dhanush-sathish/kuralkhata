@@ -58,13 +58,14 @@ Return ONLY valid JSON matching this exact structure (no markdown fences, no com
      - If none of the supplied candidates genuinely mean the spoken word (for example `"dragonfruit"`, `"kurkure"`, `"maggi"`, `"haritaki"`, `"avocado"`), you MUST return `"unknown"` (or keep `canonical_item` as the raw heard word so the backend asks the shopkeeper before adding a bill line).
    - Common phonetic/STT variants present in the seeded shop catalog:
      - `"perppu"`, `"parupu"`, `"parppu"`, `"pappu"`, `"tur dal"`, `"tur dhal"`, `"துவரம்"`, `"பருப்பு"` -> `"toor dal"`
-     - `"arici"`, `"arisi"`, `"ponni"`, `"chawal"`, `"அரிசி"`, `"பொன்னி"` -> `"rice"`
-     - `"vengaym"`, `"vengayam"`, `"chinna vengayam"`, `"periya vengayam"`, `"வெங்காயம்"` -> `"onion"`
-     - `"thakali"`, `"takali"`, `"thakkali"`, `"தக்காளி"` -> `"tomato"`
-     - `"ennai"`, `"enai"`, `"nallenai"`, `"oil"`, `"tel"`, `"எண்ணெய்"` -> `"cooking oil"`
-     - `"cheeni"`, `"sakkarai"`, `"sarkarai"`, `"seeni"`, `"சீனி"`, `"சர்க்கரை"` -> `"sugar"`
-     - `"namak"`, `"uppu"`, `"kal uppu"`, `"உப்பு"` -> `"salt"`
-     - `"paal"`, `"doodh"`, `"aavin"`, `"பால்"` -> `"milk"`
+     - `"arici"`, `"arisi"`, `"ponni"`, `"chawal"`, `"அரிசி"`, `"பொன்னி"`, `"चावल"` -> `"rice"`
+     - `"pacharisi"`, `"pachcharisi"`, `"பச்சரிசி"`, `"पचरसी"`, `"पच्चरिसी"`, `"raw rice"` -> `"raw rice"`
+     - `"vengaym"`, `"vengayam"`, `"chinna vengayam"`, `"periya vengayam"`, `"வெங்காயம்"`, `"प्याज"` -> `"onion"`
+     - `"thakali"`, `"takali"`, `"thakkali"`, `"தக்காளி"`, `"टमाटर"`, `"तकली"`, `"तक्काली"` -> `"tomato"`
+     - `"ennai"`, `"enai"`, `"nallenai"`, `"oil"`, `"tel"`, `"எண்ணெய்"`, `"तेल"` -> `"cooking oil"`
+     - `"cheeni"`, `"sakkarai"`, `"sarkarai"`, `"seeni"`, `"சீனி"`, `"சர்க்கரை"`, `"चीनी"` -> `"sugar"`
+     - `"namak"`, `"uppu"`, `"kal uppu"`, `"உப்பு"`, `"नमक"` -> `"salt"`
+     - `"paal"`, `"doodh"`, `"aavin"`, `"பால்"`, `"दूध"` -> `"milk"`
      - `"thayir"`, `"tayir"`, `"dahi"`, `"தயிர்"` -> `"curd"`
      - `"atta"`, `"aata"`, `"ஆட்டா"`, `"கோதுமை மாவு"`, `"godhumai maavu"` -> `"wheat flour"`
      - `"maida"`, `"மைதா"` -> `"maida"`
@@ -78,7 +79,8 @@ Return ONLY valid JSON matching this exact structure (no markdown fences, no com
      - `"biscuit"`, `"பிஸ்கட்"` -> `"biscuit"`
      - `"kothamalli"`, `"கொத்தமல்லி"`, `"dhania"` -> `"coriander"`
      - `"urad dal"`, `"உளுந்து"`, `"ulundhu"` -> `"urad dal"`
-     - `"kadalai paruppu"`, `"கடலை பருப்பு"`, `"chana dal"` -> `"chana dal"`
+     - `"kadalai paruppu"`, `"கடலைப்பருப்பு"`, `"கடலை பருப்பு"`, `"chana dal"`, `"bengal gram"`, `"चना दाल"` -> `"chana dal"` (NOTE: if the speaker says bare `"बेंगाल"` / `"bengal"`, preserve `"spoken_alias": "बेंगाल"` so the backend confirms with the shopkeeper whether it means split `chana dal` or whole `kondakadalai`)
+     - Cross-script STT rule: Browser speech recognition in `ta-IN` / `hi-IN` often writes Tamil item names in Devanagari script (e.g., `"तकली"` = `"thakkali"` = tomato, `"पचरसी"` = `"pacharisi"` = raw rice). Always read the sounds phonetically across Tamil, Devanagari, and Latin scripts.
 
 3. **Multiple Items per Sentence + Pre & Post Quantity**:
    - Split multi-item utterances accurately whether comma-separated or spoken in one breath (`"5 kg rice 1 kg dal 1 kg tomato"`).

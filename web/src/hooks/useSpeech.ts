@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AudioCapturePayload, ConversationState, TapeWordToken } from '../types';
+import {
+  SILENCE_DEBOUNCE_MS,
+  createCaptureSegment,
+  isTerminalSpeechError,
+  onRecognitionEnd,
+  onRecognitionResult,
+  onSilenceTimeout,
+  type CaptureSegmentState,
+} from './speechCaptureState';
 
 export type SpeechLang = 'ta-IN' | 'en-IN';
 
@@ -223,6 +232,8 @@ export function useLiveVoiceConversation({
   const onFinalRef = useRef(onFinalUtterance);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const restartTimerRef = useRef<number | null>(null);
+  const silenceTimerRef = useRef<number | null>(null);
+  const captureSegRef = useRef<CaptureSegmentState>(createCaptureSegment());
   const wordSeqRef = useRef(0);
   const finalBufferRef = useRef('');
   const interimBufferRef = useRef('');
@@ -493,7 +504,15 @@ export function useLiveVoiceConversation({
     }
   }, [startRecorderSegment]);
 
+  const clearSilenceTimer = useCallback(() => {
+    if (silenceTimerRef.current !== null) {
+      window.clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+  }, []);
+
   const stopRecognitionOnly = useCallback(() => {
+    clearSilenceTimer();
     if (restartTimerRef.current !== null) {
       window.clearTimeout(restartTimerRef.current);
       restartTimerRef.current = null;
@@ -504,7 +523,33 @@ export function useLiveVoiceConversation({
       // ignore
     }
     recognitionRef.current = null;
-  }, []);
+  }, [clearSilenceTimer]);
+
+  const commitCapturedSegment = useCallback(
+    (utterance: string, confidence: number, recToStop?: SpeechRecognitionLike | null) => {
+      clearSilenceTimer();
+      if (restartTimerRef.current !== null) {
+        window.clearTimeout(restartTimerRef.current);
+        restartTimerRef.current = null;
+      }
+      finalBufferRef.current = '';
+      interimBufferRef.current = '';
+      setInterimText('');
+      submittedSegmentRef.current = true;
+      if (recToStop) {
+        try {
+          recToStop.stop();
+        } catch {
+          // ignore
+        }
+      }
+      updateState('thinking');
+      void harvestRecordedAudio().then((audio) => {
+        onFinalRef.current(utterance, confidence, audio);
+      });
+    },
+    [clearSilenceTimer, harvestRecordedAudio, updateState]
+  );
 
   const startRecognitionCycle = useCallback(
     (overrideLang?: SpeechLang) => {
@@ -514,6 +559,7 @@ export function useLiveVoiceConversation({
 
       stopRecognitionOnly();
       setSpeechError(null);
+      captureSegRef.current = createCaptureSegment();
       finalBufferRef.current = '';
       interimBufferRef.current = '';
       setInterimText('');
@@ -548,31 +594,36 @@ export function useLiveVoiceConversation({
           }
         }
 
-        const cleanFinal = finalStr.trim();
-        const cleanInterim = interim.trim();
-        if (cleanFinal) {
-          finalBufferRef.current = `${finalBufferRef.current} ${cleanFinal}`.trim();
-        }
-        interimBufferRef.current = cleanInterim;
-        setInterimText(cleanInterim || finalBufferRef.current);
-        pushTapeWords(finalBufferRef.current, cleanInterim);
-        pulseWaveformFromSpeech(cleanInterim ? 0.92 : 0.78);
+        const transition = onRecognitionResult(captureSegRef.current, {
+          finalText: finalStr,
+          interimText: interim,
+          confidence,
+        });
+        captureSegRef.current = transition.next;
 
-        if (cleanFinal) {
-          const utterance = finalBufferRef.current;
-          finalBufferRef.current = '';
-          interimBufferRef.current = '';
-          setInterimText('');
-          submittedSegmentRef.current = true;
-          try {
-            rec.stop();
-          } catch {
-            // ignore
-          }
-          updateState('thinking');
-          void harvestRecordedAudio().then((audio) => {
-            onFinalRef.current(utterance, confidence, audio);
-          });
+        if (transition.shouldSubmitNow) {
+          pushTapeWords(transition.utterance, '');
+          commitCapturedSegment(transition.utterance, transition.confidence, rec);
+          return;
+        }
+
+        finalBufferRef.current = transition.next.finalText;
+        interimBufferRef.current = transition.next.interimText;
+        setInterimText(transition.next.interimText || transition.next.finalText);
+        pushTapeWords(transition.next.finalText, transition.next.interimText);
+        pulseWaveformFromSpeech(transition.next.interimText ? 0.92 : 0.78);
+
+        if (transition.shouldArmSilenceTimer) {
+          clearSilenceTimer();
+          silenceTimerRef.current = window.setTimeout(() => {
+            silenceTimerRef.current = null;
+            if (!activeRef.current || stateRef.current !== 'listening') return;
+            const timed = onSilenceTimeout(captureSegRef.current);
+            captureSegRef.current = timed.next;
+            if (timed.shouldSubmit) {
+              commitCapturedSegment(timed.utterance, timed.confidence, rec);
+            }
+          }, SILENCE_DEBOUNCE_MS);
         }
       };
 
@@ -589,19 +640,28 @@ export function useLiveVoiceConversation({
           return;
         }
 
-        if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+        if (isTerminalSpeechError(ev.error)) {
           activeRef.current = false;
           setConversationActive(false);
+          clearSilenceTimer();
           updateState('idle');
           stopAudioAnalyser();
           setSpeechError(
-            'மைக் அனுமதி மறுக்கப்பட்டது. கீழே தட்டச்சு செய்யலாம். (Mic permission denied; use typed input below.)'
+            ev.error === 'audio-capture'
+              ? 'மைக்ரோஃபோன் கிடைக்கவில்லை. கீழே தட்டச்சு செய்யலாம். (No microphone detected; use typed input below.)'
+              : 'மைக் அனுமதி மறுக்கப்பட்டது. கீழே தட்டச்சு செய்யலாம். (Mic permission denied; use typed input below.)'
           );
           return;
         }
 
-        // Recoverable errors (no-speech, network, audio-capture): auto-restart cleanly
+        // Recoverable errors (no-speech, network): flush uncommitted speech if present, else restart cleanly
         if (ev.error !== 'aborted' && activeRef.current && stateRef.current === 'listening') {
+          const endAction = onRecognitionEnd(captureSegRef.current);
+          captureSegRef.current = endAction.next;
+          if (endAction.shouldSubmit) {
+            commitCapturedSegment(endAction.utterance, endAction.confidence);
+            return;
+          }
           restartTimerRef.current = window.setTimeout(() => {
             if (activeRef.current && stateRef.current === 'listening') {
               startRecognitionCycle();
@@ -611,7 +671,15 @@ export function useLiveVoiceConversation({
       };
 
       rec.onend = () => {
-        if (activeRef.current && stateRef.current === 'listening') {
+        clearSilenceTimer();
+        if (!activeRef.current || stateRef.current !== 'listening') return;
+        const endAction = onRecognitionEnd(captureSegRef.current);
+        captureSegRef.current = endAction.next;
+        if (endAction.shouldSubmit) {
+          commitCapturedSegment(endAction.utterance, endAction.confidence);
+          return;
+        }
+        if (endAction.shouldRestart) {
           restartTimerRef.current = window.setTimeout(() => {
             if (activeRef.current && stateRef.current === 'listening') {
               startRecognitionCycle();
@@ -632,8 +700,9 @@ export function useLiveVoiceConversation({
       }
     },
     [
+      clearSilenceTimer,
+      commitCapturedSegment,
       fallbackLangUsed,
-      harvestRecordedAudio,
       micSupported,
       pulseWaveformFromSpeech,
       pushTapeWords,
@@ -756,6 +825,8 @@ export function useLiveVoiceConversation({
 
   /** Discard current utterance from the X button on the dark pill. */
   const discardUtterance = useCallback(() => {
+    clearSilenceTimer();
+    captureSegRef.current = createCaptureSegment();
     finalBufferRef.current = '';
     interimBufferRef.current = '';
     setInterimText('');
@@ -772,13 +843,14 @@ export function useLiveVoiceConversation({
     } else {
       updateState('idle');
     }
-  }, [hasApi, startRecognitionCycle, startRecorderSegment, stopRecorderSilently, updateState]);
+  }, [clearSilenceTimer, hasApi, startRecognitionCycle, startRecorderSegment, stopRecorderSilently, updateState]);
 
   /** Commit current interim utterance immediately from the tick button on the dark pill. */
   const flushCurrentUtterance = useCallback((): string | null => {
     const text = `${finalBufferRef.current} ${interimBufferRef.current}`.trim();
     if (!text) return null;
     stopRecognitionOnly();
+    captureSegRef.current = { ...createCaptureSegment(), submitted: true };
     finalBufferRef.current = '';
     interimBufferRef.current = '';
     setInterimText('');
@@ -792,6 +864,7 @@ export function useLiveVoiceConversation({
   } | null> => {
     const text = `${finalBufferRef.current} ${interimBufferRef.current}`.trim();
     stopRecognitionOnly();
+    captureSegRef.current = { ...createCaptureSegment(), submitted: true };
     finalBufferRef.current = '';
     interimBufferRef.current = '';
     setInterimText('');

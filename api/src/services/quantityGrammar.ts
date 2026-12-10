@@ -7,6 +7,8 @@
  *  - Pricing engine (fixed-precision milli-units)
  */
 
+import { normalizeIndicDigitsAndUnicode } from './scriptNormalizer.js';
+
 export type UnitDimension = 'mass' | 'volume' | 'count';
 
 export const CANONICAL_UNITS = new Set([
@@ -271,6 +273,20 @@ const RAW_SPOKEN_FRACTION_ENTRIES: Array<[string, number]> = [
   ['பத்தரை', 10.5],
   ['patharai', 10.5],
 
+  // English compound fractions
+  ['one and a half', 1.5],
+  ['one and half', 1.5],
+  ['two and a half', 2.5],
+  ['two and half', 2.5],
+  ['three and a half', 3.5],
+  ['three and half', 3.5],
+  ['three-quarter', 0.75],
+  ['three-quarters', 0.75],
+  ['three quarter', 0.75],
+  ['three quarters', 0.75],
+  ['a half', 0.5],
+  ['a quarter', 0.25],
+
   // Simple fractions: 0.75, 0.5, 0.25
   ['முக்கால்', 0.75],
   ['முக்கா', 0.75],
@@ -281,8 +297,6 @@ const RAW_SPOKEN_FRACTION_ENTRIES: Array<[string, number]> = [
   ['paund', 0.75],
   ['पौना', 0.75],
   ['பவுன்', 0.75],
-  ['three quarter', 0.75],
-  ['three quarters', 0.75],
   ['3/4', 0.75],
 
   ['அரை', 0.5],
@@ -749,7 +763,7 @@ export function normalizeSpokenQuantities(
   extraNumberMap?: Record<string, number>,
   extraFractionEntries?: Array<[string, number]>
 ): string {
-  let text = input.replace(/(?<=\d),(?=\d{3}(?!\d))/g, '');
+  let text = normalizeIndicDigitsAndUnicode(input).replace(/(?<=\d),(?=\d{3}(?!\d))/g, '');
 
   // Merge built-in grammar with any custom lexicon fractions (longest-first)
   const mergedFractions = new Map<string, number>();
@@ -765,7 +779,7 @@ export function normalizeSpokenQuantities(
 
   for (const [phrase, val] of sortedFractions) {
     const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const isAscii = /^[a-zA-Z0-9/\s]+$/.test(phrase);
+    const isAscii = /^[a-zA-Z0-9/\s-]+$/.test(phrase);
     const pattern = isAscii
       ? new RegExp(`(?<![a-zA-Z0-9])${escaped}(?![a-zA-Z0-9])`, 'gi')
       : new RegExp(`(?:^|(?<=[\\s,;]))${escaped}(?=$|[\\s,;.,!?])`, 'g');
