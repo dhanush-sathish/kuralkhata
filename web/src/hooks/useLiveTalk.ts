@@ -111,6 +111,46 @@ export type LiveTalkActionPayload =
     }
   | {
       type: 'action';
+      action: 'propose_new_product';
+      spoken_phrase: string;
+      name_ta: string;
+      name_en: string;
+      quantity: number;
+      unit: string;
+      price_unknown: boolean;
+      status_ta: string;
+    }
+  | {
+      type: 'action';
+      action: 'product_learned';
+      created: boolean;
+      updated: boolean;
+      is_correction?: boolean;
+      spoken_phrase: string;
+      catalog_item: {
+        id: number;
+        name_ta: string;
+        name_en: string;
+        unit: string;
+        default_price_paise: number | null;
+        default_price_inr: number | null;
+      };
+      item: VoiceParsedItem | null;
+      audit_id?: number | null;
+    }
+  | {
+      type: 'action';
+      action: 'request_payment_method';
+      offer_credit: boolean;
+      total_paise: number;
+    }
+  | {
+      type: 'action';
+      action: 'set_payment_mode';
+      payment_mode: PaymentMode;
+    }
+  | {
+      type: 'action';
       action: 'request_save';
       payment_type?: PaymentMode | null;
       customer_name?: string | null;
@@ -121,19 +161,24 @@ export type LiveTalkActionPayload =
       action: 'cancel_save';
     };
 
-export interface LivePriceItemSetup {
-  canonical: string;
-  tamil: string;
-  unit: string;
-  price_inr: number;
+export interface LiveUiStatePayload {
+  confirmationOpen: boolean;
+  hasCustomerOrKhata?: boolean;
+  customerNameTa?: string | null;
+  openItemsCount?: number;
+  unpricedCount?: number;
+  totalPaise?: number;
+  paymentMode?: PaymentMode | null;
 }
 
 interface UseLiveTalkOptions {
-  lang: SpeechLang;
+  lang?: SpeechLang;
   voiceEnabled?: boolean;
   onAction: (payload: LiveTalkActionPayload) => void;
   onUnavailable: (message: string) => void;
   onModelTranscript?: (text: string) => void;
+  onInputTranscript?: (chunk: string, utterance: string) => void;
+  onTurnComplete?: (meta: { tamil_only_violation?: boolean }) => void;
 }
 
 function downsampleToTarget(
@@ -191,11 +236,12 @@ function base64ToFloat32Pcm(base64: string): Float32Array {
 }
 
 export function useLiveTalk({
-  lang,
   voiceEnabled = true,
   onAction,
   onUnavailable,
   onModelTranscript,
+  onInputTranscript,
+  onTurnComplete,
 }: UseLiveTalkOptions) {
   const [conversationActive, setConversationActive] = useState(false);
   const [state, setState] = useState<ConversationState>('idle');
@@ -216,22 +262,25 @@ export function useLiveTalk({
   const lastBarUpdateRef = useRef<number>(0);
   const speechTriggerFramesRef = useRef<number>(0);
   const inputTranscriptAccRef = useRef<string>('');
+  const utteranceAccRef = useRef<string>('');
   const wordSeqRef = useRef<number>(0);
 
   const activeRef = useRef(false);
   const stateRef = useRef<ConversationState>('idle');
   const manualStopRef = useRef(false);
-  const langRef = useRef<SpeechLang>(lang);
   const voiceEnabledRef = useRef<boolean>(voiceEnabled);
   const onActionRef = useRef(onAction);
   const onUnavailableRef = useRef(onUnavailable);
   const onModelTranscriptRef = useRef(onModelTranscript);
+  const onInputTranscriptRef = useRef(onInputTranscript);
+  const onTurnCompleteRef = useRef(onTurnComplete);
 
-  langRef.current = lang;
   voiceEnabledRef.current = voiceEnabled;
   onActionRef.current = onAction;
   onUnavailableRef.current = onUnavailable;
   onModelTranscriptRef.current = onModelTranscript;
+  onInputTranscriptRef.current = onInputTranscript;
+  onTurnCompleteRef.current = onTurnComplete;
 
   const updateState = useCallback((next: ConversationState) => {
     stateRef.current = next;
@@ -314,6 +363,7 @@ export function useLiveTalk({
     }
 
     inputTranscriptAccRef.current = '';
+    utteranceAccRef.current = '';
     setConversationActive(false);
     setWaveformBars(IDLE_BARS);
     updateState('idle');
@@ -374,6 +424,8 @@ export function useLiveTalk({
     if (!cleaned) return;
     const combined = `${inputTranscriptAccRef.current} ${cleaned}`.trim();
     inputTranscriptAccRef.current = combined;
+    const nextUtterance = `${utteranceAccRef.current} ${cleaned}`.trim();
+    utteranceAccRef.current = nextUtterance;
     const words = combined.split(/\s+/).filter(Boolean).slice(-MAX_TAPE_WORDS);
     setTapeWords(
       words.map((word) => ({
@@ -382,10 +434,11 @@ export function useLiveTalk({
         isFinal: true,
       }))
     );
+    onInputTranscriptRef.current?.(cleaned, nextUtterance);
   }, []);
 
   const startSession = useCallback(
-    async (priceItems: LivePriceItemSetup[], confirmationOpen = false) => {
+    async (uiState: LiveUiStatePayload = { confirmationOpen: false }) => {
       if (activeRef.current) return;
       if (
         typeof window === 'undefined' ||
@@ -399,6 +452,7 @@ export function useLiveTalk({
       manualStopRef.current = false;
       activeRef.current = true;
       inputTranscriptAccRef.current = '';
+      utteranceAccRef.current = '';
       setTapeWords([]);
       setSpeechError(null);
       setConversationActive(true);
@@ -451,9 +505,9 @@ export function useLiveTalk({
           ws.send(
             JSON.stringify({
               type: 'setup',
-              lang: langRef.current,
-              price_items: priceItems,
-              confirmationOpen,
+              lang: 'ta-IN',
+              confirmationOpen: Boolean(uiState.confirmationOpen),
+              ui_state: uiState,
               auth_token: getAuthToken(),
             })
           );
@@ -499,6 +553,10 @@ export function useLiveTalk({
           }
 
           if (msg.type === 'turn_complete') {
+            utteranceAccRef.current = '';
+            onTurnCompleteRef.current?.({
+              tamil_only_violation: Boolean(msg.tamil_only_violation),
+            });
             if (activeSourcesRef.current.size === 0 && activeRef.current) {
               updateState('listening');
             }
@@ -516,7 +574,11 @@ export function useLiveTalk({
           }
 
           if (msg.type === 'action') {
+            updateState('thinking');
             onActionRef.current(msg as unknown as LiveTalkActionPayload);
+            if (activeSourcesRef.current.size === 0 && activeRef.current) {
+              updateState('listening');
+            }
           }
         };
 
@@ -555,13 +617,22 @@ export function useLiveTalk({
           }
           const rms = Math.sqrt(sumSq / Math.max(1, rawChannel.length));
 
-          // Client-side barge-in: if shopkeeper speaks clearly while Gemini is talking, stop playback immediately
-          if (stateRef.current === 'speaking' && rms > 0.055) {
-            speechTriggerFramesRef.current += 1;
-            if (speechTriggerFramesRef.current >= 2) {
+          // Echo prevention + barge-in:
+          // While helper audio is playing, pause streaming mic frames so speaker echo cannot
+          // trigger false approvals or duplicate items, unless shopkeeper clearly barges in.
+          if (stateRef.current === 'speaking') {
+            if (rms > 0.065) {
+              speechTriggerFramesRef.current += 1;
+              if (speechTriggerFramesRef.current >= 2) {
+                speechTriggerFramesRef.current = 0;
+                stopPlaybackQueue();
+                updateState('listening');
+              } else {
+                return;
+              }
+            } else {
               speechTriggerFramesRef.current = 0;
-              stopPlaybackQueue();
-              updateState('listening');
+              return;
             }
           } else {
             speechTriggerFramesRef.current = 0;
@@ -617,10 +688,21 @@ export function useLiveTalk({
     }
   }, [stopPlaybackQueue, updateState]);
 
-  const sendUiState = useCallback((confirmationOpen: boolean) => {
+  const sendUiState = useCallback((uiState: LiveUiStatePayload) => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'ui_state', confirmationOpen }));
+      ws.send(
+        JSON.stringify({
+          type: 'ui_state',
+          confirmationOpen: Boolean(uiState.confirmationOpen),
+          hasCustomerOrKhata: Boolean(uiState.hasCustomerOrKhata),
+          customerNameTa: uiState.customerNameTa ?? null,
+          openItemsCount: uiState.openItemsCount ?? 0,
+          unpricedCount: uiState.unpricedCount ?? 0,
+          totalPaise: uiState.totalPaise ?? 0,
+          paymentMode: uiState.paymentMode ?? null,
+        })
+      );
     }
   }, []);
 

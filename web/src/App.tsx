@@ -2,9 +2,13 @@ import {
   AlertCircle,
   BookOpen,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Home,
   Lock,
   MessageCircle,
+  Mic,
+  MicOff,
   Play,
   Receipt,
   RefreshCw,
@@ -24,7 +28,6 @@ import { LiveBillLedger } from './components/LiveBillLedger';
 import { SalesTab } from './components/SalesTab';
 import { SettingsPanel } from './components/SettingsPanel';
 import {
-  buildDefaultPriceList,
   calculateRowPrice,
   DEFAULT_LEXICON,
   getTamilItemLabel,
@@ -37,9 +40,8 @@ import {
   SETTINGS_STORAGE_KEY,
 } from './data/defaultLexicon';
 import {
-  LIVE_UNAVAILABLE_MESSAGE,
-  type LivePriceItemSetup,
   type LiveTalkActionPayload,
+  type LiveUiStatePayload,
   useLiveTalk,
 } from './hooks/useLiveTalk';
 import { type SpeechLang, useLiveVoiceConversation } from './hooks/useSpeech';
@@ -66,10 +68,21 @@ import type {
   VoiceHealthReport,
   VoiceParsedCancellation,
 } from './types';
+import {
+  getTamilFlowStatus,
+  hasLatinLetters,
+  isTotalOrFinishCommand,
+  LIVE_TAMIL_MESSAGES,
+  matchSpokenApproval,
+  matchSpokenPaymentMode,
+} from './utils/liveVoiceController';
 
 declare global {
   interface Window {
     kuralkhataSay?: (text: string) => Promise<void>;
+    kuralkhataTestLiveAction?: (payload: LiveTalkActionPayload) => void;
+    kuralkhataTestLiveTranscript?: (text: string) => void;
+    kuralkhataTestLiveUnavailable?: (message?: string) => void;
   }
 }
 
@@ -77,9 +90,6 @@ type TabKey = 'home' | 'sales' | 'khata' | 'settings';
 
 const DEMO_FIXTURE_SENTENCE =
   'அண்ணா, எனக்கு பத்து kilo சர்க்கரை, அஞ்சு kilo பருப்பு, ரெண்டு kilo தக்காளி';
-
-const DEMO_MIXED_SCRIPT_SENTENCE =
-  'half kilo तकली, three kilo बेंगाल, पचरसी two kilo';
 
 const DEMO_FOUR_ITEM_SENTENCE =
   'அஞ்சு கிலோ பருப்பு, ஆ... பத்து கிலோ அரிசி, மூணு கிலோ வெங்காயம், ஒன்றரை கிலோ தக்காளி';
@@ -105,7 +115,8 @@ function loadUserSettings(): { lang: SpeechLang; voiceEnabled: boolean } {
     if (raw) {
       const parsed = JSON.parse(raw) as { lang?: SpeechLang; voiceEnabled?: boolean };
       return {
-        lang: parsed.lang === 'en-IN' ? 'en-IN' : 'ta-IN',
+        // Helper speech is always Tamil-only (ta-IN)
+        lang: 'ta-IN',
         voiceEnabled: parsed.voiceEnabled !== false,
       };
     }
@@ -257,28 +268,43 @@ function ledgerItemsToQuotePayload(rows: LiveBillRow[]) {
   }));
 }
 
-function modelDotColor(status: string | undefined): string {
-  if (status === 'ready') return 'bg-[#15803D]';
-  if (status === 'key not set') return 'bg-[#D99B00]';
-  return 'bg-[#B91C1C]';
-}
-
 function flowStageBadge(stage: FlowStage): { label: string; tone: string } {
   switch (stage) {
     case 'listening':
-      return { label: 'Listening', tone: 'bg-[#FEF3C7] text-[#92400E] border-[#D99B00]' };
+      return {
+        label: getTamilFlowStatus('listening'),
+        tone: 'bg-[#FEF3C7] text-[#92400E] border-[#D99B00]',
+      };
     case 'processing':
-      return { label: 'Processing', tone: 'bg-[#E0F2FE] text-[#075985] border-[#38BDF8]' };
+      return {
+        label: getTamilFlowStatus('understanding'),
+        tone: 'bg-[#E0F2FE] text-[#075985] border-[#38BDF8]',
+      };
     case 'review':
-      return { label: 'Review', tone: 'bg-[#FEF9E7] text-[#92400E] border-[#D99B00]' };
+      return {
+        label: getTamilFlowStatus('review'),
+        tone: 'bg-[#FEF9E7] text-[#92400E] border-[#D99B00]',
+      };
     case 'saving':
-      return { label: 'Saving', tone: 'bg-[#DBEAFE] text-[#1E40AF] border-[#60A5FA]' };
+      return {
+        label: getTamilFlowStatus('saving'),
+        tone: 'bg-[#DBEAFE] text-[#1E40AF] border-[#60A5FA]',
+      };
     case 'pending_unknown':
-      return { label: 'Pending / Unknown', tone: 'bg-[#FEE2E2] text-[#991B1B] border-[#FCA5A5]' };
+      return {
+        label: getTamilFlowStatus('pending_unknown'),
+        tone: 'bg-[#FEE2E2] text-[#991B1B] border-[#FCA5A5]',
+      };
     case 'saved':
-      return { label: 'Saved', tone: 'bg-[#DCFCE7] text-[#166534] border-[#86EFAC]' };
+      return {
+        label: getTamilFlowStatus('saved'),
+        tone: 'bg-[#DCFCE7] text-[#166534] border-[#86EFAC]',
+      };
     default:
-      return { label: 'Ready', tone: 'bg-[#FAF5E6] text-[#574C3F] border-[#C7B797]' };
+      return {
+        label: getTamilFlowStatus('idle'),
+        tone: 'bg-[#FAF5E6] text-[#574C3F] border-[#C7B797]',
+      };
   }
 }
 
@@ -300,7 +326,7 @@ export function App() {
   const [customers, setCustomers] = useState<CustomerWithBalance[]>([]);
   const [entries, setEntries] = useState<LedgerEntryRecord[]>([]);
   const [salesFilter, setSalesFilter] = useState<'all' | 'cash' | 'upi'>('all');
-  const [lastParserMode, setLastParserMode] = useState<'gemini' | 'rules' | null>(null);
+  const [, setLastParserMode] = useState<'gemini' | 'rules' | null>(null);
   const [basicModeNotice, setBasicModeNotice] = useState<string | null>(null);
 
   const [loadingData, setLoadingData] = useState(true);
@@ -320,9 +346,13 @@ export function App() {
     retryPayload?: { text: string; confidence?: number; audio?: AudioCapturePayload };
   } | null>(null);
 
-  // Optional Gemini Live mode toggle (OFF by default; tap-to-record stays default)
+  // Primary Live Voice mode (one-tap on/off) + hidden Manual entry fallback
   const [liveTalkEnabled, setLiveTalkEnabled] = useState(false);
   const [liveTalkNotice, setLiveTalkNotice] = useState<string | null>(null);
+  const [manualEntryOpen, setManualEntryOpen] = useState(false);
+  const [liveHelperText, setLiveHelperText] = useState<string>('');
+  const [awaitingPaymentMethod, setAwaitingPaymentMethod] = useState(false);
+  const [offerCreditOnPayment, setOfferCreditOnPayment] = useState(false);
 
   // Assistant short spoken/displayed reply (<15 words)
   const [assistantReply, setAssistantReply] = useState<{
@@ -331,6 +361,13 @@ export function App() {
     whatsappUrl?: string | null;
   } | null>(null);
   const replyTimerRef = useRef<number | null>(null);
+  const liveHelperTurnDoneRef = useRef<boolean>(false);
+  const approvalUnclearCountRef = useRef<number>(0);
+  const approvedDraftKeyRef = useRef<string | null>(null);
+  const awaitingPaymentMethodRef = useRef<boolean>(false);
+  const offerCreditOnPaymentRef = useRef<boolean>(false);
+  awaitingPaymentMethodRef.current = awaitingPaymentMethod;
+  offerCreditOnPaymentRef.current = offerCreditOnPayment;
 
   // Live Bill draft built incrementally as the user speaks
   const [liveBillRows, setLiveBillRows] = useState<LiveBillRow[]>([]);
@@ -426,6 +463,8 @@ export function App() {
     if (existing && existing.status === 'open') {
       void api.cancelDraft(existing.id).catch(() => {});
     }
+    approvedDraftKeyRef.current = null;
+    approvalUnclearCountRef.current = 0;
     setActiveDraft(null);
     setConfirmActions([]);
     setConfirmError(null);
@@ -788,9 +827,10 @@ export function App() {
     };
   }, [loadAll]);
 
-  const handleLangChange = (nextLang: SpeechLang) => {
-    setLang(nextLang);
-    saveUserSettings({ lang: nextLang, voiceEnabled });
+  const handleLangChange = (_nextLang: SpeechLang) => {
+    // Helper speech is locked to Tamil-only (ta-IN)
+    setLang('ta-IN');
+    saveUserSettings({ lang: 'ta-IN', voiceEnabled });
   };
 
   const handleVoiceEnabledChange = (enabled: boolean) => {
@@ -935,26 +975,109 @@ export function App() {
 
   const liveTalkActiveRef = useRef(false);
   const handleLiveActionRef = useRef<(payload: LiveTalkActionPayload) => void>(() => {});
+  const handleLiveInputTranscriptRef = useRef<(chunk: string, utterance: string) => void>(() => {});
+  const handleConfirmCommitRef = useRef<() => Promise<void>>(async () => {});
+  const handleCancelConfirmRef = useRef<() => void>(() => {});
+  const openConfirmForLiveBillRef = useRef<
+    (
+      rowsToSave?: LiveBillRow[],
+      mode?: PaymentMode,
+      customerId?: number | null,
+      newCust?: ProposedNewCustomer | null,
+      totalOverride?: number | null
+    ) => Promise<boolean>
+  >(async () => false);
 
-  const handleLiveUnavailable = useCallback((message: string) => {
+  const handleLiveUnavailable = useCallback((message?: string) => {
     setLiveTalkEnabled(false);
-    setLiveTalkNotice(message || LIVE_UNAVAILABLE_MESSAGE);
+    setLiveTalkNotice(
+      message && !hasLatinLetters(message) ? message : LIVE_TAMIL_MESSAGES.liveUnavailableFallback
+    );
+    // Automatically expand Manual entry fallback while preserving open draft & catalog
+    setManualEntryOpen(true);
   }, []);
 
+  const isDevMode = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
+
+  const handleLiveModelTranscript = useCallback((chunk: string) => {
+    const cleaned = chunk.trim();
+    if (!cleaned) return;
+    if (isDevMode && hasLatinLetters(cleaned)) {
+      console.warn('[KuralKhata] Tamil-only helper output violation detected in Live transcript.');
+    }
+    setLiveHelperText((prev) => {
+      if (liveHelperTurnDoneRef.current || !prev) {
+        liveHelperTurnDoneRef.current = false;
+        return cleaned;
+      }
+      return `${prev} ${cleaned}`.trim();
+    });
+  }, [isDevMode]);
+
   const liveTalk = useLiveTalk({
-    lang,
+    lang: 'ta-IN',
     voiceEnabled,
     onAction: (payload) => handleLiveActionRef.current(payload),
     onUnavailable: handleLiveUnavailable,
+    onModelTranscript: handleLiveModelTranscript,
+    onInputTranscript: (chunk, utterance) => handleLiveInputTranscriptRef.current(chunk, utterance),
+    onTurnComplete: ({ tamil_only_violation }) => {
+      liveHelperTurnDoneRef.current = true;
+      if (isDevMode && tamil_only_violation) {
+        console.warn('[KuralKhata] Server flagged Tamil-only violation on completed Live turn.');
+      }
+    },
   });
 
   liveTalkActiveRef.current = liveTalk.conversationActive;
 
+  const buildCurrentLiveUiState = useCallback((): LiveUiStatePayload => {
+    const rows = liveBillRowsRef.current;
+    const unpricedCount = rows.filter(
+      (r) => Boolean(r.priceUnknown) || ((r.lineTotalPaise ?? Math.round(r.lineTotal * 100)) <= 0)
+    ).length;
+    const runningPaise = rows.reduce(
+      (sum, r) => sum + (r.priceUnknown ? 0 : (r.lineTotalPaise ?? Math.round(r.lineTotal * 100))),
+      0
+    );
+    const totalPaise =
+      typeof liveBillTotalOverrideRef.current === 'number' && liveBillTotalOverrideRef.current > 0
+        ? Math.round(liveBillTotalOverrideRef.current * 100)
+        : runningPaise;
+    const selectedCust = liveBillCustomerIdRef.current
+      ? customersRef.current.find((c) => c.id === liveBillCustomerIdRef.current)
+      : null;
+    const customerNameTa =
+      selectedCust?.name_ta || proposedCustomerRef.current?.name_ta || null;
+    return {
+      confirmationOpen: Boolean(activeDraftRef.current) || confirmActionsRef.current.length > 0,
+      hasCustomerOrKhata:
+        Boolean(liveBillCustomerIdRef.current) ||
+        Boolean(proposedCustomerRef.current) ||
+        liveBillPaymentModeRef.current === 'credit',
+      customerNameTa,
+      openItemsCount: rows.length,
+      unpricedCount,
+      totalPaise,
+      paymentMode: liveBillPaymentModeRef.current,
+    };
+  }, []);
+
   useEffect(() => {
     if (liveTalk.conversationActive) {
-      liveTalk.sendUiState(Boolean(activeDraft) || confirmActions.length > 0);
+      liveTalk.sendUiState(buildCurrentLiveUiState());
     }
-  }, [activeDraft, confirmActions.length, liveTalk]);
+  }, [
+    activeDraft,
+    buildCurrentLiveUiState,
+    confirmActions.length,
+    liveBillCustomerId,
+    liveBillPaymentMode,
+    liveBillRows,
+    liveBillTotalOverride,
+    liveTalk,
+    proposedCustomer,
+  ]);
 
   const deliverShortReply = useCallback(
     async (ta: string, en: string, whatsappUrl?: string | null, autoDismissMs?: number) => {
@@ -1037,6 +1160,8 @@ export function App() {
     },
     [deliverShortReply, pendingClarification]
   );
+
+  openConfirmForLiveBillRef.current = openConfirmForLiveBill;
 
   // Helper to open a server confirmation draft for non-bill intents (repayment, add_customer, reversal)
   const openServerDraftForAction = useCallback(
@@ -1132,7 +1257,11 @@ export function App() {
       setConfirmActionResults(null);
       setConfirmError(null);
       setPendingClarification(null);
+      setAwaitingPaymentMethod(false);
+      approvedDraftKeyRef.current = null;
+      approvalUnclearCountRef.current = 0;
       setCommitStatus('saved');
+      setLiveHelperText(LIVE_TAMIL_MESSAGES.saved);
 
       const wasReversal = draft.intent === 'reversal';
       const wasAddCustomer = draft.intent === 'add_customer';
@@ -1157,7 +1286,7 @@ export function App() {
 
       showSavedToast(detail, !wasReversal && !wasAddCustomer && savedEntryId !== null, savedEntryId);
       await loadAll();
-      await deliverShortReply(result.message_ta, result.message_en);
+      void deliverShortReply(LIVE_TAMIL_MESSAGES.saved, '');
     },
     [clearDraftStorage, clearPendingOpStorage, deliverShortReply, liveTalk, loadAll, showSavedToast, voice]
   );
@@ -1223,9 +1352,11 @@ export function App() {
           }
         } else {
           // Unknown outcome (network drop / timeout / 5xx): NEVER say Saved!
+          approvedDraftKeyRef.current = null;
           setCommitStatus('pending_unknown');
+          setLiveHelperText(LIVE_TAMIL_MESSAGES.pendingUnknown);
           setConfirmError(
-            'Connection dropped — save status is unknown. Tap Check / Retry to verify safely without double-billing.'
+            'இணைப்பு துண்டிக்கப்பட்டது — சேமிப்பு நிலை தெளிவாக இல்லை. மீண்டும் சரிபார்க்கவும்.'
           );
         }
       } finally {
@@ -1293,6 +1424,8 @@ export function App() {
     if (draft) {
       void api.cancelDraft(draft.id).catch(() => {});
     }
+    approvedDraftKeyRef.current = null;
+    approvalUnclearCountRef.current = 0;
     clearPendingOpStorage(metaRef.current?.shop_id || 'sri-murugan-maligai');
     setActiveDraft(null);
     setConfirmActions([]);
@@ -1300,6 +1433,107 @@ export function App() {
     setConfirmActionResults(null);
     setCommitStatus('review');
   }, [clearPendingOpStorage]);
+
+  handleConfirmCommitRef.current = handleConfirmCommit;
+  handleCancelConfirmRef.current = handleCancelConfirm;
+
+  // Application-controlled spoken payment & confirmation approval handler
+  handleLiveInputTranscriptRef.current = (_chunk: string, utterance: string) => {
+    const cleaned = utterance.trim();
+    if (!cleaned) return;
+
+    // 1. Confirmation approval ONLY while ConfirmSheet is open for exact draft.id + draft.version
+    const openDraft = activeDraftRef.current;
+    if (openDraft) {
+      const draftKey = `${openDraft.id}:v${openDraft.version}`;
+      if (approvedDraftKeyRef.current === draftKey || submitLockRef.current) return;
+
+      const decision = matchSpokenApproval(cleaned);
+      if (decision === 'approve') {
+        approvedDraftKeyRef.current = draftKey;
+        approvalUnclearCountRef.current = 0;
+        setLiveHelperText(LIVE_TAMIL_MESSAGES.saving);
+        void handleConfirmCommitRef.current();
+        return;
+      }
+      if (decision === 'reject') {
+        approvalUnclearCountRef.current = 0;
+        handleCancelConfirmRef.current();
+        setLiveHelperText(LIVE_TAMIL_MESSAGES.cancelledReview);
+        showAssistantReply({ ta: LIVE_TAMIL_MESSAGES.cancelledReview, en: '' }, 3000);
+        return;
+      }
+      if (cleaned.length >= 2) {
+        if (approvalUnclearCountRef.current === 0) {
+          approvalUnclearCountRef.current = 1;
+          setLiveHelperText(LIVE_TAMIL_MESSAGES.askSave);
+        } else {
+          setLiveHelperText(LIVE_TAMIL_MESSAGES.askSaveFallbackTap);
+        }
+      }
+      return;
+    }
+
+    // 2. Payment mode matching when payment method was asked or finish command spoken
+    const rows = liveBillRowsRef.current;
+    if (rows.length > 0) {
+      const hasUnpriced = rows.some(
+        (r) => Boolean(r.priceUnknown) || ((r.lineTotalPaise ?? Math.round(r.lineTotal * 100)) <= 0)
+      );
+      if (awaitingPaymentMethodRef.current) {
+        if (hasUnpriced) {
+          setLiveHelperText(LIVE_TAMIL_MESSAGES.unpricedBlocksReview);
+          return;
+        }
+        const allowCredit =
+          offerCreditOnPaymentRef.current ||
+          Boolean(liveBillCustomerIdRef.current) ||
+          Boolean(proposedCustomerRef.current);
+        const mode = matchSpokenPaymentMode(cleaned, allowCredit);
+        if (mode) {
+          setAwaitingPaymentMethod(false);
+          setLiveBillPaymentMode(mode);
+          if (mode !== 'credit') {
+            setLiveBillCustomerId(null);
+            setProposedCustomer(null);
+          }
+          void openConfirmForLiveBillRef.current(
+            rows,
+            mode,
+            mode === 'credit' ? liveBillCustomerIdRef.current : null,
+            mode === 'credit' ? proposedCustomerRef.current : null,
+            liveBillTotalOverrideRef.current
+          );
+          return;
+        }
+      } else if (isTotalOrFinishCommand(cleaned)) {
+        if (hasUnpriced) {
+          setLiveHelperText(LIVE_TAMIL_MESSAGES.unpricedBlocksReview);
+          return;
+        }
+        const allowCredit =
+          Boolean(liveBillCustomerIdRef.current) || Boolean(proposedCustomerRef.current);
+        const inlineMode = matchSpokenPaymentMode(cleaned, allowCredit);
+        if (inlineMode) {
+          setLiveBillPaymentMode(inlineMode);
+          if (inlineMode !== 'credit') {
+            setLiveBillCustomerId(null);
+            setProposedCustomer(null);
+          }
+          void openConfirmForLiveBillRef.current(
+            rows,
+            inlineMode,
+            inlineMode === 'credit' ? liveBillCustomerIdRef.current : null,
+            inlineMode === 'credit' ? proposedCustomerRef.current : null,
+            liveBillTotalOverrideRef.current
+          );
+        } else {
+          setAwaitingPaymentMethod(true);
+          setOfferCreditOnPayment(allowCredit);
+        }
+      }
+    }
+  };
 
   const handleRetryRecoveredPendingOp = async () => {
     if (!recoveredPendingOp) return;
@@ -1645,9 +1879,157 @@ export function App() {
       return;
     }
 
+    if (payload.action === 'propose_new_product') {
+      invalidateDraftConfirmation();
+      const targetItem = (payload.name_en || payload.name_ta || '').trim().toLowerCase();
+      const targetTa = (payload.name_ta || payload.spoken_phrase || '').trim().toLowerCase();
+      const existingIdx = liveBillRowsRef.current.findIndex(
+        (r) =>
+          r.priceUnknown &&
+          (r.item.trim().toLowerCase() === targetItem ||
+            r.tamilLabel.trim().toLowerCase() === targetTa)
+      );
+      if (existingIdx >= 0) {
+        const nextRows = liveBillRowsRef.current.map((r, idx) =>
+          idx === existingIdx
+            ? {
+                ...r,
+                qty: payload.quantity > 0 ? payload.quantity : r.qty,
+                unit: payload.unit || r.unit,
+              }
+            : r
+        );
+        setLiveBillRows(nextRows);
+        return;
+      }
+      const pendingRow: LiveBillRow = {
+        id: generateKey(),
+        item: payload.name_en || payload.name_ta,
+        tamilLabel: payload.name_ta || payload.spoken_phrase,
+        qty: payload.quantity > 0 ? payload.quantity : 1,
+        unit: payload.unit || 'kg',
+        unitPrice: 0,
+        unitPricePaise: 0,
+        lineTotal: 0,
+        lineTotalPaise: 0,
+        priceUnknown: true,
+        priceReason: 'unknown_item',
+      };
+      const nextRows = [...liveBillRowsRef.current, pendingRow];
+      setLiveBillRows(nextRows);
+      return;
+    }
+
+    if (payload.action === 'product_learned') {
+      invalidateDraftConfirmation();
+      void api
+        .getCatalog()
+        .then((c) => mergeCatalogIntoState(c.items))
+        .catch(() => {});
+
+      const cat = payload.catalog_item;
+      const unitPaise =
+        typeof cat.default_price_paise === 'number' && cat.default_price_paise > 0
+          ? cat.default_price_paise
+          : typeof cat.default_price_inr === 'number' && cat.default_price_inr > 0
+            ? Math.round(cat.default_price_inr * 100)
+            : 0;
+      const targetNames = new Set(
+        [cat.name_en, cat.name_ta, payload.spoken_phrase]
+          .filter(Boolean)
+          .map((s) => s.trim().toLowerCase())
+      );
+
+      let matchedExisting = false;
+      const updatedRows = liveBillRowsRef.current.map((row) => {
+        const matchesId = typeof row.catalogItemId === 'number' && row.catalogItemId === cat.id;
+        const matchesName =
+          targetNames.has(row.item.trim().toLowerCase()) ||
+          targetNames.has(row.tamilLabel.trim().toLowerCase());
+        if (!matchesId && !matchesName) return row;
+
+        matchedExisting = true;
+        const computedPaise =
+          payload.item &&
+          typeof payload.item.amount_paise === 'number' &&
+          payload.item.amount_paise > 0 &&
+          Math.abs(row.qty - payload.item.quantity) < 1e-6 &&
+          row.unit.toLowerCase() === payload.item.unit.toLowerCase()
+            ? payload.item.amount_paise
+            : Math.round(unitPaise * row.qty);
+
+        return {
+          ...row,
+          item: cat.name_en,
+          tamilLabel: cat.name_ta || cat.name_en,
+          catalogItemId: cat.id,
+          unitPricePaise: unitPaise,
+          unitPrice: unitPaise / 100,
+          lineTotalPaise: computedPaise,
+          lineTotal: computedPaise / 100,
+          explicitPrice: false,
+          priceUnknown: computedPaise <= 0,
+          priceReason: undefined,
+        };
+      });
+
+      if (!matchedExisting && payload.item) {
+        const addedRows = buildBillRowsFromItems([
+          {
+            item: cat.name_en,
+            qty: payload.item.quantity,
+            unit: payload.item.unit,
+            display_qty: payload.item.display_qty,
+            catalog_item_id: cat.id,
+            unit_price_paise: unitPaise,
+            amount_paise: payload.item.amount_paise,
+            price_unknown: payload.item.price_unknown,
+          },
+        ]).map((r) => ({ ...r, tamilLabel: cat.name_ta || r.tamilLabel }));
+        const nextRows = [...updatedRows, ...addedRows];
+        setLiveBillRows(nextRows);
+        void requoteBillRows(nextRows);
+      } else {
+        setLiveBillRows(updatedRows);
+        if (updatedRows.length > 0) void requoteBillRows(updatedRows);
+      }
+      return;
+    }
+
+    if (payload.action === 'request_payment_method') {
+      const hasUnpriced = liveBillRowsRef.current.some(
+        (r) => Boolean(r.priceUnknown) || ((r.lineTotalPaise ?? Math.round(r.lineTotal * 100)) <= 0)
+      );
+      if (hasUnpriced) {
+        setLiveHelperText(LIVE_TAMIL_MESSAGES.unpricedBlocksReview);
+        return;
+      }
+      setAwaitingPaymentMethod(true);
+      setOfferCreditOnPayment(Boolean(payload.offer_credit));
+      return;
+    }
+
+    if (payload.action === 'set_payment_mode') {
+      setAwaitingPaymentMethod(false);
+      setLiveBillPaymentMode(payload.payment_mode);
+      if (payload.payment_mode !== 'credit') {
+        setLiveBillCustomerId(null);
+        setProposedCustomer(null);
+      }
+      return;
+    }
+
     if (payload.action === 'request_save') {
       const rows = liveBillRowsRef.current;
       if (rows.length === 0) return;
+      const hasUnpriced = rows.some(
+        (r) => Boolean(r.priceUnknown) || ((r.lineTotalPaise ?? Math.round(r.lineTotal * 100)) <= 0)
+      );
+      if (hasUnpriced) {
+        setLiveHelperText(LIVE_TAMIL_MESSAGES.unpricedBlocksReview);
+        return;
+      }
+      setAwaitingPaymentMethod(false);
       const mode: PaymentMode =
         payload.payment_type === 'cash' ||
         payload.payment_type === 'upi' ||
@@ -2161,17 +2543,32 @@ export function App() {
 
   submitCommandRef.current = submitCommandText;
 
-  // Expose window.kuralkhataSay("text") for automated demo / E2E replay
+  // Expose window hooks for automated E2E verification (simulated Live & manual text replay)
   useEffect(() => {
     window.kuralkhataSay = async (text: string) => {
       setActiveTab('home');
       await voice.streamWordsToTape(text);
       await submitCommandRef.current(text, 0.96);
     };
+    window.kuralkhataTestLiveAction = (payload: LiveTalkActionPayload) => {
+      setActiveTab('home');
+      handleLiveActionRef.current(payload);
+    };
+    window.kuralkhataTestLiveTranscript = (text: string) => {
+      setActiveTab('home');
+      handleLiveInputTranscriptRef.current(text, text);
+    };
+    window.kuralkhataTestLiveUnavailable = (message?: string) => {
+      setActiveTab('home');
+      handleLiveUnavailable(message);
+    };
     return () => {
       delete window.kuralkhataSay;
+      delete window.kuralkhataTestLiveAction;
+      delete window.kuralkhataTestLiveTranscript;
+      delete window.kuralkhataTestLiveUnavailable;
     };
-  }, [voice]);
+  }, [handleLiveUnavailable, voice]);
 
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -2183,60 +2580,37 @@ export function App() {
     })();
   };
 
-  const handleRunDemoFixture = () => {
-    void (async () => {
-      resetLiveBillDraft();
-      setPendingClarification(null);
-      await voice.streamWordsToTape(DEMO_FIXTURE_SENTENCE);
-      await submitCommandText(DEMO_FIXTURE_SENTENCE, 0.98);
-    })();
-  };
-
-  const handleRunMixedScriptDemo = () => {
-    void (async () => {
-      resetLiveBillDraft();
-      setPendingClarification(null);
-      await voice.streamWordsToTape(DEMO_MIXED_SCRIPT_SENTENCE);
-      await submitCommandText(DEMO_MIXED_SCRIPT_SENTENCE, 0.96);
-    })();
-  };
-
-  const getPriceItemsSetup = useCallback((): LivePriceItemSetup[] => {
-    return Object.entries(priceList).map(([canonical, info]) => ({
-      canonical,
-      tamil: info.tamil,
-      unit: info.unit,
-      price_inr: info.unitPrice,
-    }));
-  }, [priceList]);
-
+  // One-tap Live toggle: turning ON starts Live immediately; turning OFF stops mic/WS
+  // without discarding the current draft or learned catalog.
   const handleToggleLiveTalk = () => {
-    if (liveTalkEnabled) {
+    if (liveTalkEnabled || liveTalk.conversationActive) {
       liveTalk.endSession();
       setLiveTalkEnabled(false);
       setLiveTalkNotice(null);
       return;
     }
     if (meta && !meta.gemini_configured) {
-      setLiveTalkEnabled(false);
-      setLiveTalkNotice(LIVE_UNAVAILABLE_MESSAGE);
+      handleLiveUnavailable(LIVE_TAMIL_MESSAGES.liveUnavailableFallback);
       return;
     }
     if (voice.conversationActive) {
       voice.endConversation();
     }
     setLiveTalkNotice(null);
+    setLiveHelperText(LIVE_TAMIL_MESSAGES.ready);
+    liveHelperTurnDoneRef.current = true;
     setLiveTalkEnabled(true);
+    void liveTalk.startSession(buildCurrentLiveUiState());
   };
 
   const handleStartVoice = () => {
     if (liveTalkEnabled) {
       if (meta && !meta.gemini_configured) {
-        handleLiveUnavailable(LIVE_UNAVAILABLE_MESSAGE);
+        handleLiveUnavailable(LIVE_TAMIL_MESSAGES.liveUnavailableFallback);
         return;
       }
       setLiveTalkNotice(null);
-      void liveTalk.startSession(getPriceItemsSetup(), Boolean(activeDraft) || confirmActions.length > 0);
+      void liveTalk.startSession(buildCurrentLiveUiState());
       return;
     }
     voice.startConversation();
@@ -2278,12 +2652,20 @@ export function App() {
       return;
     }
     void (async () => {
+      if (voice.hasPendingSubmission() || parseAbortRef.current) {
+        return;
+      }
       const flushed = await voice.flushCurrentUtteranceWithAudio();
       if (flushed) {
         await submitCommandText(flushed.text, 0.92, flushed.audio);
         return;
       }
-      if (liveBillRowsRef.current.length > 0 && !activeDraftRef.current) {
+      if (
+        !voice.hasPendingSubmission() &&
+        !parseAbortRef.current &&
+        liveBillRowsRef.current.length > 0 &&
+        !activeDraftRef.current
+      ) {
         await openConfirmForLiveBill();
       }
     })();
@@ -2506,44 +2888,33 @@ export function App() {
   const activeWaveformBars = liveTalkEnabled ? liveTalk.waveformBars : voice.waveformBars;
   const activeSpeechError = liveTalkEnabled ? liveTalk.speechError : voice.speechError;
 
-  // Distinct visible flow state
-  const currentFlowStage: FlowStage = submittingConfirm
-    ? 'saving'
-    : commitStatus === 'pending_unknown'
-      ? 'pending_unknown'
-      : activeDraft || confirmActions.length > 0
-        ? 'review'
-        : parsing || activeVoiceState === 'thinking'
-          ? 'processing'
-          : activeVoiceState === 'listening'
-            ? 'listening'
-            : savedToast
-              ? 'saved'
-              : 'idle';
+  // Distinct visible flow state (pure Tamil labels)
+  const currentFlowStage: FlowStage =
+    submittingConfirm && commitStatus !== 'saved'
+      ? 'saving'
+      : commitStatus === 'pending_unknown'
+        ? 'pending_unknown'
+        : activeDraft || confirmActions.length > 0
+          ? 'review'
+          : parsing || activeVoiceState === 'thinking'
+            ? 'processing'
+            : activeVoiceState === 'listening' || activeVoiceState === 'speaking'
+              ? 'listening'
+              : savedToast
+                ? 'saved'
+                : 'idle';
   const flowBadge = flowStageBadge(currentFlowStage);
-
-  const storageBadge =
-    meta?.storage_mode === 'postgres'
-      ? { label: 'Postgres', tone: 'bg-[#DCFCE7] text-[#166534] border-[#86EFAC]' }
-      : meta?.storage_mode === 'volatile_demo'
-        ? { label: 'DEMO DATA - NOT SAVED', tone: 'bg-[#FEF3C7] text-[#92400E] border-[#D99B00]' }
-        : { label: 'Offline', tone: 'bg-[#FEE2E2] text-[#991B1B] border-[#FCA5A5]' };
-
-  const parserBadge =
-    lastParserMode === 'gemini' || (lastParserMode === null && voiceHealth?.parse.status === 'ready')
-      ? { label: 'Gemini', tone: 'bg-[#DCFCE7] text-[#166534] border-[#86EFAC]' }
-      : { label: 'Rules (fallback)', tone: 'bg-[#FEF3C7] text-[#92400E] border-[#FCD34D]' };
 
   return (
     <div className="min-h-[100dvh] flex flex-col khata-paper text-[#1C1917] overflow-x-hidden">
       {/* Clean Top Bar */}
       <header className="sticky top-0 z-30 border-b-2 border-[#C7B797] bg-[#FAF5E6] safe-top">
-        <div className="mx-auto max-w-5xl px-4 h-[60px] flex items-center justify-between gap-2">
+        <div className="mx-auto max-w-5xl px-3 sm:px-4 h-[60px] flex items-center justify-between gap-2">
           <div className="min-w-0">
-            <h1 className="text-[20px] font-extrabold tracking-tight text-[#1C1917] truncate leading-tight">
+            <h1 className="text-[17px] sm:text-[20px] font-extrabold tracking-tight text-[#1C1917] truncate leading-tight">
               குரல் கணக்கு
             </h1>
-            <p className="text-[12px] font-semibold text-[#574C3F] truncate">
+            <p className="text-[11px] sm:text-[12px] font-semibold text-[#574C3F] truncate">
               {meta?.shop_name || 'Sri Murugan Maligai'}
             </p>
           </div>
@@ -2551,7 +2922,7 @@ export function App() {
           <div className="flex items-center gap-1.5 shrink-0">
             <span
               data-testid="flow-stage-badge"
-              className={`rounded-lg border px-2 py-1 text-[11px] font-extrabold ${flowBadge.tone}`}
+              className={`rounded-lg border px-1.5 sm:px-2 py-0.5 sm:py-1 text-[10px] sm:text-[11px] font-extrabold whitespace-nowrap ${flowBadge.tone}`}
             >
               {flowBadge.label}
             </span>
@@ -2790,129 +3161,117 @@ export function App() {
                     </div>
                   </section>
 
-                  {/* Pre-Flight Status Card + Demo Fixture Replay */}
+                  {/* Primary Live-Only Voice Card (single toggle starts/stops Live immediately) */}
                   <section
-                    data-testid="preflight-status-card"
-                    aria-label="Shop & Voice Status"
-                    className="khata-card rounded-2xl px-3.5 py-2.5 space-y-2"
+                    aria-label="Live Voice Assistant"
+                    data-testid="live-primary-card"
+                    className={`khata-card rounded-2xl p-4 space-y-3 border-2 transition-colors ${
+                      liveTalkEnabled
+                        ? 'border-[#15803D] bg-[#F4FBF6]'
+                        : 'border-[#C7B797] bg-[#FFFDF5]'
+                    }`}
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span
-                          data-testid="storage-badge"
-                          className={`rounded-md border px-2 py-0.5 text-[11px] font-extrabold ${storageBadge.tone}`}
-                        >
-                          {storageBadge.label}
-                        </span>
-                        <span
-                          data-testid="parser-mode-badge"
-                          className={`rounded-md border px-2 py-0.5 text-[11px] font-extrabold ${parserBadge.tone}`}
-                        >
-                          {parserBadge.label}
-                        </span>
-                        <span className="rounded-md border border-[#DFD3B8] bg-[#FAF5E6] px-2 py-0.5 text-[11px] font-bold text-[#574C3F]">
-                          Mic: {voice.micSupported ? 'Ready' : 'Type mode'}
-                        </span>
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span
+                            id="live-talk-label"
+                            className="text-[19px] font-extrabold text-[#1C1917] leading-tight"
+                          >
+                            நேரலை பேச்சு · Live
+                          </span>
+                          <span
+                            data-testid="live-status-pill"
+                            className={`rounded-lg border px-2 py-0.5 text-[12px] font-extrabold ${flowBadge.tone}`}
+                          >
+                            {flowBadge.label}
+                          </span>
+                        </div>
+                        <p className="text-[13px] font-semibold text-[#574C3F] mt-0.5">
+                          {liveTalkEnabled
+                            ? 'பொருட்கள் பேசப் பேச பில் தானாக சேரும்'
+                            : 'இயக்கி பேசினால் பில் தானாக உருவாகும்'}
+                        </p>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          data-testid="demo-fixture-btn"
-                          onClick={handleRunDemoFixture}
-                          disabled={parsing || submittingConfirm}
-                          className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-[#1C1917] text-[#FAF5E6] px-2.5 text-[12px] font-extrabold disabled:opacity-50"
-                        >
-                          <Play className="h-3.5 w-3.5" />
-                          <span>Demo fixture</span>
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="mixed-script-demo-btn"
-                          onClick={handleRunMixedScriptDemo}
-                          disabled={parsing || submittingConfirm}
-                          className="min-h-[34px] inline-flex items-center gap-1 rounded-lg border border-[#C7B797] bg-[#FFFDF5] text-[#1C1917] px-2.5 text-[12px] font-extrabold disabled:opacity-50"
-                        >
-                          <Play className="h-3.5 w-3.5" />
-                          <span>Mixed script demo</span>
-                        </button>
-                        <button
-                          type="button"
-                          aria-label="Refresh voice status"
-                          onClick={() => void refreshVoiceHealth(true)}
-                          className="min-h-[34px] min-w-[34px] inline-flex items-center justify-center rounded-lg border border-[#C7B797] bg-[#FFFDF5] text-[#574C3F]"
-                        >
-                          <RefreshCw className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={liveTalkEnabled}
+                        aria-labelledby="live-talk-label"
+                        data-testid="live-talk-toggle"
+                        onClick={handleToggleLiveTalk}
+                        className={`min-h-[54px] min-w-[116px] shrink-0 inline-flex items-center justify-center gap-2 rounded-2xl border-2 px-4 text-[16px] font-extrabold transition active:scale-[0.98] ${
+                          liveTalkEnabled
+                            ? 'border-[#14532D] bg-[#15803D] text-white'
+                            : 'border-[#1C1917] bg-[#EAB308] text-[#1C1917]'
+                        }`}
+                      >
+                        {liveTalkEnabled ? (
+                          <>
+                            <Mic className="h-5 w-5" />
+                            <span>நிறுத்து</span>
+                          </>
+                        ) : (
+                          <>
+                            <MicOff className="h-5 w-5" />
+                            <span>தொடங்கு</span>
+                          </>
+                        )}
+                      </button>
                     </div>
 
-                    {voiceHealth && (
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-bold text-[#574C3F]">
-                        <span className="inline-flex items-center gap-1">
-                          <span className={`h-2 w-2 rounded-full ${modelDotColor(voiceHealth.parse.status)}`} />
-                          Parse: {voiceHealth.parse.status}
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <span className={`h-2 w-2 rounded-full ${modelDotColor(voiceHealth.transcribe.status)}`} />
-                          Transcribe: {voiceHealth.transcribe.status}
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <span className={`h-2 w-2 rounded-full ${modelDotColor(voiceHealth.live.status)}`} />
-                          Live: {voiceHealth.live.status}
-                        </span>
+                    {liveTalkEnabled && (
+                      <div className="rounded-xl border border-[#DFD3B8] bg-[#FFFDF5] px-3.5 py-2.5 space-y-2">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="flex items-end gap-1 h-6" aria-hidden="true">
+                            {liveTalk.waveformBars.map((level, idx) => (
+                              <span
+                                key={idx}
+                                className="w-1.5 rounded-full bg-[#15803D] transition-all duration-100"
+                                style={{ height: `${Math.max(20, Math.round(level * 100))}%` }}
+                              />
+                            ))}
+                          </div>
+                          {liveTalk.state === 'speaking' && (
+                            <button
+                              type="button"
+                              onClick={liveTalk.interruptAndListen}
+                              className="min-h-[36px] rounded-lg border border-[#C7B797] bg-[#FAF5E6] px-2.5 text-[12px] font-extrabold text-[#1C1917]"
+                            >
+                              இடைமறி · Speak now
+                            </button>
+                          )}
+                        </div>
+
+                        {liveTalk.tapeWords.length > 0 && (
+                          <p
+                            data-testid="live-heard-words"
+                            className="text-[14px] font-bold text-[#574C3F] truncate"
+                          >
+                            {liveTalk.tapeWords.map((w) => w.text).join(' ')}
+                          </p>
+                        )}
                       </div>
                     )}
 
-                    {utteranceStatus && (
-                      <div
-                        data-testid="utterance-status"
+                    {liveHelperText && (
+                      <p
+                        data-testid="live-helper-reply"
                         role="status"
-                        className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[12px] font-bold ${
-                          utteranceStatus.phase === 'error'
-                            ? 'border-[#FCA5A5] bg-[#FEE2E2] text-[#991B1B]'
-                            : utteranceStatus.phase === 'clarify'
-                              ? 'border-[#FCD34D] bg-[#FEF9E7] text-[#92400E]'
-                              : utteranceStatus.phase === 'added'
-                                ? 'border-[#86EFAC] bg-[#DCFCE7] text-[#166534]'
-                                : 'border-[#DFD3B8] bg-[#FAF5E6] text-[#1C1917]'
-                        }`}
+                        className="rounded-xl border border-[#DFD3B8] bg-[#FAF5E6] px-3.5 py-2 text-[16px] font-extrabold text-[#1C1917]"
                       >
-                        <div className="min-w-0 truncate">
-                          <span className="opacity-75">
-                            {utteranceStatus.phase === 'parsing'
-                              ? 'Parsing'
-                              : utteranceStatus.phase === 'added'
-                                ? 'Added'
-                                : utteranceStatus.phase === 'clarify'
-                                  ? 'Needs check'
-                                  : 'Failed'}
-                            :
-                          </span>{' '}
-                          <span className="font-extrabold">“{utteranceStatus.heard}”</span>
-                          {' · '}
-                          <span>{utteranceStatus.detail}</span>
-                          {utteranceStatus.parserMode && (
-                            <span className="ml-1.5 opacity-80">
-                              ({utteranceStatus.parserMode === 'gemini' ? 'Gemini' : 'Rules fallback'})
-                            </span>
-                          )}
-                        </div>
-                        {utteranceStatus.phase === 'error' && utteranceStatus.retryPayload && (
-                          <button
-                            type="button"
-                            data-testid="utterance-retry-btn"
-                            onClick={() => {
-                              const rp = utteranceStatus.retryPayload;
-                              if (rp) {
-                                void submitCommandText(rp.text, rp.confidence, rp.audio);
-                              }
-                            }}
-                            className="shrink-0 rounded-md bg-[#991B1B] px-2.5 py-1 text-[11px] font-extrabold text-white"
-                          >
-                            Retry
-                          </button>
-                        )}
+                        {liveHelperText}
+                      </p>
+                    )}
+
+                    {liveTalkNotice && (
+                      <div
+                        data-testid="live-talk-notice"
+                        role="alert"
+                        className="rounded-xl border border-[#FCA5A5] bg-[#FEE2E2] px-3.5 py-2.5 text-[14px] font-extrabold text-[#991B1B]"
+                      >
+                        {liveTalkNotice}
                       </div>
                     )}
                   </section>
@@ -2937,7 +3296,7 @@ export function App() {
                     </div>
                   )}
 
-                  {/* Assistant Short Reply Card */}
+                  {/* Assistant Short Reply Card (Tamil-only text when in Live mode) */}
                   {assistantReply && (
                     <div
                       data-testid="assistant-reply"
@@ -2946,7 +3305,9 @@ export function App() {
                       <p className="text-[20px] font-extrabold text-[#1C1917] leading-snug">
                         {assistantReply.ta}
                       </p>
-                      <p className="text-[14px] font-semibold text-[#574C3F]">{assistantReply.en}</p>
+                      {!liveTalkEnabled && assistantReply.en && (
+                        <p className="text-[14px] font-semibold text-[#574C3F]">{assistantReply.en}</p>
+                      )}
                       {assistantReply.whatsappUrl && (
                         <a
                           href={assistantReply.whatsappUrl}
@@ -3114,65 +3475,6 @@ export function App() {
                     />
                   )}
 
-                  {/* Optional Live Talk Toggle */}
-                  <div className="khata-card rounded-2xl px-4 py-3 space-y-1.5">
-                    <div className="flex items-center justify-between gap-3">
-                      <span
-                        id="live-talk-label"
-                        className="text-[15px] font-extrabold text-[#1C1917] leading-snug"
-                      >
-                        பேசிக்கொண்டே இருங்கள் · Live talk
-                      </span>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={liveTalkEnabled}
-                        aria-labelledby="live-talk-label"
-                        data-testid="live-talk-toggle"
-                        onClick={handleToggleLiveTalk}
-                        className={`relative inline-flex h-8 w-14 shrink-0 cursor-pointer items-center rounded-full border-2 transition-colors ${
-                          liveTalkEnabled
-                            ? 'border-[#14532D] bg-[#15803D]'
-                            : 'border-[#C7B797] bg-[#EDE3CC]'
-                        }`}
-                      >
-                        <span
-                          className={`inline-block h-6 w-6 transform rounded-full bg-[#FFFDF5] border border-[#1C1917]/20 transition-transform ${
-                            liveTalkEnabled ? 'translate-x-6' : 'translate-x-0.5'
-                          }`}
-                        />
-                      </button>
-                    </div>
-                    {liveTalkNotice && (
-                      <p
-                        data-testid="live-talk-notice"
-                        role="status"
-                        className="text-[13px] font-bold text-[#991B1B]"
-                      >
-                        {liveTalkNotice}
-                      </p>
-                    )}
-                  </div>
-
-                  {/* Bill Tape Voice Visual & Live Conversation Controls */}
-                  <BillTapeVoice
-                    conversationActive={activeVoiceConversation}
-                    state={activeVoiceState}
-                    tapeWords={activeTapeWords}
-                    waveformBars={activeWaveformBars}
-                    micSupported={voice.micSupported}
-                    disabledReason={voice.disabledReason}
-                    speechError={activeSpeechError}
-                    hasDraftToSave={liveBillRows.length > 0 || Boolean(activeDraft)}
-                    onStartConversation={handleStartVoice}
-                    onEndConversation={handleEndConversation}
-                    onInterruptAndListen={
-                      liveTalkEnabled ? liveTalk.interruptAndListen : voice.interruptAndListen
-                    }
-                    onCancelUtterance={handlePillCancel}
-                    onConfirmNow={handlePillConfirmNow}
-                  />
-
                   {/* Mobile Live Bill */}
                   <div className="lg:hidden">
                     <LiveBillLedger
@@ -3205,33 +3507,118 @@ export function App() {
                     />
                   </div>
 
-                  {/* Always-Visible Typed Input Backup */}
-                  <form
-                    onSubmit={handleFormSubmit}
-                    className="khata-card rounded-2xl p-3 flex items-center gap-2"
-                  >
-                    <label htmlFor="command-input" className="sr-only">
-                      Type Tamil or English shop bill
-                    </label>
-                    <input
-                      id="command-input"
-                      data-testid="command-input"
-                      type="text"
-                      value={inputText}
-                      onChange={(e) => setInputText(e.target.value)}
-                      placeholder="தட்டச்சு: ஒன்றரை கிலோ சர்க்கரை... / Type here"
-                      className="min-w-0 flex-1 min-h-[56px] rounded-xl border border-[#C7B797] bg-white px-3.5 py-2 text-[17px] font-semibold text-[#1C1917] placeholder:text-[#7A6D5A] focus:border-[#1C1917] focus:outline-none"
-                    />
+                  {/* Secondary Fallback: Manual entry (hidden by default; auto-expands when Live fails) */}
+                  <div className="space-y-2.5">
                     <button
-                      type="submit"
-                      data-testid="send-btn"
-                      disabled={parsing || !inputText.trim()}
-                      className="min-h-[56px] min-w-[72px] shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#EAB308] hover:bg-[#D99B00] border border-[#1C1917] px-4 text-[16px] font-extrabold text-[#1C1917] disabled:opacity-45"
+                      type="button"
+                      data-testid="manual-entry-toggle"
+                      aria-expanded={manualEntryOpen}
+                      onClick={() => setManualEntryOpen((open) => !open)}
+                      className={`w-full min-h-[44px] flex items-center justify-between rounded-xl border px-3.5 py-2 text-[14px] font-bold transition ${
+                        liveTalkNotice
+                          ? 'border-[#D99B00] bg-[#FEF9E7] text-[#92400E]'
+                          : 'border-[#DFD3B8] bg-[#FAF5E6] text-[#574C3F]'
+                      }`}
                     >
-                      <Send className="h-5 w-5" />
-                      <span className="hidden sm:inline">{parsing ? '...' : 'அனுப்பு'}</span>
+                      <span>கைமுறை உள்ளீடு · Manual entry</span>
+                      {manualEntryOpen ? (
+                        <ChevronUp className="h-4 w-4 shrink-0" />
+                      ) : (
+                        <ChevronDown className="h-4 w-4 shrink-0" />
+                      )}
                     </button>
-                  </form>
+
+                    {manualEntryOpen && (
+                      <div
+                        data-testid="manual-entry-panel"
+                        className="space-y-3 rounded-2xl border border-[#DFD3B8] bg-[#FAF5E6]/70 p-3"
+                      >
+                        {/* Preserved Push-to-Talk fallback (only rendered inside Manual entry) */}
+                        <BillTapeVoice
+                          conversationActive={activeVoiceConversation}
+                          state={activeVoiceState}
+                          tapeWords={activeTapeWords}
+                          waveformBars={activeWaveformBars}
+                          micSupported={voice.micSupported}
+                          disabledReason={voice.disabledReason}
+                          speechError={activeSpeechError}
+                          hasDraftToSave={liveBillRows.length > 0 || Boolean(activeDraft)}
+                          onStartConversation={handleStartVoice}
+                          onEndConversation={handleEndConversation}
+                          onInterruptAndListen={
+                            liveTalkEnabled ? liveTalk.interruptAndListen : voice.interruptAndListen
+                          }
+                          onCancelUtterance={handlePillCancel}
+                          onConfirmNow={handlePillConfirmNow}
+                        />
+
+                        {/* Preserved Typed Input Backup */}
+                        <form
+                          onSubmit={handleFormSubmit}
+                          className="khata-card rounded-2xl p-3 flex items-center gap-2"
+                        >
+                          <label htmlFor="command-input" className="sr-only">
+                            Type Tamil or English shop bill
+                          </label>
+                          <input
+                            id="command-input"
+                            data-testid="command-input"
+                            type="text"
+                            value={inputText}
+                            onChange={(e) => setInputText(e.target.value)}
+                            placeholder="தட்டச்சு: ஒன்றரை கிலோ சர்க்கரை..."
+                            className="min-w-0 flex-1 min-h-[56px] rounded-xl border border-[#C7B797] bg-white px-3.5 py-2 text-[17px] font-semibold text-[#1C1917] placeholder:text-[#7A6D5A] focus:border-[#1C1917] focus:outline-none"
+                          />
+                          <button
+                            type="submit"
+                            data-testid="send-btn"
+                            disabled={parsing || !inputText.trim()}
+                            className="min-h-[56px] min-w-[72px] shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#EAB308] hover:bg-[#D99B00] border border-[#1C1917] px-4 text-[16px] font-extrabold text-[#1C1917] disabled:opacity-45"
+                          >
+                            <Send className="h-5 w-5" />
+                            <span className="hidden sm:inline">{parsing ? '...' : 'அனுப்பு'}</span>
+                          </button>
+                        </form>
+
+                        {utteranceStatus && (
+                          <div
+                            data-testid="utterance-status"
+                            role="status"
+                            className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[12px] font-bold ${
+                              utteranceStatus.phase === 'error'
+                                ? 'border-[#FCA5A5] bg-[#FEE2E2] text-[#991B1B]'
+                                : utteranceStatus.phase === 'clarify'
+                                  ? 'border-[#FCD34D] bg-[#FEF9E7] text-[#92400E]'
+                                  : utteranceStatus.phase === 'added'
+                                    ? 'border-[#86EFAC] bg-[#DCFCE7] text-[#166534]'
+                                    : 'border-[#DFD3B8] bg-[#FAF5E6] text-[#1C1917]'
+                            }`}
+                          >
+                            <div className="min-w-0 truncate">
+                              <span className="font-extrabold">“{utteranceStatus.heard}”</span>
+                              {' · '}
+                              <span>{utteranceStatus.detail}</span>
+                            </div>
+                            {utteranceStatus.phase === 'error' && utteranceStatus.retryPayload && (
+                              <button
+                                type="button"
+                                data-testid="utterance-retry-btn"
+                                onClick={() => {
+                                  const rp = utteranceStatus.retryPayload;
+                                  if (rp) {
+                                    void submitCommandText(rp.text, rp.confidence, rp.audio);
+                                  }
+                                }}
+                                className="shrink-0 rounded-md bg-[#991B1B] px-2.5 py-1 text-[11px] font-extrabold text-white"
+                              >
+                                Retry
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
 
                   {/* Scripted Demo Runner Bar when ?demo=1 is present */}
                   {isDemoMode && (

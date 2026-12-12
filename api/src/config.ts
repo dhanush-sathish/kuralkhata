@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 export const DEFAULT_SHOP_ID = 'sri-murugan-maligai';
 export const DEFAULT_GEMINI_PARSE_MODEL = 'gemini-2.5-flash';
 export const DEFAULT_GEMINI_TRANSCRIBE_MODEL = 'gemini-2.5-flash';
-export const DEFAULT_GEMINI_LIVE_MODEL = 'gemini-2.5-flash-native-audio-preview-12-2025';
+export const DEFAULT_GEMINI_LIVE_MODEL = 'gemini-4-live';
 // Backwards-compatible alias used across existing modules and tests
 export const DEFAULT_GEMINI_MODEL = DEFAULT_GEMINI_PARSE_MODEL;
 

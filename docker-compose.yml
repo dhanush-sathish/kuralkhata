@@ -31,7 +31,7 @@ services:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_PARSE_MODEL: ${GEMINI_PARSE_MODEL:-gemini-2.5-flash}
       GEMINI_TRANSCRIBE_MODEL: ${GEMINI_TRANSCRIBE_MODEL:-gemini-2.5-flash}
-      GEMINI_LIVE_MODEL: ${GEMINI_LIVE_MODEL:-gemini-2.5-flash-native-audio-preview-12-2025}
+      GEMINI_LIVE_MODEL: ${GEMINI_LIVE_MODEL:-gemini-4-live}
       SHOP_ID: ${SHOP_ID:-sri-murugan-maligai}
       SHOP_CODE: ${SHOP_CODE:-MURUGAN01}
       SHOP_NAME: ${SHOP_NAME:-Sri Murugan Maligai}

@@ -303,7 +303,7 @@ export function LiveBillLedger({
                       data-testid="row-price-unknown-btn"
                       className="min-h-[40px] rounded-lg border border-[#D99B00] bg-[#FEF3C7] px-2.5 text-[14px] font-extrabold text-[#92400E]"
                     >
-                      ? விலை
+                      விலை தேவை
                     </button>
                   ) : (
                     <span className="font-slab tabular-nums text-[22px] font-bold text-[#1C1917]">

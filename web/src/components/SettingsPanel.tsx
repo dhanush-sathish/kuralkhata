@@ -444,29 +444,18 @@ export function SettingsPanel({
       <div className="khata-card rounded-2xl p-4 space-y-4">
         <div>
           <h3 className="text-[18px] font-extrabold text-[#1C1917] mb-2">
-            மொழி · Speech Language
+            மொழி · Helper Speech Language
           </h3>
-          <div className="grid grid-cols-2 gap-2">
-            {(
-              [
-                { code: 'ta-IN', ta: 'தமிழ்', en: 'Tamil (ta-IN)' },
-                { code: 'en-IN', ta: 'English', en: 'India (en-IN)' },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.code}
-                type="button"
-                onClick={() => onLangChange(opt.code)}
-                className={`min-h-[56px] rounded-xl border px-3 py-2 text-center font-bold transition ${
-                  lang === opt.code
-                    ? 'bg-[#EAB308] border-[#1C1917] text-[#1C1917]'
-                    : 'bg-[#FAF5E6] border-[#DFD3B8] text-[#574C3F]'
-                }`}
-              >
-                <span className="block text-[17px] font-extrabold">{opt.ta}</span>
-                <span className="block text-[12px]">{opt.en}</span>
-              </button>
-            ))}
+          <div
+            data-testid="tamil-only-language-badge"
+            className="rounded-xl border border-[#1C1917] bg-[#EAB308]/25 px-3.5 py-3"
+          >
+            <div className="text-[17px] font-extrabold text-[#1C1917]">
+              தமிழ் மட்டும் · Tamil Only (ta-IN)
+            </div>
+            <p className="text-[12px] font-semibold text-[#574C3F] mt-0.5">
+              உதவியாளர் எப்போதும் தமிழில் மட்டுமே பேசும். நீங்கள் தமிழ், தங்கிலீஷ், இந்தி, ஆங்கிலம் கலந்து பேசலாம்.
+            </p>
           </div>
         </div>
 

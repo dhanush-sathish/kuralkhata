@@ -95,6 +95,20 @@ interface IdempotentOperationRow {
   created_at: Date;
 }
 
+interface CatalogAuditLogRow {
+  id: number;
+  shop_id: string;
+  catalog_item_id: number | null;
+  action: string;
+  actor: string;
+  utterance_id: string | null;
+  spoken_phrase: string | null;
+  previous_price_paise: number | null;
+  new_price_paise: number | null;
+  unit: string | null;
+  created_at: Date;
+}
+
 interface MemoryState {
   schemaMigrations: Set<string>;
   appMeta: Map<string, string>;
@@ -103,12 +117,14 @@ interface MemoryState {
   ledgerEntries: LedgerEntryRow[];
   catalogItems: CatalogItemRow[];
   itemAliases: ItemAliasRow[];
+  catalogAuditLogs: CatalogAuditLogRow[];
   confirmationDrafts: Map<string, StoredDraftRow>;
   idempotentOperations: IdempotentOperationRow[];
   nextCustomerId: number;
   nextEntryId: number;
   nextCatalogItemId: number;
   nextItemAliasId: number;
+  nextCatalogAuditId: number;
   nextOperationRowId: number;
 }
 
@@ -146,6 +162,10 @@ function cloneState(state: MemoryState): MemoryState {
       ...ia,
       created_at: new Date(ia.created_at.getTime()),
     })),
+    catalogAuditLogs: state.catalogAuditLogs.map((al) => ({
+      ...al,
+      created_at: new Date(al.created_at.getTime()),
+    })),
     confirmationDrafts: new Map(
       Array.from(state.confirmationDrafts.entries()).map(([k, v]) => [k, structuredClone(v)])
     ),
@@ -158,6 +178,7 @@ function cloneState(state: MemoryState): MemoryState {
     nextEntryId: state.nextEntryId,
     nextCatalogItemId: state.nextCatalogItemId,
     nextItemAliasId: state.nextItemAliasId,
+    nextCatalogAuditId: state.nextCatalogAuditId,
     nextOperationRowId: state.nextOperationRowId,
   };
 }
@@ -197,12 +218,14 @@ export function createMemoryPool(): pg.Pool {
     ledgerEntries: [],
     catalogItems: [],
     itemAliases: [],
+    catalogAuditLogs: [],
     confirmationDrafts: new Map(),
     idempotentOperations: [],
     nextCustomerId: 1,
     nextEntryId: 1,
     nextCatalogItemId: 1,
     nextItemAliasId: 1,
+    nextCatalogAuditId: 1,
     nextOperationRowId: 1,
   };
 
@@ -1264,6 +1287,37 @@ export function createMemoryPool(): pg.Pool {
       const rows = [...state.itemAliases]
         .sort((a, b) => a.id - b.id)
         .map((ia) => ({ ...ia }));
+      return { rows, rowCount: rows.length };
+    }
+
+    // catalog_audit_log queries
+    if (upper.startsWith('INSERT INTO CATALOG_AUDIT_LOG')) {
+      const row: CatalogAuditLogRow = {
+        id: state.nextCatalogAuditId++,
+        shop_id: String(params[0]),
+        catalog_item_id: params[1] === null || params[1] === undefined ? null : Number(params[1]),
+        action: String(params[2]),
+        actor: String(params[3] ?? 'shopkeeper'),
+        utterance_id: params[4] === null || params[4] === undefined ? null : String(params[4]),
+        spoken_phrase: params[5] === null || params[5] === undefined ? null : String(params[5]),
+        previous_price_paise:
+          params[6] === null || params[6] === undefined ? null : Math.trunc(Number(params[6])),
+        new_price_paise:
+          params[7] === null || params[7] === undefined ? null : Math.trunc(Number(params[7])),
+        unit: params[8] === null || params[8] === undefined ? null : String(params[8]),
+        created_at: new Date(),
+      };
+      state.catalogAuditLogs.push(row);
+      return { rows: [{ ...row }], rowCount: 1 };
+    }
+    if (upper.includes('FROM CATALOG_AUDIT_LOG WHERE SHOP_ID = $1')) {
+      const shopId = String(params[0]);
+      const limit = Number(params[1] ?? 50);
+      const rows = state.catalogAuditLogs
+        .filter((r) => r.shop_id === shopId)
+        .sort((a, b) => b.created_at.getTime() - a.created_at.getTime() || b.id - a.id)
+        .slice(0, limit)
+        .map((r) => ({ ...r }));
       return { rows, rowCount: rows.length };
     }
 

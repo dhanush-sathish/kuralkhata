@@ -18,7 +18,9 @@ import {
   createCatalogItemWithAlias,
   deleteCatalogItem,
   importCatalogPrices,
+  listCatalogAuditLog,
   listCatalogItems,
+  recordCatalogAudit,
   updateCatalogItem,
   type CatalogItemRecord,
 } from '../services/catalog.js';
@@ -518,6 +520,17 @@ export function createApiRouter(deps: RouterDeps): express.Router {
     }
   });
 
+  router.get('/catalog/audit', async (req, res, next) => {
+    try {
+      const { shopId } = getShopCtx(req);
+      const limit = req.query.limit ? Number(req.query.limit) : 50;
+      const entries = await listCatalogAuditLog(pool, shopId, Number.isFinite(limit) ? limit : 50);
+      res.json({ entries });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.post('/catalog/alias', async (req, res, next) => {
     try {
       requireWritableStorage();
@@ -621,6 +634,14 @@ export function createApiRouter(deps: RouterDeps): express.Router {
         res.status(404).json({ error: `Catalog item #${itemId} not found.` });
         return;
       }
+      await recordCatalogAudit(pool, {
+        shop_id: shopId,
+        catalog_item_id: updated.id,
+        action: 'update_price',
+        actor: 'shopkeeper_ui',
+        new_price_paise: updated.default_price_paise ?? null,
+        unit: updated.unit,
+      });
       res.json({ ok: true, item: updated });
     } catch (err) {
       next(err);

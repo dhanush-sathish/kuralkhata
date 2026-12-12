@@ -1,5 +1,6 @@
 import type pg from 'pg';
 import { DEFAULT_SHOP_ID } from '../config.js';
+import { areUnitsCompatible, normalizeCanonicalUnit } from './quantityGrammar.js';
 import {
   crossScriptConsonantKey,
   crossScriptPhoneticKey,
@@ -291,6 +292,27 @@ function scoreAliasAgainstPhrase(
       };
     }
 
+    // Multi-word Tamil duplicate guard (e.g. "கோதுமை மாவு" vs existing "கோதுமை" -> medium clarification)
+    const phraseTokens = normPhrase.split(' ').filter((w) => w.length >= 2);
+    const aliasTokens = normAlias.split(' ').filter((w) => w.length >= 2);
+    if (
+      phraseTokens.length > 0 &&
+      aliasTokens.length > 0 &&
+      phraseTokens.length !== aliasTokens.length
+    ) {
+      const shorter = phraseTokens.length < aliasTokens.length ? phraseTokens : aliasTokens;
+      const longer = phraseTokens.length < aliasTokens.length ? aliasTokens : phraseTokens;
+      const shared = shorter.filter((sTok) =>
+        longer.some((lTok) => lTok === sTok || (sTok.length >= 3 && stringSimilarity(sTok, lTok) >= 0.85))
+      ).length;
+      if (shared > 0 && shared === shorter.length) {
+        return {
+          score: Math.min(0.76, 0.66 + (shared / longer.length) * 0.12 + learnedBonus),
+          reason: 'token_overlap',
+        };
+      }
+    }
+
     if (
       normPhrase.length >= CATALOG_MATCH_CONFIG.limits.minFuzzyLength &&
       normAlias.length >= CATALOG_MATCH_CONFIG.limits.minFuzzyLength
@@ -378,8 +400,22 @@ function scoreAliasAgainstPhrase(
     };
   }
 
+  const foldIndicVoice = (k: string): string =>
+    k
+      .replace(/g/g, 'k')
+      .replace(/d/g, 't')
+      .replace(/b/g, 'p')
+      .replace(/ai\b/g, 'a')
+      .replace(/([a-z])\1+/g, '$1');
+
+  const foldedPhrase = foldIndicVoice(crossKeyPhrase);
+  const foldedAlias = foldIndicVoice(crossKeyAlias);
   const crossConsKeyAlias = crossScriptConsonantKey(aliasText);
+  const foldedConsPhrase = foldIndicVoice(crossConsKeyPhrase);
+  const foldedConsAlias = foldIndicVoice(crossConsKeyAlias);
   const crossSim = stringSimilarity(crossKeyPhrase, crossKeyAlias);
+  const foldedSim = stringSimilarity(foldedPhrase, foldedAlias);
+
   if (
     crossConsKeyPhrase &&
     crossConsKeyAlias &&
@@ -393,23 +429,41 @@ function scoreAliasAgainstPhrase(
     };
   }
 
-  // Only allow token-overlap & tight fuzzy matching across scripts when Devanagari is involved
+  // Only allow Indic voiced/voiceless folding, token-overlap & tight fuzzy matching when Devanagari is involved
   // (preserves strict unknown-word rejection for pure Tamil words like பன்னீர்/குர்குரே/கொத்தமல்லி)
   if (phraseHasDev || aliasHasDev) {
-    const phraseWords = crossKeyPhrase.split(' ').filter(Boolean);
-    const aliasWords = crossKeyAlias.split(' ').filter(Boolean);
+    // e.g. "गोधुमाई" ("godumai") matching learned "गोधुमा" ("godum") or "கோதுமை" ("kotumai")
+    if (
+      foldedPhrase.length >= CATALOG_MATCH_CONFIG.limits.minSubstringLength &&
+      foldedAlias.length >= CATALOG_MATCH_CONFIG.limits.minSubstringLength &&
+      foldedConsPhrase.length >= 3 &&
+      foldedConsPhrase === foldedConsAlias &&
+      foldedSim >= 0.78
+    ) {
+      return {
+        score: Math.min(1, CATALOG_MATCH_CONFIG.weights.tanglishPhoneticExact + learnedBonus),
+        reason: 'phonetic_key',
+      };
+    }
+
+    const phraseWords = foldedPhrase.split(' ').filter(Boolean);
+    const aliasWords = foldedAlias.split(' ').filter(Boolean);
     if (
       phraseWords.length > 0 &&
-      aliasWords.length > 1 &&
-      phraseWords.every((pw) => pw.length >= CATALOG_MATCH_CONFIG.limits.minSubstringLength)
+      aliasWords.length > 0 &&
+      phraseWords.length !== aliasWords.length &&
+      phraseWords.every((pw) => pw.length >= CATALOG_MATCH_CONFIG.limits.minSubstringLength) &&
+      aliasWords.every((aw) => aw.length >= CATALOG_MATCH_CONFIG.limits.minSubstringLength)
     ) {
-      const overlap = phraseWords.filter((pw) =>
-        aliasWords.some((aw) => aw === pw || (aw.length >= 4 && stringSimilarity(pw, aw) >= 0.82))
+      const shorter = phraseWords.length < aliasWords.length ? phraseWords : aliasWords;
+      const longer = phraseWords.length < aliasWords.length ? aliasWords : phraseWords;
+      const overlap = shorter.filter((sw) =>
+        longer.some((lw) => lw === sw || (lw.length >= 4 && stringSimilarity(sw, lw) >= 0.82))
       ).length;
-      if (overlap > 0 && overlap === phraseWords.length) {
-        const ratio = overlap / aliasWords.length;
+      if (overlap > 0 && overlap === shorter.length) {
+        const ratio = overlap / longer.length;
         const score = Math.min(
-          CATALOG_MATCH_CONFIG.weights.tokenOverlapMax,
+          0.78,
           0.62 + ratio * 0.22 + learnedBonus
         );
         return { score, reason: 'token_overlap' };
@@ -420,10 +474,11 @@ function scoreAliasAgainstPhrase(
       crossKeyPhrase.length >= CATALOG_MATCH_CONFIG.limits.minSubstringLength &&
       crossKeyAlias.length >= CATALOG_MATCH_CONFIG.limits.minSubstringLength
     ) {
-      const consSim = stringSimilarity(crossConsKeyPhrase, crossConsKeyAlias);
-      if (crossSim >= 0.72 && consSim >= 0.72) {
+      const consSim = stringSimilarity(foldedConsPhrase, foldedConsAlias);
+      const bestCharSim = Math.max(crossSim, foldedSim);
+      if (bestCharSim >= 0.72 && consSim >= 0.72) {
         const blended =
-          crossSim * CATALOG_MATCH_CONFIG.weights.editDistanceBlendCharWeight +
+          bestCharSim * CATALOG_MATCH_CONFIG.weights.editDistanceBlendCharWeight +
           consSim * CATALOG_MATCH_CONFIG.weights.editDistanceBlendPhoneticWeight +
           learnedBonus;
         return { score: Math.min(0.8, Math.max(0, blended)), reason: 'edit_distance' };
@@ -437,7 +492,7 @@ function scoreAliasAgainstPhrase(
 export function matchCatalogCandidates(
   spokenPhrase: string,
   catalogItems: CatalogItemRecord[],
-  limit = CATALOG_MATCH_CONFIG.limits.topCandidates
+  limit: number = CATALOG_MATCH_CONFIG.limits.topCandidates
 ): CatalogMatchResult {
   const trimmed = normalizeIndicDigitsAndUnicode(spokenPhrase).trim();
   const normPhrase = normalizeCatalogPhrase(trimmed);
@@ -1037,3 +1092,348 @@ export async function importCatalogPrices(
   const items = await listCatalogItems(pool, shopId);
   return { imported, updated, items };
 }
+
+export type CatalogAuditAction =
+  | 'create_product'
+  | 'update_price'
+  | 'add_alias'
+  | 'delete_product'
+  | 'import_prices';
+
+export interface CatalogAuditEntry {
+  id: number;
+  shop_id: string;
+  catalog_item_id: number | null;
+  action: CatalogAuditAction;
+  actor: string;
+  utterance_id: string | null;
+  spoken_phrase: string | null;
+  previous_price_paise: number | null;
+  new_price_paise: number | null;
+  unit: string | null;
+  created_at: string;
+}
+
+export async function recordCatalogAudit(
+  pool: pg.Pool,
+  params: {
+    shop_id: string;
+    catalog_item_id: number | null;
+    action: CatalogAuditAction;
+    actor?: string;
+    utterance_id?: string | null;
+    spoken_phrase?: string | null;
+    previous_price_paise?: number | null;
+    new_price_paise?: number | null;
+    unit?: string | null;
+  }
+): Promise<CatalogAuditEntry | null> {
+  try {
+    const res = await pool.query<{
+      id: number;
+      shop_id: string;
+      catalog_item_id: number | null;
+      action: CatalogAuditAction;
+      actor: string;
+      utterance_id: string | null;
+      spoken_phrase: string | null;
+      previous_price_paise: number | null;
+      new_price_paise: number | null;
+      unit: string | null;
+      created_at: Date | string;
+    }>(
+      `INSERT INTO catalog_audit_log
+        (shop_id, catalog_item_id, action, actor, utterance_id, spoken_phrase, previous_price_paise, new_price_paise, unit)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       RETURNING id, shop_id, catalog_item_id, action, actor, utterance_id, spoken_phrase, previous_price_paise, new_price_paise, unit, created_at`,
+      [
+        params.shop_id,
+        params.catalog_item_id,
+        params.action,
+        params.actor ?? 'shopkeeper',
+        params.utterance_id ?? null,
+        params.spoken_phrase ?? null,
+        params.previous_price_paise ?? null,
+        params.new_price_paise ?? null,
+        params.unit ?? null,
+      ]
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      ...row,
+      id: Number(row.id),
+      catalog_item_id: row.catalog_item_id === null ? null : Number(row.catalog_item_id),
+      previous_price_paise:
+        row.previous_price_paise === null ? null : Number(row.previous_price_paise),
+      new_price_paise: row.new_price_paise === null ? null : Number(row.new_price_paise),
+      created_at:
+        row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function listCatalogAuditLog(
+  pool: pg.Pool,
+  shopId = DEFAULT_SHOP_ID,
+  limit = 50
+): Promise<CatalogAuditEntry[]> {
+  const res = await pool.query<{
+    id: number;
+    shop_id: string;
+    catalog_item_id: number | null;
+    action: CatalogAuditAction;
+    actor: string;
+    utterance_id: string | null;
+    spoken_phrase: string | null;
+    previous_price_paise: number | null;
+    new_price_paise: number | null;
+    unit: string | null;
+    created_at: Date | string;
+  }>(
+    `SELECT id, shop_id, catalog_item_id, action, actor, utterance_id, spoken_phrase, previous_price_paise, new_price_paise, unit, created_at
+     FROM catalog_audit_log
+     WHERE shop_id = $1
+     ORDER BY created_at DESC, id DESC
+     LIMIT $2`,
+    [shopId, Math.max(1, Math.min(200, limit))]
+  );
+  return res.rows.map((row) => ({
+    ...row,
+    id: Number(row.id),
+    catalog_item_id: row.catalog_item_id === null ? null : Number(row.catalog_item_id),
+    previous_price_paise:
+      row.previous_price_paise === null ? null : Number(row.previous_price_paise),
+    new_price_paise: row.new_price_paise === null ? null : Number(row.new_price_paise),
+    created_at:
+      row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+  }));
+}
+
+/**
+ * Normalizes a product's base storage unit for voice-learned catalog entries:
+ *  - Weight (g/kg) -> stored per 'kg'
+ *  - Volume (ml/litre) -> stored per 'litre'
+ *  - Piece/packet/bottle/dozen/bag -> kept as-is
+ * Also converts a price quoted in g/ml to per-kg/per-litre paise if needed,
+ * and rejects dimension mismatches (e.g., weight item quoted per piece).
+ */
+export function normalizeProductStorageUnit(params: {
+  itemUnit: string;
+  priceUnit?: string | null;
+  pricePaise: number;
+}): { ok: true; storageUnit: string; storagePricePaise: number } | { ok: false; reason: 'unit_mismatch' } {
+  const itemCanonical = normalizeCanonicalUnit(params.itemUnit) ?? 'piece';
+  const priceCanonical = params.priceUnit
+    ? normalizeCanonicalUnit(params.priceUnit) ?? itemCanonical
+    : itemCanonical;
+
+  if (!areUnitsCompatible(itemCanonical, priceCanonical, null)) {
+    return { ok: false, reason: 'unit_mismatch' };
+  }
+
+  if (itemCanonical === 'kg' || itemCanonical === 'g') {
+    const storagePricePaise =
+      priceCanonical === 'g' ? Math.round(params.pricePaise * 1000) : Math.round(params.pricePaise);
+    return { ok: true, storageUnit: 'kg', storagePricePaise };
+  }
+
+  if (itemCanonical === 'litre' || itemCanonical === 'ml') {
+    const storagePricePaise =
+      priceCanonical === 'ml' ? Math.round(params.pricePaise * 1000) : Math.round(params.pricePaise);
+    return { ok: true, storageUnit: 'litre', storagePricePaise };
+  }
+
+  const keepUnit =
+    itemCanonical === 'unit' ? 'piece' : itemCanonical;
+  return {
+    ok: true,
+    storageUnit: keepUnit,
+    storagePricePaise: Math.round(params.pricePaise),
+  };
+}
+
+export const MAX_VOICE_PRODUCT_PRICE_INR = 100_000;
+
+export interface LearnOrUpdateProductResult {
+  ok: true;
+  created: boolean;
+  updated: boolean;
+  item: CatalogItemRecord;
+  previous_price_paise: number | null;
+  new_price_paise: number;
+  audit: CatalogAuditEntry | null;
+}
+
+export interface LearnOrUpdateProductError {
+  ok: false;
+  code: 'INVALID_PRICE' | 'UNIT_MISMATCH' | 'INVALID_NAME';
+  error: string;
+}
+
+/**
+ * Server-authoritative voice product learning and price update:
+ * - Validates positive price, sanity range (<= ₹1,00,000), and unit compatibility
+ * - Stores in shop-scoped catalog_items + item_aliases with integer paise
+ * - Records who/when/utterance_id in catalog_audit_log
+ * - Never touches earlier committed ledger_entries (immutable snapshots)
+ */
+export async function learnOrUpdateProductPrice(
+  pool: pg.Pool,
+  params: {
+    shop_id: string;
+    name_ta: string;
+    name_en?: string;
+    spoken_phrases?: string[];
+    item_unit: string;
+    price_inr?: number | null;
+    price_paise?: number | null;
+    price_unit?: string | null;
+    existing_item_id?: number | null;
+    utterance_id?: string | null;
+    actor?: string;
+  }
+): Promise<LearnOrUpdateProductResult | LearnOrUpdateProductError> {
+  const nameTa = (params.name_ta || '').trim();
+  const nameEn = (params.name_en || nameTa).trim();
+  if (!nameTa && !nameEn) {
+    return { ok: false, code: 'INVALID_NAME', error: 'Product name is required.' };
+  }
+
+  const rawPricePaise =
+    typeof params.price_paise === 'number' && Number.isSafeInteger(params.price_paise)
+      ? params.price_paise
+      : typeof params.price_inr === 'number' && Number.isFinite(params.price_inr)
+        ? Math.round(params.price_inr * 100)
+        : NaN;
+
+  if (
+    !Number.isSafeInteger(rawPricePaise) ||
+    rawPricePaise <= 0 ||
+    rawPricePaise > MAX_VOICE_PRODUCT_PRICE_INR * 100
+  ) {
+    return {
+      ok: false,
+      code: 'INVALID_PRICE',
+      error: `Price must be positive and at most ₹${MAX_VOICE_PRODUCT_PRICE_INR}.`,
+    };
+  }
+
+  const existingCatalog = await listCatalogItems(pool, params.shop_id);
+  let target: CatalogItemRecord | undefined =
+    typeof params.existing_item_id === 'number'
+      ? existingCatalog.find((it) => it.id === params.existing_item_id)
+      : undefined;
+
+  if (!target) {
+    const cleanEn = nameEn.toLowerCase();
+    const cleanTa = nameTa.toLowerCase();
+    target = existingCatalog.find(
+      (it) =>
+        it.name_en.trim().toLowerCase() === cleanEn ||
+        it.name_ta.trim().toLowerCase() === cleanTa
+    );
+  }
+
+  const unitCheck = normalizeProductStorageUnit({
+    itemUnit: target ? target.unit : params.item_unit,
+    priceUnit: params.price_unit ?? params.item_unit,
+    pricePaise: rawPricePaise,
+  });
+
+  if (!unitCheck.ok) {
+    return {
+      ok: false,
+      code: 'UNIT_MISMATCH',
+      error: `Incompatible unit: cannot price ${target ? target.unit : params.item_unit} using ${params.price_unit ?? params.item_unit}.`,
+    };
+  }
+
+  const aliasesToSave = Array.from(
+    new Set(
+      [nameTa, nameEn, ...(params.spoken_phrases ?? [])]
+        .map((s) => (s || '').trim())
+        .filter(Boolean)
+    )
+  );
+  const primarySpoken = params.spoken_phrases?.[0] ?? nameTa;
+
+  if (target) {
+    const previousPricePaise = target.default_price_paise ?? null;
+    const updated = await updateCatalogItem(pool, params.shop_id, target.id, {
+      default_price_paise: unitCheck.storagePricePaise,
+      unit: unitCheck.storageUnit,
+    });
+    if (!updated) {
+      return { ok: false, code: 'INVALID_NAME', error: 'Failed to update catalog item.' };
+    }
+    for (const al of aliasesToSave) {
+      await addCatalogAlias(pool, updated.id, al, 'learned', params.shop_id);
+    }
+    const reloaded = (await listCatalogItems(pool, params.shop_id)).find(
+      (it) => it.id === updated.id
+    ) ?? updated;
+    const audit = await recordCatalogAudit(pool, {
+      shop_id: params.shop_id,
+      catalog_item_id: reloaded.id,
+      action: 'update_price',
+      actor: params.actor ?? 'shopkeeper',
+      utterance_id: params.utterance_id ?? null,
+      spoken_phrase: primarySpoken,
+      previous_price_paise: previousPricePaise,
+      new_price_paise: unitCheck.storagePricePaise,
+      unit: unitCheck.storageUnit,
+    });
+    return {
+      ok: true,
+      created: false,
+      updated: true,
+      item: reloaded,
+      previous_price_paise: previousPricePaise,
+      new_price_paise: unitCheck.storagePricePaise,
+      audit,
+    };
+  }
+
+  const createdRes = await createCatalogItemWithAlias(pool, {
+    shop_id: params.shop_id,
+    name_en: nameEn,
+    name_ta: nameTa || nameEn,
+    unit: unitCheck.storageUnit,
+    default_price_paise: unitCheck.storagePricePaise,
+    alias: primarySpoken,
+  });
+
+  for (const al of aliasesToSave) {
+    await addCatalogAlias(pool, createdRes.item.id, al, 'learned', params.shop_id);
+  }
+
+  const reloaded = (await listCatalogItems(pool, params.shop_id)).find(
+    (it) => it.id === createdRes.item.id
+  ) ?? createdRes.item;
+
+  const audit = await recordCatalogAudit(pool, {
+    shop_id: params.shop_id,
+    catalog_item_id: reloaded.id,
+    action: 'create_product',
+    actor: params.actor ?? 'shopkeeper',
+    utterance_id: params.utterance_id ?? null,
+    spoken_phrase: primarySpoken,
+    previous_price_paise: null,
+    new_price_paise: unitCheck.storagePricePaise,
+    unit: unitCheck.storageUnit,
+  });
+
+  return {
+    ok: true,
+    created: true,
+    updated: false,
+    item: reloaded,
+    previous_price_paise: null,
+    new_price_paise: unitCheck.storagePricePaise,
+    audit,
+  };
+}
+

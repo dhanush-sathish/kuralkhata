@@ -26,6 +26,7 @@ import {
   verifyShopSessionToken,
 } from './auth.js';
 import {
+  learnOrUpdateProductPrice,
   listCatalogItems,
   matchCatalogCandidates,
   validateMatchItemSelection,
@@ -39,8 +40,13 @@ import {
   query_customer_balance,
 } from './ledger.js';
 import { resolveCanonicalItemName, resolveValidUnit } from './parser.js';
-import { formatPaiseInr, paiseToRoundedRupees, quoteBillDraft } from './pricing.js';
+import { paiseToRoundedRupees, quoteBillDraft } from './pricing.js';
 import { loadTamilSkillPrompt } from './skillLoader.js';
+import {
+  TAMIL_PHRASE_BANK,
+  assertTamilOnlyTranscript,
+  safeTamilSpokenLabel,
+} from './tamilSpeech.js';
 
 export const LIVE_UNAVAILABLE_MESSAGE = 'Live talk is not available right now';
 const LIVE_CONNECT_TIMEOUT_MS = 10_000;
@@ -272,49 +278,153 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
       required: ['spoken_phrase', 'candidate_ids'],
     },
   },
+  {
+    name: 'get_catalog',
+    description:
+      'Query the shop server catalog by keyword or return the latest shop products when the catalog is large or you want to verify a learned product.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, nullable: true },
+      },
+    },
+  },
+  {
+    name: 'propose_new_product',
+    description:
+      'Use when the shopkeeper names a product NOT in the shop catalog (in Tamil, Tanglish, Hindi/Devanagari, or English, e.g. "गोधुमा 1 kg"). Checks for close duplicates first; if genuinely new, places a pending unpriced row ("விலை தேவை") on the bill and asks the shopkeeper the unit price in Tamil.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        spoken_phrase: { type: Type.STRING },
+        name_ta: {
+          type: Type.STRING,
+          description: 'Natural Tamil script name for the product (e.g. "கோதுமை").',
+        },
+        name_en: {
+          type: Type.STRING,
+          description: 'Optional English/Tanglish name (e.g. "wheat" or "godhumai").',
+          nullable: true,
+        },
+        quantity: { type: Type.NUMBER },
+        unit: { type: Type.STRING },
+        utterance_id: { type: Type.STRING, nullable: true },
+      },
+      required: ['spoken_phrase', 'name_ta', 'quantity', 'unit'],
+    },
+  },
+  {
+    name: 'set_product_price',
+    description:
+      'Store a shopkeeper-stated price for a newly proposed product OR update the price of an existing product when corrected (e.g. "அறுபது ரூபாய்", "sixty", "साठ", or "இல்லை, எழுபது ரூபாய்"). Server validates price & unit compatibility, persists to Postgres catalog, and re-prices the open bill line.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        product_name: {
+          type: Type.STRING,
+          description: 'Tamil or spoken product name (optional if replying to the pending new product).',
+          nullable: true,
+        },
+        price_inr: {
+          type: Type.NUMBER,
+          description: 'Positive price in rupees per unit stated by the shopkeeper.',
+        },
+        unit: {
+          type: Type.STRING,
+          description: 'Unit for the stated price (kg, g, litre, ml, piece, packet, bottle).',
+          nullable: true,
+        },
+        is_correction: {
+          type: Type.BOOLEAN,
+          description: 'True when the shopkeeper is correcting a previously stated price.',
+          nullable: true,
+        },
+        utterance_id: { type: Type.STRING, nullable: true },
+      },
+      required: ['price_inr'],
+    },
+  },
+  {
+    name: 'request_payment_method',
+    description:
+      'Call when the shopkeeper asks for the total or says the bill is done ("மொத்தம் எவ்வளவு", "முடிச்சிடு", "bill போடு"). Reads the exact server total in Tamil words and asks how the customer paid (cash or UPI, and credit only if customer/khata was mentioned).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        customer_or_khata_mentioned: { type: Type.BOOLEAN, nullable: true },
+      },
+    },
+  },
+  {
+    name: 'set_payment_mode',
+    description:
+      'Set the payment mode ("cash", "upi", or "credit") on the open bill draft and open the review sheet so the shopkeeper can confirm saving. Never commits money.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        payment_mode: {
+          type: Type.STRING,
+          enum: ['cash', 'upi', 'credit'],
+        },
+      },
+      required: ['payment_mode'],
+    },
+  },
 ];
+
+const MAX_CATALOG_ITEMS_IN_PROMPT = 100;
 
 export function buildLiveSystemInstruction(
   shopName: string,
   shopContext: ShopParseContext,
-  lang: string = 'ta-IN'
+  _lang: string = 'ta-IN'
 ): string {
   const skillRules = loadTamilSkillPrompt();
-  const priceLines = shopContext.priceListItems
-    .map((it) => `${it.canonical} (${it.tamil}, ₹${it.price_inr}/${it.unit})`)
+  const cappedItems = shopContext.priceListItems.slice(0, MAX_CATALOG_ITEMS_IN_PROMPT);
+  const priceLines = cappedItems
+    .map((it) => {
+      const priceLabel = it.price_inr > 0 ? `₹${it.price_inr}/${it.unit}` : `விலை இல்லை/${it.unit}`;
+      return `${it.tamil} [${it.canonical}] (${priceLabel})`;
+    })
     .join('; ');
+  const hasMoreCatalog = shopContext.priceListItems.length > MAX_CATALOG_ITEMS_IN_PROMPT;
   const custLines = shopContext.customerNames
-    .map((c) => `${c.name} / ${c.name_ta} (${c.area})`)
+    .slice(0, 60)
+    .map((c) => `${c.name_ta} (${c.area})`)
     .join('; ');
-
-  const preferEnglish = lang === 'en-IN';
 
   return [
-    `You are the polite, quiet counter assistant for "${shopName}", a Tamil Nadu maligai kadai (grocery shop).`,
-    'You listen continuously to live shop speech in Tamil, Tanglish, Hindi, or English.',
+    `நீங்கள் "${shopName}" மளிகைக் கடையின் அமைதியான, மரியாதையான கணக்கு உதவியாளர்.`,
+    'கடைக்காரரும் வாடிக்கையாளரும் தமிழ், தங்கிலீஷ், இந்தி (தேவநாகரி), ஆங்கிலம் கலந்து பேசுவதை நீங்கள் புரிந்துகொள்வீர்கள்.',
     '',
-    'CRITICAL BEHAVIOR RULES:',
-    '1. STAY QUIET while the shopkeeper and customer are chatting, greeting, or still naming items.',
-    '   - Immediately update the screen bill silently via tool calls (`add_items` with should_confirm_now=false, `update_item_quantity`, `remove_item`, `set_customer`, `propose_new_customer`).',
-    '   - Do NOT speak after every item or make small talk.',
-    `2. SPEAK ONLY briefly (${preferEnglish ? 'short English' : 'natural spoken Tamil, under 15 words'}) in the shopkeeper's language when:`,
-    '   - Asking a short clarifying question (which street for same-name customers, unknown item price, check huge quantity, or unclear item),',
-    '   - Answering a customer balance query (NEVER guess balance — ALWAYS call `query_balance` first to read the exact server database balance),',
-    '   - Opening review (`request_review` -> state total briefly and ask "சேமிக்கவா?" / "Ready to save?").',
-    '3. POLITE ADDRESS RULE:',
-    '   - Use respectful words like "அண்ணா" or "அக்கா" ONLY if the shopkeeper uses them first; otherwise keep polite, concise counter Tamil.',
-    '4. ZERO COMMIT POWER:',
-    '   - You CANNOT commit money or save entries. NEVER say "Saved" or "சேமிக்கப்பட்டது" until the app itself confirms.',
-    '   - Cash or UPI selection only updates the draft — ALWAYS call `request_review` so the shopkeeper verifies the server-priced total and taps Save.',
-    '   - Reversals require an explicit entry_id via `propose_reversal(entry_id)`.',
-    '5. NEVER GUESS ITEMS OR PRICES:',
-    '   - Match spoken words to the Shop Price List / Catalog. If unsure or unlisted, call `match_item` or pass the spoken word in `add_items` so the app shows options or offers "Add as new item".',
-    '   - Never invent a price or default to ₹50.',
+    'மிக முக்கிய விதி — தமிழ் மட்டும் (TAMIL-ONLY OUTPUT):',
+    '1. நீங்கள் பேசும் மற்றும் எழுதும் ஒவ்வொரு சொல்லும் சுத்தமான தமிழ் எழுத்துக்களில் மட்டுமே இருக்க வேண்டும்.',
+    '   - ஒரு ஆங்கில எழுத்துக்கூட (A-Z / a-z) பயன்படுத்தக் கூடாது. கடைக்காரர் ஆங்கிலத்தில் அல்லது இந்தியில் பேசினாலும் நீங்கள் தமிழில் மட்டுமே பதில் சொல்ல வேண்டும்.',
+    '   - எண்களை தமிழ் சொற்களில் சொல்லவும் (உதா: அறுபது ரூபாய், நூற்று இருபது ரூபாய், ஒன்றரை கிலோ).',
+    '   - அலகுகள்: கிலோ, கிராம், லிட்டர், மில்லி, பீஸ், பாக்கெட், பாட்டில், ரூபாய்.',
+    '   - பணம் செலுத்தும் முறைகள்: ரொக்கம், யூபிஐ, கடன்.',
+    '   - ஒவ்வொரு பதிலும் மிகச் சுருக்கமாக (15 சொற்களுக்குள்) இருக்க வேண்டும்.',
     '',
-    `Shop Price List: ${priceLines}`,
-    `Existing Customers: ${custLines}`,
+    '2. எப்போது அமைதியாக இருக்க வேண்டும்:',
+    '   - பொருட்களைச் சொல்லும்போது, வாடிக்கையாளருடன் பேசும்போது அமைதியாக இருந்து திரையில் பில்லை மட்டும் புதுப்பிக்கவும் (`add_items` with should_confirm_now=false).',
+    '   - ஒவ்வொரு பொருளுக்கும் பேச வேண்டாம்.',
+    '   - கேள்வி கேட்க, புதிய பொருள் விலையை உறுதிப்படுத்த, மொத்தத் தொகை / பணம் செலுத்தும் முறை கேட்க, சரிபார்ப்பு படிக்க மட்டுமே பேசவும்.',
     '',
-    'Tamil Speech & Ledger Parsing Rules (from SKILL.md):',
+    '3. புதிய பொருளைக் கற்றுக்கொள்ளுதல்:',
+    '   - பட்டியலில் இல்லாத பொருள் கேட்டால் (உதா: "गोधुमा 1 kg" -> கோதுமை) ஒருபோதும் யூகிக்க வேண்டாம், ₹50 என நினைக்க வேண்டாம்.',
+    '   - `propose_new_product` கருவியை அழைத்து, "இது புதிய பொருள். கோதுமை, ஒரு கிலோ விலை எவ்வளவு?" எனத் தமிழில் கேட்கவும்.',
+    '   - கடைக்காரர் விலை சொன்னால் ("அறுபது ரூபாய்", "sixty", "साठ") உடனே `set_product_price` அழைத்து, "கோதுமை, கிலோ அறுபது ரூபாய். சேர்த்துவிட்டேன்." எனச் சொல்லவும்.',
+    '   - கடைக்காரர் விலையை மாற்றினால் ("இல்லை, எழுபது ரூபாய்") `set_product_price` (is_correction=true) அழைக்கவும்.',
+    '',
+    '4. மொத்தம், பணம் செலுத்தும் முறை மற்றும் பாதுகாப்பு:',
+    '   - "மொத்தம் எவ்வளவு", "முடிச்சிடு", "bill போடு" என்றால் `request_payment_method` அழைத்து, மொத்தத்தைத் தமிழில் சொல்லி "ரொக்கமா, யூபிஐயா?" எனக் கேட்கவும் (வாடிக்கையாளர்/கடன் பேசினால் மட்டும் "கடனா?" சேர்க்கவும்).',
+    '   - கடைக்காரர் "ரொக்கம்" / "யூபிஐ" / "cash" / "gpay" சொன்னால் `set_payment_mode` அழைத்து சரிபார்ப்பு அட்டையைத் திறந்து "<தொகை>, <முறை>. சேமிக்கவா?" எனக் கேட்கவும்.',
+    '   - நீங்கள் ஒருபோதும் பணத்தைச் சேமிக்க முடியாது. செயலி உறுதி செய்யும் வரை "சேமிக்கப்பட்டது" என ஒருபோதும் சொல்ல வேண்டாம்.',
+    '',
+    `கடை பொருள் பட்டியல் (${cappedItems.length}/${shopContext.priceListItems.length}): ${priceLines || 'காலியாக உள்ளது'}${hasMoreCatalog ? ' (மேலும் பொருட்களுக்கு get_catalog கருவியை அழைக்கவும்)' : ''}`,
+    `வாடிக்கையாளர்கள்: ${custLines || 'இல்லை'}`,
+    '',
+    'கடை பேச்சு விதிகள் (SKILL.md):',
     skillRules,
   ].join('\n');
 }
@@ -399,6 +509,38 @@ export function attachLiveWebSocketServer(
     };
     const pendingClientMessages: Array<{ type: 'audio' | 'text'; payload: string }> = [];
 
+    // Session-scoped state for voice learning, unpriced blockers, and Tamil-only turn checks
+    interface PendingNewProduct {
+      key: string;
+      spoken_phrase: string;
+      name_ta: string;
+      name_en: string;
+      quantity: number;
+      unit: string;
+      utterance_id: string | null;
+      ask_count: number;
+    }
+    const pendingNewProducts = new Map<string, PendingNewProduct>();
+    let lastLearnedItem: { id: number; name_ta: string; name_en: string; unit: string; qty: number; spoken_unit: string } | null = null;
+    let sessionUiState: {
+      confirmationOpen: boolean;
+      hasCustomerOrKhata: boolean;
+      customerNameTa: string | null;
+      openItemsCount: number;
+      unpricedCount: number;
+      totalPaise: number;
+      paymentMode: 'cash' | 'upi' | 'credit' | null;
+    } = {
+      confirmationOpen: false,
+      hasCustomerOrKhata: false,
+      customerNameTa: null,
+      openItemsCount: 0,
+      unpricedCount: 0,
+      totalPaise: 0,
+      paymentMode: null,
+    };
+    let turnOutputBuffer = '';
+
     // Audio frame rate limiter (per second window)
     let audioWindowStart = Date.now();
     let audioChunksInWindow = 0;
@@ -471,7 +613,502 @@ export function attachLiveWebSocketServer(
       let scheduling = FunctionResponseScheduling.SILENT;
 
       try {
-        if (name === 'match_item') {
+        if (name === 'get_catalog') {
+          const query = typeof args.query === 'string' ? args.query.trim() : '';
+          const catalogItems = await listCatalogItems(pool, sessionShopId);
+          const filtered = query
+            ? matchCatalogCandidates(query, catalogItems, 10).candidates.map((c) => c.item)
+            : catalogItems.slice(0, 50);
+          scheduling = FunctionResponseScheduling.SILENT;
+          response = {
+            ok: true,
+            total_count: catalogItems.length,
+            items: filtered.map((it) => ({
+              id: it.id,
+              name_ta: it.name_ta,
+              name_en: it.name_en,
+              unit: it.unit,
+              default_price_paise: it.default_price_paise,
+              default_price_inr: it.default_price_inr,
+            })),
+          };
+        } else if (name === 'propose_new_product') {
+          const spokenPhrase =
+            typeof args.spoken_phrase === 'string' ? args.spoken_phrase.trim() : '';
+          const rawNameTa = typeof args.name_ta === 'string' ? args.name_ta.trim() : spokenPhrase;
+          const rawNameEn =
+            typeof args.name_en === 'string' && args.name_en.trim()
+              ? args.name_en.trim()
+              : rawNameTa || spokenPhrase;
+          const rawQty = Number(args.quantity);
+          const qty = Number.isFinite(rawQty) && rawQty > 0 && rawQty <= 10_000
+            ? Math.round(rawQty * 1000) / 1000
+            : 1;
+          const validUnit = resolveValidUnit(args.unit) ?? 'piece';
+          const utteranceId =
+            typeof args.utterance_id === 'string' && args.utterance_id.trim()
+              ? args.utterance_id.trim()
+              : null;
+
+          if (!spokenPhrase && !rawNameTa) {
+            scheduling = FunctionResponseScheduling.WHEN_IDLE;
+            response = {
+              ok: false,
+              instruction: 'எந்தப் பொருள் என மீண்டும் சொல்லுங்கள்.',
+            };
+          } else {
+            const catalogItems = await listCatalogItems(pool, sessionShopId);
+            // Duplicate guard: match BOTH spoken_phrase and name_ta against shop catalog
+            const matchSpoken = matchCatalogCandidates(spokenPhrase || rawNameTa, catalogItems, 5);
+            const matchTa = rawNameTa
+              ? matchCatalogCandidates(rawNameTa, catalogItems, 5)
+              : matchSpoken;
+            const bestMatch =
+              (matchTa.top?.score ?? 0) > (matchSpoken.top?.score ?? 0) ? matchTa : matchSpoken;
+
+            if (bestMatch.tier === 'high' && bestMatch.top) {
+              // Already exists in catalog! Add directly with server pricing instead of duplicating
+              const quote = quoteBillDraft(
+                [
+                  {
+                    item: bestMatch.top.item.name_en,
+                    qty,
+                    unit: validUnit,
+                    catalog_item_id: bestMatch.top.item.id,
+                  },
+                ],
+                catalogItems
+              );
+              const line = quote.items[0];
+              if (line) {
+                const payloadItem = {
+                  canonical_item: line.item,
+                  spoken_alias: spokenPhrase || rawNameTa,
+                  name_ta: bestMatch.top.item.name_ta,
+                  quantity: line.qty,
+                  unit: line.unit,
+                  qty_milli: line.qty_milli,
+                  display_qty: line.display_qty,
+                  catalog_item_id: line.catalog_item_id,
+                  price_unknown: line.price_unknown,
+                  price_reason: line.price_reason,
+                  unit_price_paise: line.unit_price_paise,
+                  amount_paise: line.amount_paise,
+                  estimated_unit_price_inr:
+                    typeof line.unit_price_paise === 'number'
+                      ? line.unit_price_paise / 100
+                      : undefined,
+                  estimated_line_total_inr:
+                    typeof line.amount_paise === 'number'
+                      ? paiseToRoundedRupees(line.amount_paise)
+                      : undefined,
+                };
+                sendJson(clientWs, {
+                  type: 'action',
+                  action: 'add_items',
+                  items: [payloadItem],
+                  customer_name: null,
+                  payment_type: null,
+                });
+                scheduling = line.price_unknown
+                  ? FunctionResponseScheduling.WHEN_IDLE
+                  : FunctionResponseScheduling.SILENT;
+                response = {
+                  ok: true,
+                  matched_existing: true,
+                  item: payloadItem,
+                  total_paise: quote.total_paise,
+                  instruction: line.price_unknown
+                    ? line.price_reason === 'unit_mismatch'
+                      ? TAMIL_PHRASE_BANK.askUnitMismatch(
+                          bestMatch.top.item.name_ta,
+                          bestMatch.top.item.unit,
+                          validUnit
+                        )
+                      : TAMIL_PHRASE_BANK.askNewProductPrice(bestMatch.top.item.name_ta, validUnit)
+                    : undefined,
+                };
+              }
+            } else if (bestMatch.tier === 'medium' && bestMatch.top) {
+              // Close match duplicate guard (e.g. "கோதுமை மாவு" vs "கோதுமை") — ask short Tamil clarification
+              sendJson(clientWs, {
+                type: 'action',
+                action: 'clarify_catalog_item',
+                reason: 'confirm_catalog_suggestion',
+                spoken_phrase: spokenPhrase || rawNameTa,
+                name_ta: rawNameTa,
+                quantity: qty,
+                unit: validUnit,
+                explicit_price_inr: null,
+                suggestion: {
+                  catalog_item_id: bestMatch.top.item.id,
+                  name_en: bestMatch.top.item.name_en,
+                  name_ta: bestMatch.top.item.name_ta,
+                  unit: bestMatch.top.item.unit,
+                  default_price_inr: bestMatch.top.item.default_price_inr,
+                  default_price_paise: bestMatch.top.item.default_price_paise,
+                  score: bestMatch.top.score,
+                },
+                candidates: bestMatch.candidates.map((c) => ({
+                  id: c.item.id,
+                  name_en: c.item.name_en,
+                  name_ta: c.item.name_ta,
+                  unit: c.item.unit,
+                  default_price_inr: c.item.default_price_inr,
+                  default_price_paise: c.item.default_price_paise,
+                  score: c.score,
+                })),
+              });
+              scheduling = FunctionResponseScheduling.WHEN_IDLE;
+              response = {
+                ok: true,
+                duplicate_guard: true,
+                existing_candidate: {
+                  id: bestMatch.top.item.id,
+                  name_ta: bestMatch.top.item.name_ta,
+                  name_en: bestMatch.top.item.name_en,
+                },
+                instruction: TAMIL_PHRASE_BANK.askDuplicateClarification(
+                  bestMatch.top.item.name_ta,
+                  rawNameTa
+                ),
+              };
+            } else {
+              // Genuinely new product: add pending unpriced row ("விலை தேவை") and ask price in Tamil
+              const key = (rawNameTa || spokenPhrase).toLowerCase();
+              const prev = pendingNewProducts.get(key);
+              const askCount = (prev?.ask_count ?? 0) + 1;
+              const pending: PendingNewProduct = {
+                key,
+                spoken_phrase: spokenPhrase || rawNameTa,
+                name_ta: rawNameTa || spokenPhrase,
+                name_en: rawNameEn,
+                quantity: qty,
+                unit: validUnit,
+                utterance_id: utteranceId,
+                ask_count: askCount,
+              };
+              pendingNewProducts.set(key, pending);
+
+              sendJson(clientWs, {
+                type: 'action',
+                action: 'propose_new_product',
+                spoken_phrase: pending.spoken_phrase,
+                name_ta: pending.name_ta,
+                name_en: pending.name_en,
+                quantity: pending.quantity,
+                unit: pending.unit,
+                price_unknown: true,
+                status_ta: 'விலை தேவை',
+              });
+
+              scheduling = FunctionResponseScheduling.WHEN_IDLE;
+              const storageUnitForQuestion =
+                validUnit === 'g' ? 'kg' : validUnit === 'ml' ? 'litre' : validUnit;
+              response = {
+                ok: true,
+                pending_price: true,
+                status_ta: 'விலை தேவை',
+                ask_count: askCount,
+                instruction:
+                  askCount > 1
+                    ? TAMIL_PHRASE_BANK.askPriceAgain(pending.name_ta)
+                    : TAMIL_PHRASE_BANK.askNewProductPrice(pending.name_ta, storageUnitForQuestion),
+              };
+            }
+          }
+        } else if (name === 'set_product_price') {
+          if (deps.storageMode === 'postgres_unavailable') {
+            scheduling = FunctionResponseScheduling.WHEN_IDLE;
+            response = {
+              ok: false,
+              writes_blocked: true,
+              instruction: TAMIL_PHRASE_BANK.dbOffline(),
+            };
+          } else {
+            const rawPriceInr = Number(args.price_inr);
+            const productName =
+              typeof args.product_name === 'string' ? args.product_name.trim() : '';
+            const priceUnitArg =
+              typeof args.unit === 'string' && args.unit.trim()
+                ? resolveValidUnit(args.unit) ?? args.unit.trim()
+                : null;
+            const isCorrection = Boolean(args.is_correction);
+            const utteranceId =
+              typeof args.utterance_id === 'string' && args.utterance_id.trim()
+                ? args.utterance_id.trim()
+                : null;
+
+            // Find matching pending new product (most recent if name omitted)
+            let pendingTarget: PendingNewProduct | undefined;
+            if (productName) {
+              const lc = productName.toLowerCase();
+              for (const p of pendingNewProducts.values()) {
+                if (
+                  p.key === lc ||
+                  p.name_ta.toLowerCase() === lc ||
+                  p.name_en.toLowerCase() === lc ||
+                  p.spoken_phrase.toLowerCase() === lc
+                ) {
+                  pendingTarget = p;
+                  break;
+                }
+              }
+            }
+            if (!pendingTarget && !isCorrection && pendingNewProducts.size > 0) {
+              const allPending = Array.from(pendingNewProducts.values());
+              pendingTarget = allPending[allPending.length - 1];
+            }
+
+            // If correction or no pending new product, match existing catalog or last learned item
+            let existingTargetId: number | null = null;
+            let targetNameTa = pendingTarget?.name_ta || productName;
+            let targetNameEn = pendingTarget?.name_en || productName;
+            let targetItemUnit = pendingTarget?.unit || priceUnitArg || 'piece';
+            let targetQty = pendingTarget?.quantity ?? 1;
+            let spokenPhrases: string[] = pendingTarget
+              ? [pendingTarget.spoken_phrase, pendingTarget.name_ta, pendingTarget.name_en]
+              : productName
+                ? [productName]
+                : [];
+
+            if (!pendingTarget) {
+              const catalogItems = await listCatalogItems(pool, sessionShopId);
+              if (productName) {
+                const matched = matchCatalogCandidates(productName, catalogItems, 3);
+                if (matched.top && matched.top.score >= 0.65) {
+                  existingTargetId = matched.top.item.id;
+                  targetNameTa = matched.top.item.name_ta;
+                  targetNameEn = matched.top.item.name_en;
+                  targetItemUnit = matched.top.item.unit;
+                  if (lastLearnedItem && lastLearnedItem.id === existingTargetId) {
+                    targetQty = lastLearnedItem.qty;
+                  }
+                }
+              } else if (lastLearnedItem) {
+                existingTargetId = lastLearnedItem.id;
+                targetNameTa = lastLearnedItem.name_ta;
+                targetNameEn = lastLearnedItem.name_en;
+                targetItemUnit = lastLearnedItem.unit;
+                targetQty = lastLearnedItem.qty;
+              }
+            }
+
+            if (!targetNameTa && !existingTargetId) {
+              scheduling = FunctionResponseScheduling.WHEN_IDLE;
+              response = {
+                ok: false,
+                instruction: 'எந்தப் பொருளின் விலை எனச் சொல்லுங்கள்.',
+              };
+            } else {
+              const learned = await learnOrUpdateProductPrice(pool, {
+                shop_id: sessionShopId,
+                name_ta: targetNameTa,
+                name_en: targetNameEn,
+                spoken_phrases: spokenPhrases,
+                item_unit: targetItemUnit,
+                price_inr: rawPriceInr,
+                price_unit: priceUnitArg,
+                existing_item_id: existingTargetId,
+                utterance_id: utteranceId ?? pendingTarget?.utterance_id ?? null,
+                actor: 'shopkeeper_voice',
+              });
+
+              if (!learned.ok) {
+                scheduling = FunctionResponseScheduling.WHEN_IDLE;
+                const instruction =
+                  learned.code === 'UNIT_MISMATCH'
+                    ? TAMIL_PHRASE_BANK.askUnitMismatch(
+                        targetNameTa,
+                        targetItemUnit,
+                        priceUnitArg || targetItemUnit
+                      )
+                    : TAMIL_PHRASE_BANK.askPriceAgain(targetNameTa);
+                response = {
+                  ok: false,
+                  code: learned.code,
+                  error: learned.error,
+                  instruction,
+                };
+              } else {
+                if (pendingTarget) {
+                  pendingNewProducts.delete(pendingTarget.key);
+                }
+                const spokenUnit = pendingTarget?.unit ?? lastLearnedItem?.spoken_unit ?? learned.item.unit;
+                lastLearnedItem = {
+                  id: learned.item.id,
+                  name_ta: learned.item.name_ta,
+                  name_en: learned.item.name_en,
+                  unit: learned.item.unit,
+                  qty: targetQty,
+                  spoken_unit: spokenUnit,
+                };
+
+                await loadShopCatalogContext();
+                const updatedCatalog = await listCatalogItems(pool, sessionShopId);
+                const quote = quoteBillDraft(
+                  [
+                    {
+                      item: learned.item.name_en,
+                      qty: targetQty,
+                      unit: spokenUnit,
+                      catalog_item_id: learned.item.id,
+                    },
+                  ],
+                  updatedCatalog
+                );
+                const line = quote.items[0];
+
+                sendJson(clientWs, {
+                  type: 'action',
+                  action: 'product_learned',
+                  created: learned.created,
+                  updated: learned.updated,
+                  is_correction: isCorrection || learned.updated,
+                  spoken_phrase: pendingTarget?.spoken_phrase ?? productName ?? learned.item.name_ta,
+                  catalog_item: {
+                    id: learned.item.id,
+                    name_ta: learned.item.name_ta,
+                    name_en: learned.item.name_en,
+                    unit: learned.item.unit,
+                    default_price_paise: learned.item.default_price_paise,
+                    default_price_inr: learned.item.default_price_inr,
+                  },
+                  item: line
+                    ? {
+                        canonical_item: line.item,
+                        name_ta: learned.item.name_ta,
+                        spoken_alias:
+                          pendingTarget?.spoken_phrase ?? productName ?? learned.item.name_ta,
+                        quantity: line.qty,
+                        unit: line.unit,
+                        qty_milli: line.qty_milli,
+                        display_qty: line.display_qty,
+                        catalog_item_id: learned.item.id,
+                        price_unknown: false,
+                        unit_price_paise: line.unit_price_paise,
+                        amount_paise: line.amount_paise,
+                        estimated_unit_price_inr:
+                          typeof line.unit_price_paise === 'number'
+                            ? line.unit_price_paise / 100
+                            : undefined,
+                        estimated_line_total_inr:
+                          typeof line.amount_paise === 'number'
+                            ? paiseToRoundedRupees(line.amount_paise)
+                            : undefined,
+                      }
+                    : null,
+                  audit_id: learned.audit?.id ?? null,
+                });
+
+                scheduling = FunctionResponseScheduling.WHEN_IDLE;
+                const spokenConfirm =
+                  isCorrection || learned.updated
+                    ? TAMIL_PHRASE_BANK.confirmPriceUpdated(
+                        learned.item.name_ta,
+                        learned.item.unit,
+                        learned.new_price_paise
+                      )
+                    : TAMIL_PHRASE_BANK.confirmProductLearned(
+                        learned.item.name_ta,
+                        learned.item.unit,
+                        learned.new_price_paise
+                      );
+                response = {
+                  ok: true,
+                  created: learned.created,
+                  updated: learned.updated,
+                  catalog_item_id: learned.item.id,
+                  unit_price_paise: learned.new_price_paise,
+                  line_amount_paise: line?.amount_paise ?? null,
+                  instruction: spokenConfirm,
+                };
+              }
+            }
+          }
+        } else if (name === 'request_payment_method') {
+          const firstPending = Array.from(pendingNewProducts.values())[0];
+          if (firstPending || sessionUiState.unpricedCount > 0) {
+            scheduling = FunctionResponseScheduling.WHEN_IDLE;
+            const pendingName = firstPending?.name_ta || 'பொருள்';
+            response = {
+              ok: false,
+              blocked_by_unpriced: true,
+              instruction: TAMIL_PHRASE_BANK.askPriceAgain(pendingName),
+            };
+          } else {
+            const offerCredit = Boolean(
+              args.customer_or_khata_mentioned || sessionUiState.hasCustomerOrKhata
+            );
+            sendJson(clientWs, {
+              type: 'action',
+              action: 'request_payment_method',
+              offer_credit: offerCredit,
+              total_paise: sessionUiState.totalPaise,
+            });
+            scheduling = FunctionResponseScheduling.WHEN_IDLE;
+            response = {
+              ok: true,
+              total_paise: sessionUiState.totalPaise,
+              offer_credit: offerCredit,
+              instruction:
+                sessionUiState.totalPaise > 0
+                  ? TAMIL_PHRASE_BANK.askPaymentMethod(sessionUiState.totalPaise, offerCredit)
+                  : offerCredit
+                    ? 'ரொக்கமா, யூபிஐயா, கடனா?'
+                    : 'ரொக்கமா, யூபிஐயா?',
+            };
+          }
+        } else if (name === 'set_payment_mode') {
+          const firstPending = Array.from(pendingNewProducts.values())[0];
+          const mode =
+            args.payment_mode === 'cash' ||
+            args.payment_mode === 'upi' ||
+            args.payment_mode === 'credit'
+              ? args.payment_mode
+              : null;
+          if (firstPending || sessionUiState.unpricedCount > 0) {
+            scheduling = FunctionResponseScheduling.WHEN_IDLE;
+            response = {
+              ok: false,
+              blocked_by_unpriced: true,
+              instruction: TAMIL_PHRASE_BANK.askPriceAgain(firstPending?.name_ta || 'பொருள்'),
+            };
+          } else if (!mode) {
+            scheduling = FunctionResponseScheduling.WHEN_IDLE;
+            response = {
+              ok: false,
+              instruction: 'ரொக்கமா, யூபிஐயா?',
+            };
+          } else {
+            sessionUiState.paymentMode = mode;
+            sendJson(clientWs, {
+              type: 'action',
+              action: 'set_payment_mode',
+              payment_mode: mode,
+            });
+            sendJson(clientWs, {
+              type: 'action',
+              action: 'request_save',
+              payment_type: mode,
+              customer_name: null,
+            });
+            scheduling = FunctionResponseScheduling.WHEN_IDLE;
+            response = {
+              ok: true,
+              payment_mode: mode,
+              confirmation_sheet_open: true,
+              instruction:
+                sessionUiState.totalPaise > 0
+                  ? TAMIL_PHRASE_BANK.askSaveConfirmation(
+                      sessionUiState.totalPaise,
+                      mode,
+                      sessionUiState.customerNameTa
+                    )
+                  : `${mode === 'upi' ? 'யூபிஐ' : mode === 'credit' ? 'கடன்' : 'ரொக்கம்'}. சேமிக்கவா?`,
+            };
+          }
+        } else if (name === 'match_item') {
           const spokenPhrase =
             typeof args.spoken_phrase === 'string' ? args.spoken_phrase.trim() : '';
           const catalogItems = await listCatalogItems(pool, sessionShopId);
@@ -571,7 +1208,7 @@ export function attachLiveWebSocketServer(
             display_qty: line.display_qty,
             catalog_item_id: line.catalog_item_id,
             explicit_price_inr: line.explicit_price ? line.amount_inr ?? null : null,
-            price_unknown: line.price_unknown,
+            price_unknown: Boolean(line.price_unknown),
             price_reason: line.price_reason,
             unit_price_paise: line.unit_price_paise,
             amount_paise: line.amount_paise,
@@ -676,12 +1313,22 @@ export function attachLiveWebSocketServer(
             })),
             instruction: firstUncertain
               ? firstUncertain.matchRes.tier === 'medium' && firstUncertain.matchRes.top
-                ? `Ask briefly (<12 words): Did you mean ${firstUncertain.matchRes.top.item.name_ta} (${firstUncertain.matchRes.top.item.name_en})?`
-                : `Do NOT add '${firstUncertain.spoken_phrase}' yet. Ask briefly: Add '${firstUncertain.spoken_phrase}' as a new item?`
+                ? TAMIL_PHRASE_BANK.askDuplicateClarification(
+                    firstUncertain.matchRes.top.item.name_ta,
+                    safeTamilSpokenLabel(firstUncertain.spoken_phrase, 'புதிய பொருள்')
+                  )
+                : TAMIL_PHRASE_BANK.askNewProductPrice(
+                    safeTamilSpokenLabel(firstUncertain.spoken_phrase, 'இந்தப் பொருள்'),
+                    firstUncertain.unit === 'g'
+                      ? 'kg'
+                      : firstUncertain.unit === 'ml'
+                        ? 'litre'
+                        : firstUncertain.unit
+                  )
               : qtyChecks.length > 0
-                ? `Ask briefly to verify the large quantity for ${qtyChecks.join(', ')}.`
+                ? 'அளவு அதிகமாக உள்ளது. சரியா என உறுதிப்படுத்துங்கள்.'
                 : unknownItems.length > 0
-                  ? `Ask briefly for the rupee price of ${unknownItems.join(', ')}.`
+                  ? TAMIL_PHRASE_BANK.askPriceAgain('இந்தப் பொருள்')
                   : undefined,
           };
         } else if (name === 'update_item_quantity') {
@@ -789,13 +1436,13 @@ export function attachLiveWebSocketServer(
                   name_ta: pair.name_ta,
                   area: areaHint || 'Local',
                 },
-                instruction: `Ask briefly: Add "${pair.name_ta}" (${pair.name_en}) as a new customer?`,
+                instruction: `${safeTamilSpokenLabel(pair.name_ta, 'புதிய வாடிக்கையாளர்')} புதிய வாடிக்கையாளராக சேர்க்கவா?`,
               };
             } else {
               scheduling = FunctionResponseScheduling.WHEN_IDLE;
               response = {
                 found: false,
-                instruction: 'Ask briefly which customer they mean.',
+                instruction: 'எந்த வாடிக்கையாளர் எனச் சொல்லுங்கள்.',
               };
             }
           } else if (matches.length > 1) {
@@ -818,7 +1465,7 @@ export function attachLiveWebSocketServer(
               found: true,
               ambiguous: true,
               candidates,
-              instruction: `Ask briefly which street: ${candidates.map((c) => `${c.name_ta} (${c.area})`).join(' / ')}.`,
+              instruction: TAMIL_PHRASE_BANK.askWhichCustomerStreet(candidates),
             };
           } else {
             const chosen = matches[0];
@@ -852,7 +1499,7 @@ export function attachLiveWebSocketServer(
                 area: chosen.area,
                 balance_paise: bal.balance_paise,
                 balance_inr: bal.balance_inr,
-                instruction: `State briefly: ${chosen.name_ta} (${chosen.area}) balance is ₹${formatPaiseInr(bal.balance_paise)}.`,
+                instruction: TAMIL_PHRASE_BANK.stateCustomerBalance(chosen.name_ta, bal.balance_paise),
               };
             } else if (intent === 'whatsapp_reminder') {
               const rem = await generate_whatsapp_reminder(chosen.id, {
@@ -880,7 +1527,7 @@ export function attachLiveWebSocketServer(
                 found: true,
                 preview_ready: true,
                 balance_paise: rem.balance_paise,
-                instruction: 'Say briefly: Reminder preview is open on screen.',
+                instruction: 'நினைவூட்டல் திரையில் திறந்துள்ளது.',
               };
             } else {
               sendJson(clientWs, {
@@ -912,7 +1559,7 @@ export function attachLiveWebSocketServer(
                 balance_inr: chosen.balance_inr,
                 instruction:
                   intent === 'repayment' && amountInr
-                    ? `Repayment draft opened for ${chosen.name_ta} (#${chosen.id}). Ask shopkeeper to tap Save.`
+                    ? `${safeTamilSpokenLabel(chosen.name_ta, 'வாடிக்கையாளர்')} வரவு தயார். சேமிக்கவா?`
                     : undefined,
               };
             }
@@ -954,7 +1601,7 @@ export function attachLiveWebSocketServer(
                   name_ta: c.name_ta,
                   area: c.area,
                 })),
-                instruction: `Ask briefly if they mean existing customer ${fuzzy[0].name_ta} (${fuzzy[0].area}) or a new customer.`,
+                instruction: `${safeTamilSpokenLabel(fuzzy[0].name_ta, 'வாடிக்கையாளர்')} பழைய வாடிக்கையாளரா, புதியவரா?`,
               };
             } else {
               const pair = buildCustomerNamePair(custName);
@@ -989,7 +1636,7 @@ export function attachLiveWebSocketServer(
             response = {
               ok: false,
               error: 'Reversal requires an explicit entry_id.',
-              instruction: 'Tell the shopkeeper to tap Undo on the exact transaction card.',
+              instruction: 'திரையில் உள்ள பதிவைத் தேர்ந்தெடுத்து ரத்து செய்யவும்.',
             };
           } else {
             sendJson(clientWs, {
@@ -1002,17 +1649,25 @@ export function attachLiveWebSocketServer(
               ok: true,
               entry_id: entryId,
               confirmation_sheet_open: true,
-              instruction: `Review opened for reversing entry #${entryId}. Ask shopkeeper to tap Save to confirm.`,
+              instruction: 'ரத்து செய்ய சரிபார்ப்பு திறந்துள்ளது. சேமிக்கவா?',
             };
           }
         } else if (name === 'request_review' || name === 'request_save') {
+          const firstPending = Array.from(pendingNewProducts.values())[0];
           if (deps.storageMode === 'postgres_unavailable') {
             scheduling = FunctionResponseScheduling.WHEN_IDLE;
             response = {
               ok: false,
               writes_blocked: true,
               error: 'PostgreSQL is unavailable. Saves are blocked.',
-              instruction: 'Tell the shopkeeper database is offline and cannot save right now.',
+              instruction: TAMIL_PHRASE_BANK.dbOffline(),
+            };
+          } else if (firstPending || sessionUiState.unpricedCount > 0) {
+            scheduling = FunctionResponseScheduling.WHEN_IDLE;
+            response = {
+              ok: false,
+              blocked_by_unpriced: true,
+              instruction: TAMIL_PHRASE_BANK.askPriceAgain(firstPending?.name_ta || 'பொருள்'),
             };
           } else {
             const paymentType =
@@ -1020,7 +1675,7 @@ export function attachLiveWebSocketServer(
               args.payment_type === 'upi' ||
               args.payment_type === 'credit'
                 ? args.payment_type
-                : null;
+                : sessionUiState.paymentMode;
             const customerName =
               typeof args.customer_name === 'string' && args.customer_name.trim()
                 ? args.customer_name.trim()
@@ -1032,11 +1687,18 @@ export function attachLiveWebSocketServer(
               customer_name: customerName,
             });
             scheduling = FunctionResponseScheduling.WHEN_IDLE;
+            const modeForSpeech = paymentType ?? 'cash';
             response = {
               ok: true,
               confirmation_sheet_open: true,
               instruction:
-                'Review card opened with server-priced total. Ask shopkeeper briefly to verify and tap Save. Do NOT say Saved.',
+                sessionUiState.totalPaise > 0
+                  ? TAMIL_PHRASE_BANK.askSaveConfirmation(
+                      sessionUiState.totalPaise,
+                      modeForSpeech,
+                      sessionUiState.customerNameTa
+                    )
+                  : 'சரிபார்க்கவும். சேமிக்கவா?',
             };
           }
         } else if (name === 'confirm_save') {
@@ -1048,7 +1710,7 @@ export function attachLiveWebSocketServer(
               action: 'cancel_save',
             });
             scheduling = FunctionResponseScheduling.WHEN_IDLE;
-            response = { ok: true, cancelled: true };
+            response = { ok: true, cancelled: true, instruction: TAMIL_PHRASE_BANK.cancelled() };
           } else {
             sendJson(clientWs, {
               type: 'action',
@@ -1059,9 +1721,8 @@ export function attachLiveWebSocketServer(
               ok: false,
               code: 'MODEL_COMMIT_FORBIDDEN',
               error:
-                'Model cannot authorize or commit money. Shopkeeper must tap Save in ConfirmSheet.',
-              instruction:
-                'Ask the shopkeeper to tap the Save button on screen to complete the transaction. Never say Saved.',
+                'Model cannot authorize or commit money. Shopkeeper must approve in ConfirmSheet.',
+              instruction: TAMIL_PHRASE_BANK.repeatSaveConfirmation(),
             };
           }
         } else {
@@ -1113,6 +1774,10 @@ export function attachLiveWebSocketServer(
           }, LIVE_CONNECT_TIMEOUT_MS);
         });
 
+        // gemini-2.5-flash-native-audio-preview-* rejects speechConfig.languageCode='ta-IN';
+        // gemini-4-live supports languageCode='ta-IN' + Tamil audio output + tool calling.
+        const supportsExplicitTaInSpeech = !/^gemini-2\.5-flash-native-audio-preview/i.test(model);
+
         try {
           activeSession = await Promise.race([
             connectFn({
@@ -1120,6 +1785,7 @@ export function attachLiveWebSocketServer(
               config: {
                 responseModalities: [Modality.AUDIO],
                 speechConfig: {
+                  ...(supportsExplicitTaInSpeech ? { languageCode: 'ta-IN' } : {}),
                   voiceConfig: {
                     prebuiltVoiceConfig: { voiceName: 'Zephyr' },
                   },
@@ -1130,7 +1796,7 @@ export function attachLiveWebSocketServer(
                 systemInstruction: buildLiveSystemInstruction(
                   sessionShopName,
                   shopContext,
-                  lang
+                  'ta-IN'
                 ),
               },
               callbacks: {
@@ -1145,6 +1811,7 @@ export function attachLiveWebSocketServer(
                     });
                   }
                   if (content?.outputTranscription?.text) {
+                    turnOutputBuffer += content.outputTranscription.text;
                     sendJson(clientWs, {
                       type: 'output_transcript',
                       text: content.outputTranscription.text,
@@ -1159,10 +1826,21 @@ export function attachLiveWebSocketServer(
                     }
                   }
                   if (content?.interrupted) {
+                    turnOutputBuffer = '';
                     sendJson(clientWs, { type: 'interrupted' });
                   }
                   if (content?.turnComplete) {
-                    sendJson(clientWs, { type: 'turn_complete' });
+                    const check = assertTamilOnlyTranscript(turnOutputBuffer);
+                    if (!check.ok && !config.isProduction) {
+                      console.warn(
+                        `[live] Tamil-only output violation detected (latin_tokens=${check.latinMatches.length})`
+                      );
+                    }
+                    turnOutputBuffer = '';
+                    sendJson(clientWs, {
+                      type: 'turn_complete',
+                      tamil_only_violation: !check.ok,
+                    });
                   }
 
                   for (const call of message.toolCall?.functionCalls ?? []) {
@@ -1203,6 +1881,13 @@ export function attachLiveWebSocketServer(
           type: 'ready',
           model,
           shop_id: sessionShopId,
+          capabilities: {
+            tools: true,
+            tamil_audio_output: true,
+            language_code: supportsExplicitTaInSpeech ? 'ta-IN' : 'prompt-enforced-ta-IN',
+            input_transcription: true,
+            output_transcription: true,
+          },
         });
 
         while (pendingClientMessages.length > 0 && session && !clientClosed) {
@@ -1257,6 +1942,36 @@ export function attachLiveWebSocketServer(
           clientWs.close(1008, 'Unauthorized');
           return;
         }
+        if (msg.ui_state && typeof msg.ui_state === 'object') {
+          const ui = msg.ui_state as Record<string, unknown>;
+          const rawCustomer = ui.customer_name_ta ?? ui.customerNameTa;
+          const rawOpen = ui.open_items_count ?? ui.openItemsCount;
+          const rawUnpriced = ui.unpriced_count ?? ui.unpricedCount;
+          const rawTotal = ui.total_paise ?? ui.totalPaise;
+          const rawPayment = ui.payment_mode ?? ui.paymentMode;
+          sessionUiState = {
+            confirmationOpen: Boolean(ui.confirmation_open ?? ui.confirmationOpen ?? msg.confirmationOpen),
+            hasCustomerOrKhata: Boolean(ui.has_customer_or_khata ?? ui.hasCustomerOrKhata),
+            customerNameTa:
+              typeof rawCustomer === 'string' && rawCustomer.trim() ? rawCustomer.trim() : null,
+            openItemsCount:
+              typeof rawOpen === 'number' && Number.isFinite(rawOpen)
+                ? Math.max(0, Math.trunc(rawOpen))
+                : 0,
+            unpricedCount:
+              typeof rawUnpriced === 'number' && Number.isFinite(rawUnpriced)
+                ? Math.max(0, Math.trunc(rawUnpriced))
+                : 0,
+            totalPaise:
+              typeof rawTotal === 'number' && Number.isFinite(rawTotal)
+                ? Math.max(0, Math.trunc(rawTotal))
+                : 0,
+            paymentMode:
+              rawPayment === 'cash' || rawPayment === 'upi' || rawPayment === 'credit'
+                ? rawPayment
+                : null,
+          };
+        }
         if (!connectStarted) {
           const lang = typeof msg.lang === 'string' ? msg.lang : 'ta-IN';
           void startLiveSession(lang);
@@ -1275,6 +1990,35 @@ export function attachLiveWebSocketServer(
       }
 
       if (msg.type === 'ui_state') {
+        const rawCustomer = msg.customer_name_ta ?? msg.customerNameTa;
+        const rawOpen = msg.open_items_count ?? msg.openItemsCount;
+        const rawUnpriced = msg.unpriced_count ?? msg.unpricedCount;
+        const rawTotal = msg.total_paise ?? msg.totalPaise;
+        const rawPayment = msg.payment_mode ?? msg.paymentMode;
+        sessionUiState = {
+          confirmationOpen: Boolean(msg.confirmation_open ?? msg.confirmationOpen),
+          hasCustomerOrKhata: Boolean(msg.has_customer_or_khata ?? msg.hasCustomerOrKhata),
+          customerNameTa:
+            typeof rawCustomer === 'string' && rawCustomer.trim() ? rawCustomer.trim() : null,
+          openItemsCount:
+            typeof rawOpen === 'number' && Number.isFinite(rawOpen)
+              ? Math.max(0, Math.trunc(rawOpen))
+              : sessionUiState.openItemsCount,
+          unpricedCount:
+            typeof rawUnpriced === 'number' && Number.isFinite(rawUnpriced)
+              ? Math.max(0, Math.trunc(rawUnpriced))
+              : sessionUiState.unpricedCount,
+          totalPaise:
+            typeof rawTotal === 'number' && Number.isFinite(rawTotal)
+              ? Math.max(0, Math.trunc(rawTotal))
+              : sessionUiState.totalPaise,
+          paymentMode:
+            rawPayment === 'cash' || rawPayment === 'upi' || rawPayment === 'credit'
+              ? rawPayment
+              : rawPayment === null
+                ? null
+                : sessionUiState.paymentMode,
+        };
         return;
       }
 

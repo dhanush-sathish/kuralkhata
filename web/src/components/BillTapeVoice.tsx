@@ -292,9 +292,20 @@ export function BillTapeVoice({
       {speechError && (
         <div
           role="alert"
-          className="rounded-xl border border-[#FCA5A5] bg-[#FEE2E2] px-3.5 py-2.5 text-[15px] font-semibold text-[#991B1B]"
+          data-testid="speech-error-alert"
+          className="rounded-xl border border-[#FCA5A5] bg-[#FEE2E2] px-3.5 py-2.5 text-[15px] font-semibold text-[#991B1B] flex flex-wrap items-center justify-between gap-2"
         >
-          {speechError}
+          <span className="min-w-0 flex-1">{speechError}</span>
+          {micSupported && !conversationActive && (
+            <button
+              type="button"
+              data-testid="speech-retry-btn"
+              onClick={onStartConversation}
+              className="min-h-[40px] shrink-0 rounded-lg bg-[#991B1B] hover:bg-[#7F1D1D] px-3 py-1.5 text-[13px] font-extrabold text-white"
+            >
+              மீண்டும் முயற்சி · Retry
+            </button>
+          )}
         </div>
       )}
     </section>

@@ -86,10 +86,12 @@ export function ConfirmSheet({
   const isPendingUnknown = commitStatus === 'pending_unknown';
   const statusPillText =
     commitStatus === 'saving'
-      ? 'Saving...'
+      ? 'சேமிக்கிறேன்'
       : isPendingUnknown
-        ? 'Pending / Unknown'
-        : 'Review';
+        ? 'நிலுவையில்'
+        : commitStatus === 'saved'
+          ? 'சேமிக்கப்பட்டது'
+          : 'சரிபார்க்கவும்';
 
   return (
     <div
@@ -108,7 +110,7 @@ export function ConfirmSheet({
             <p className="text-[13px] font-semibold text-[#574C3F]">
               {isUndo
                 ? 'Confirm Reversal · tap Confirm to reverse exact entry'
-                : 'Server-priced review · verify items, amount & customer, then tap Save'}
+                : 'சேமிக்க "ஆமா" சொல்லவும் அல்லது கீழே அழுத்தவும்'}
             </p>
           </div>
           <span
