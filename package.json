@@ -17,7 +17,7 @@
     "start": "node api/dist/index.js",
     "typecheck": "npm run typecheck -w kuralkhata-api && npm run typecheck -w kuralkhata-web",
     "lint": "npm run typecheck",
-    "test": "npm run test:unit -w kuralkhata-api && npx tsx --test web/tests/useSpeech.test.ts web/tests/useLiveTalk.test.ts web/tests/liveVoiceController.test.ts",
+    "test": "npm run test:unit -w kuralkhata-api && npx tsx --test web/tests/useSpeech.test.ts web/tests/useLiveTalk.test.ts web/tests/liveVoiceController.test.ts web/tests/billDraftState.test.ts web/tests/voiceEngineGuard.test.ts",
     "test:e2e": "npm --prefix e2e test"
   }
 }

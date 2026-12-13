@@ -35,13 +35,15 @@ test.describe('KuralKhata Mobile Experience (390x844)', () => {
     expect(liveBox).not.toBeNull();
     expect(liveBox!.y + liveBox!.height).toBeLessThanOrEqual(844);
 
-    // Manual entry fallback (mic-btn + typed input) is collapsed by default and opens on tap
+    // Typing panel ("டைப் செய்ய / Type instead") is collapsed by default and contains ONLY text input + send button (no second mic)
     const manualToggle = page.getByTestId('manual-entry-toggle');
     await expect(manualToggle).toBeVisible();
     await expect(page.getByTestId('manual-entry-panel')).toBeHidden();
     await manualToggle.click();
-    await expect(page.getByTestId('manual-entry-panel')).toBeVisible();
-    await expect(page.getByTestId('mic-btn')).toBeVisible();
+    const manualPanel = page.getByTestId('manual-entry-panel');
+    await expect(manualPanel).toBeVisible();
+    await expect(page.getByTestId('mic-btn')).toHaveCount(0);
+    await expect(manualPanel.getByRole('button')).toHaveCount(1);
     await expect(page.getByTestId('command-input')).toBeVisible();
 
     // Capture home screenshot at 390x844
@@ -220,17 +222,21 @@ test.describe('KuralKhata Mobile Experience (390x844)', () => {
     const initialEntriesJson = (await initialEntriesRes.json()) as { entries: unknown[] };
     const initialEntriesCount = initialEntriesJson.entries.length;
 
-    // Open fallback Manual entry to reveal mic-btn
-    await page.getByTestId('manual-entry-toggle').click();
-    await expect(page.getByTestId('manual-entry-panel')).toBeVisible();
+    // Verify no duplicate second mic exists anywhere inside Type instead panel
+    await expect(page.getByTestId('mic-btn')).toHaveCount(0);
 
     const mobileBill = page.locator('.lg\\:hidden [data-testid="live-bill-ledger"]');
+    const liveToggle = page.getByTestId('live-talk-toggle');
     const phrases = ['ரெண்டு கிலோ அரிசி', 'rendu kilo rice', 'two kilos of rice'];
+
+    // First tap on primary mic attempts Live -> fails cleanly in headless browser (no mic) -> offers browser fallback on SAME control
+    await liveToggle.click();
+    await expect(page.getByTestId('live-status-pill')).toContainText('இணைப்பு இல்லை');
 
     for (let i = 0; i < phrases.length; i++) {
       const phrase = phrases[i];
 
-      // Ensure each phrase starts with a fresh draft and fresh mic-btn tap
+      // Ensure each phrase starts with a fresh draft and fresh single-mic start/stop cycle
       if (i > 0) {
         const clearBtn = mobileBill.getByRole('button', { name: /Clear|அழி/ });
         if (await clearBtn.isVisible()) {
@@ -238,9 +244,9 @@ test.describe('KuralKhata Mobile Experience (390x844)', () => {
         }
         await expect(mobileBill.getByTestId('live-bill-row')).toHaveCount(0);
 
-        const endBtn = page.getByTestId('end-conversation-btn');
-        if (await endBtn.isVisible()) {
-          await endBtn.click();
+        if ((await liveToggle.getAttribute('aria-checked')) === 'true') {
+          await liveToggle.click();
+          await expect(liveToggle).toHaveAttribute('aria-checked', 'false');
         }
       }
 
@@ -253,12 +259,20 @@ test.describe('KuralKhata Mobile Experience (390x844)', () => {
       page.on('request', onRequest);
 
       try {
-        const micBtn = page.getByTestId('mic-btn');
-        await expect(micBtn).toBeVisible();
-        await micBtn.click();
+        // Activate browser fallback via the SAME single primary control
+        if ((await liveToggle.getAttribute('aria-checked')) !== 'true') {
+          await liveToggle.click();
+          // If it was stopped, first tap attempts Live -> fails -> second tap enters explicit browser fallback
+          if ((await liveToggle.getAttribute('aria-checked')) !== 'true') {
+            await expect(page.getByTestId('live-status-pill')).toContainText('இணைப்பு இல்லை');
+            await liveToggle.click();
+          }
+        }
 
-        // Wait until the actual listening pill appears
-        await expect(page.getByTestId('dark-voice-pill')).toBeVisible();
+        // Wait until the single primary control is actively listening in explicit browser fallback mode
+        await expect(liveToggle).toHaveAttribute('aria-checked', 'true');
+        await expect(page.getByTestId('billing-mic-engine-badge')).toContainText('உலாவி குரல்');
+        await expect(page.getByTestId('live-status-pill')).toContainText('கேட்கிறேன்');
 
         const parseResponsePromise = page.waitForResponse(
           (res) => res.url().includes('/api/parse') && res.request().method() === 'POST',
@@ -295,11 +309,12 @@ test.describe('KuralKhata Mobile Experience (390x844)', () => {
       }
     }
 
-    // End listening session cleanly so the floating pill never obstructs Save/ConfirmSheet
-    const endBtn = page.getByTestId('end-conversation-btn');
-    if (await endBtn.isVisible()) {
-      await endBtn.click();
+    // Stop listening via the SAME single primary control and confirm stopped Tamil label
+    if ((await liveToggle.getAttribute('aria-checked')) === 'true') {
+      await liveToggle.click();
     }
+    await expect(liveToggle).toHaveAttribute('aria-checked', 'false');
+    await expect(page.getByTestId('live-status-pill')).toContainText('நிறுத்தப்பட்டது');
 
     // Select Cash payment mode -> still must NOT commit to ledger before explicit Save
     await mobileBill.getByTestId('payment-mode-cash').click();
@@ -471,5 +486,301 @@ test.describe('KuralKhata Mobile Experience (390x844)', () => {
     await expect(totalSalesCard).toHaveText(updatedSalesText);
     await page.getByTestId('tab-sales').click();
     await expect(page.locator('main')).toContainText(/rice|அரிசி/i);
+  });
+
+  test('Req 1: spoken unknown new product immediately appears as unpriced row, updates in place on product_learned (idempotent replay), and commits once', async ({
+    page,
+    request,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/');
+
+    await expect(page.getByTestId('card-total-sales')).not.toHaveText('—');
+    const mobileBill = page.locator('.lg\\:hidden [data-testid="live-bill-ledger"]');
+
+    // 1. Live proposes unknown product "millet bites" (2 packet) -> immediately visible row with "விலை தேவை / Price needed"
+    await page.evaluate(() => {
+      window.kuralkhataTestLiveAction?.({
+        type: 'action',
+        action: 'propose_new_product',
+        event_id: 'evt-propose-millet-1',
+        line_id: 'live-pending-millet-1',
+        spoken_phrase: 'millet bites',
+        name_ta: 'millet bites',
+        name_en: 'millet bites',
+        quantity: 2,
+        unit: 'packet',
+        price_unknown: true,
+        status_ta: 'விலை தேவை',
+      });
+    });
+
+    await expect(mobileBill).toBeVisible();
+    await expect(mobileBill.getByTestId('live-bill-row')).toHaveCount(1);
+    await expect(mobileBill.getByTestId('live-bill-row').first()).toContainText(/millet bites/i);
+    await expect(mobileBill.getByTestId('row-price-unknown-btn')).toContainText(/விலை தேவை|Price needed/);
+    // Save must be blocked while price is missing
+    await expect(mobileBill.getByTestId('save-live-bill-btn')).toBeDisabled();
+
+    // 2. Teach catalog via real API so server quoting & subsequent bills know "millet bites" @ ₹20/packet
+    const teachRes = await request.post('/api/catalog/alias', {
+      data: {
+        new_item: {
+          name_en: 'millet bites',
+          name_ta: 'millet bites',
+          unit: 'packet',
+          default_price_inr: 20,
+          alias: 'millet bites',
+        },
+      },
+    });
+    expect(teachRes.ok()).toBeTruthy();
+    const teachJson = (await teachRes.json()) as { item: { id: number } };
+    const learnedId = teachJson.item.id;
+
+    // 3. Dispatch product_learned correlated by line_id + event_id, AND replay the exact same event_id!
+    await page.evaluate((catId) => {
+      const payload = {
+        type: 'action' as const,
+        action: 'product_learned' as const,
+        event_id: 'evt-learned-millet-1',
+        line_id: 'live-pending-millet-1',
+        for_bill_line: true,
+        created: true,
+        updated: false,
+        spoken_phrase: 'millet bites',
+        catalog_item: {
+          id: catId,
+          name_ta: 'millet bites',
+          name_en: 'millet bites',
+          unit: 'packet',
+          default_price_paise: 2000,
+          default_price_inr: 20,
+        },
+        item: {
+          line_id: 'live-pending-millet-1',
+          canonical_item: 'millet bites',
+          name_ta: 'millet bites',
+          spoken_alias: 'millet bites',
+          quantity: 2,
+          unit: 'packet',
+          catalog_item_id: catId,
+          price_unknown: false,
+          unit_price_paise: 2000,
+          amount_paise: 4000,
+          estimated_unit_price_inr: 20,
+          estimated_line_total_inr: 40,
+        },
+      };
+      window.kuralkhataTestLiveAction?.(payload);
+      // Duplicate replay with identical event_id must NOT duplicate row or double qty/price
+      window.kuralkhataTestLiveAction?.(payload);
+    }, learnedId);
+
+    await expect(mobileBill.getByTestId('live-bill-row')).toHaveCount(1);
+    await expect(mobileBill.getByTestId('live-bill-row').first()).toContainText('₹40');
+    await expect(mobileBill.getByTestId('save-live-bill-btn')).toBeEnabled();
+
+    // 4. Confirm sale once and verify catalog has exactly 1 millet bites item
+    await mobileBill.getByTestId('payment-mode-cash').click();
+    await mobileBill.getByTestId('save-live-bill-btn').click();
+    await expect(page.getByTestId('confirm-sheet')).toBeVisible();
+    await expect(page.getByTestId('confirm-sheet')).toContainText('₹40');
+    await page.getByTestId('confirm-save-btn').click();
+    await expect(page.getByTestId('saved-toast')).toBeVisible();
+
+    const catalogRes = await request.get('/api/catalog');
+    const catalogJson = (await catalogRes.json()) as { items: Array<{ name_en: string }> };
+    expect(catalogJson.items.filter((i) => i.name_en.toLowerCase() === 'millet bites').length).toBe(1);
+  });
+
+  test('Req 2: 3-turn noodles brand correction keeps 1 row & qty=2, explicit addition adds without replacing, and 2-noodle ambiguity asks short Tamil question', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/');
+
+    await expect(page.getByTestId('card-total-sales')).not.toHaveText('—');
+    await page.getByTestId('manual-entry-toggle').click();
+    const input = page.getByTestId('command-input');
+    const sendBtn = page.getByTestId('send-btn');
+    const mobileBill = page.locator('.lg\\:hidden [data-testid="live-bill-ledger"]');
+
+    // Turn 1: "Noodles rendu packet" -> 1 row, qty 2 packet, ₹30
+    await input.fill('Noodles rendu packet');
+    await sendBtn.click();
+    await expect(mobileBill.getByTestId('live-bill-row')).toHaveCount(1, { timeout: 10000 });
+    await expect(mobileBill.getByTestId('live-bill-row').first()).toContainText(/நூடுல்ஸ்|noodles/i);
+    await expect(mobileBill.getByTestId('live-bill-row').first()).toContainText('2');
+
+    // Turn 2: "Adhu Maggi noodles" -> SAME 1 row, qty 2, Maggi Noodles ₹28
+    await input.fill('Adhu Maggi noodles');
+    await sendBtn.click();
+    await expect(mobileBill.getByTestId('live-bill-row')).toHaveCount(1);
+    await expect(mobileBill.getByTestId('live-bill-row').first()).toContainText(/மேகி|Maggi/i);
+    await expect(mobileBill.getByTestId('live-bill-row').first()).toContainText('₹28');
+
+    // Turn 3: "Maggi illa, Yippee noodles-ku maathu" -> SAME 1 row, qty 2, YiPPee! Noodles ₹30
+    await input.fill('Maggi illa, Yippee noodles-ku maathu');
+    await sendBtn.click();
+    await expect(mobileBill.getByTestId('live-bill-row')).toHaveCount(1);
+    await expect(mobileBill.getByTestId('live-bill-row').first()).toContainText(/யிப்பி|YiPPee/i);
+    await expect(mobileBill.getByTestId('live-bill-row').first()).toContainText('₹30');
+
+    // Turn 4: Explicit addition "Yippee noodles oru packet kooda add pannu" -> adds qty (2 -> 3 = ₹45), does NOT replace
+    await input.fill('Yippee noodles oru packet kooda add pannu');
+    await sendBtn.click();
+    await expect(mobileBill.getByTestId('live-bill-row')).toHaveCount(1);
+    await expect(mobileBill.getByTestId('live-bill-row').first()).toContainText('₹45');
+
+    // Turn 5: Add a second distinct noodle brand (Maggi) so 2 noodle rows exist, then test ambiguous swap!
+    await input.fill('Maggi noodles oru packet');
+    await sendBtn.click();
+    await expect(mobileBill.getByTestId('live-bill-row')).toHaveCount(2);
+
+    await input.fill('Noodles illa, Top Ramen noodles-ku maathu');
+    await sendBtn.click();
+    // Must ask short Tamil disambiguation question and NOT mutate either existing row!
+    await expect(page.getByTestId('clarification-card')).toBeVisible();
+    await expect(page.getByTestId('clarification-card')).toContainText('எந்த வரியை மாற்ற வேண்டும்?');
+    await expect(mobileBill.getByTestId('live-bill-row')).toHaveCount(2);
+    await expect(mobileBill).toContainText(/யிப்பி|YiPPee/i);
+    await expect(mobileBill).toContainText(/மேகி|Maggi/i);
+  });
+
+  test('Req 3: credit customer renders once (no redundant Select Customer dropdown), Change/Cancel preserves selection, and Rameshbabu + unpriced Badminton set has price as only blocker', async ({
+    page,
+    request,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/');
+
+    await expect(page.getByTestId('card-total-sales')).not.toHaveText('—');
+    const mobileBill = page.locator('.lg\\:hidden [data-testid="live-bill-ledger"]');
+
+    // 1. Reproduce illustrated bill: Rameshbabu proposed on Khata + Badminton set marked Price needed
+    await page.evaluate(() => {
+      window.kuralkhataTestLiveAction?.({
+        type: 'action',
+        action: 'propose_new_product',
+        event_id: 'evt-badminton-1',
+        line_id: 'live-pending-badminton-1',
+        spoken_phrase: 'Badminton set',
+        name_ta: 'Badminton set',
+        name_en: 'Badminton set',
+        quantity: 1,
+        unit: 'piece',
+        price_unknown: true,
+        status_ta: 'விலை தேவை',
+      });
+      window.kuralkhataTestLiveAction?.({
+        type: 'action',
+        action: 'add_customer',
+        customer_name: 'Rameshbabu',
+        customer_name_ta: 'ரமேஷ்பாபு',
+        area: 'Local',
+        standalone: false,
+      });
+    });
+
+    await expect(mobileBill).toBeVisible();
+    // Single customer summary card visible with Rameshbabu + Change + Edit; ZERO redundant Select Customer dropdown!
+    await expect(mobileBill.getByTestId('credit-customer-summary-card')).toBeVisible();
+    await expect(mobileBill.getByTestId('credit-customer-summary-card')).toContainText('Rameshbabu');
+    await expect(mobileBill.getByTestId('credit-customer-picker')).toHaveCount(0);
+    await expect(mobileBill.locator('#live-bill-customer')).toHaveCount(0);
+    await expect(mobileBill.getByTestId('change-customer-btn')).toBeVisible();
+    await expect(mobileBill.getByTestId('edit-proposed-customer-btn')).toBeVisible();
+
+    // Missing product price is the ONLY blocker (save disabled, NOT asking for customer)
+    await expect(mobileBill.getByTestId('row-price-unknown-btn')).toContainText(/விலை தேவை|Price needed/);
+    await expect(mobileBill.getByTestId('save-live-bill-btn')).toBeDisabled();
+
+    // Opening Change shows picker; Cancel preserves Rameshbabu without losing selection
+    await mobileBill.getByTestId('change-customer-btn').click();
+    await expect(mobileBill.getByTestId('credit-customer-picker')).toBeVisible();
+    await mobileBill.getByTestId('cancel-customer-change-btn').click();
+    await expect(mobileBill.getByTestId('credit-customer-picker')).toHaveCount(0);
+    await expect(mobileBill.getByTestId('credit-customer-summary-card')).toContainText('Rameshbabu');
+
+    // Switching to Cash hides customer summary; switching back to Khata without customer shows picker
+    await mobileBill.getByTestId('payment-mode-cash').click();
+    await expect(mobileBill.getByTestId('credit-customer-summary-card')).toHaveCount(0);
+    await mobileBill.getByTestId('payment-mode-credit').click();
+    await expect(mobileBill.getByTestId('credit-customer-picker')).toBeVisible();
+
+    // Select an existing customer (Murugan) -> picker disappears and ONE summary card appears
+    const selectEl = mobileBill.locator('#live-bill-customer');
+    const firstCustomerValue = await selectEl.locator('option').nth(1).getAttribute('value');
+    expect(firstCustomerValue).toBeTruthy();
+    await selectEl.selectOption(firstCustomerValue!);
+    await expect(mobileBill.getByTestId('credit-customer-picker')).toHaveCount(0);
+    await expect(mobileBill.getByTestId('credit-customer-summary-card')).toBeVisible();
+
+    // Re-propose Rameshbabu, price Badminton set at ₹350, and confirm sale -> creates Rameshbabu ONCE
+    await page.evaluate(() => {
+      window.kuralkhataTestLiveAction?.({
+        type: 'action',
+        action: 'add_customer',
+        customer_name: 'Rameshbabu',
+        customer_name_ta: 'ரமேஷ்பாபு',
+        area: 'Local',
+        standalone: false,
+      });
+    });
+    await expect(mobileBill.getByTestId('credit-customer-summary-card')).toContainText('Rameshbabu');
+    await expect(mobileBill.getByTestId('credit-customer-picker')).toHaveCount(0);
+
+    // Price Badminton set directly via inline price editor
+    await mobileBill.getByTestId('row-price-unknown-btn').click();
+    await mobileBill.getByTestId('row-price-input').fill('350');
+    await mobileBill.getByTestId('row-price-save').click();
+
+    await expect(mobileBill.getByTestId('save-live-bill-btn')).toBeEnabled();
+    await mobileBill.getByTestId('save-live-bill-btn').click();
+    const confirmSheet = page.getByTestId('confirm-sheet');
+    await expect(confirmSheet).toBeVisible();
+    await expect(confirmSheet).toContainText('Rameshbabu');
+    await expect(confirmSheet).toContainText('₹350');
+    await page.getByTestId('confirm-save-btn').click();
+    await expect(page.getByTestId('saved-toast')).toBeVisible();
+
+    const custRes = await request.get('/api/customers');
+    const custJson = (await custRes.json()) as {
+      customers: Array<{ name: string; balance_inr: number }>;
+    };
+    const rameshMatches = custJson.customers.filter((c) => c.name === 'Rameshbabu');
+    expect(rameshMatches.length).toBe(1);
+    expect(rameshMatches[0].balance_inr).toBe(350);
+  });
+
+  test('Req 4: single billing mic at mobile (390x844) and desktop (1440x900) with Type instead expanded, zero overflow, and bill preserved across mode switches', async ({
+    page,
+  }) => {
+    for (const vp of [
+      { width: 390, height: 844 },
+      { width: 1440, height: 900 },
+    ]) {
+      await page.setViewportSize(vp);
+      await page.goto('/');
+      await expect(page.getByTestId('card-total-sales')).not.toHaveText('—');
+
+      // Primary mic is visible with Tamil ready label
+      await expect(page.getByTestId('live-talk-toggle')).toBeVisible();
+      await expect(page.getByTestId('live-status-pill')).toContainText('தயார்');
+
+      // Expand "டைப் செய்ய / Type instead" -> ZERO second mic anywhere in manual panel
+      await page.getByTestId('manual-entry-toggle').click();
+      const manualPanel = page.getByTestId('manual-entry-panel');
+      await expect(manualPanel).toBeVisible();
+      await expect(page.getByTestId('mic-btn')).toHaveCount(0);
+      await expect(manualPanel.getByRole('button')).toHaveCount(1);
+
+      // No horizontal overflow
+      const hasOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth
+      );
+      expect(hasOverflow).toBe(false);
+    }
   });
 });

@@ -69,6 +69,9 @@ export const DEFAULT_LEXICON: TamilShopLexicon = {
     { canonical: 'tamarind', tamil: 'புளி', defaultUnit: 'kg', defaultPriceInr: 160, synonyms: ['புளி', 'puli', 'tamarind'] },
     { canonical: 'egg', tamil: 'முட்டை', defaultUnit: 'dozen', defaultPriceInr: 84, synonyms: ['முட்டை', 'egg'] },
     { canonical: 'biscuit', tamil: 'பிஸ்கட்', defaultUnit: 'packet', defaultPriceInr: 20, synonyms: ['பிஸ்கட்', 'biscuit'] },
+    { canonical: 'noodles', tamil: 'நூடுல்ஸ்', defaultUnit: 'packet', defaultPriceInr: 15, synonyms: ['நூடுல்ஸ்', 'நூடில்ஸ்', 'noodles', 'noodle', 'नूडल्स'] },
+    { canonical: 'Maggi Noodles', tamil: 'மேகி நூடுல்ஸ்', defaultUnit: 'packet', defaultPriceInr: 14, synonyms: ['மேகி நூடுல்ஸ்', 'மேக்கி நூடுல்ஸ்', 'மேகி', 'மேக்கி', 'maggi noodles', 'maggie noodles', 'maggi', 'maggie', 'मैगी'] },
+    { canonical: 'YiPPee! Noodles', tamil: 'யிப்பி நூடுல்ஸ்', defaultUnit: 'packet', defaultPriceInr: 15, synonyms: ['யிப்பி நூடுல்ஸ்', 'இப்பி நூடுல்ஸ்', 'யிப்பி', 'இப்பி', 'yippee! noodles', 'yippee noodles', 'yuppie noodles', 'yippie noodles', 'yippee', 'yuppie', 'yippie', 'यिप्पी'] },
   ],
   money_words: ['ரூபா', 'ரூவா', 'ரூபாய்', 'rupees', 'rs'],
   intents: {

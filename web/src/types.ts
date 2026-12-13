@@ -314,6 +314,17 @@ export interface PendingClarification {
   resolved_actions: ResolvedAction[];
   candidates?: CustomerCandidate[];
   target_item?: string | null;
+  target_line_id?: string | null;
+  replacement_target_query?: string | null;
+  replacement_explicit_qty?: number | null;
+  replacement_explicit_unit?: string | null;
+  line_candidates?: Array<{
+    line_id: string;
+    item: string;
+    tamil_label: string;
+    qty: number;
+    unit: string;
+  }>;
   unresolved_item?: PendingUnresolvedCatalogItem;
   remaining_unresolved_items?: PendingUnresolvedCatalogItem[];
   catalog_suggestion?: CatalogSuggestionInfo | null;
@@ -376,8 +387,35 @@ export interface StrictVoiceParseResponse {
   notice: string | null;
 }
 
+export interface ParseReplacementPayload {
+  target_line_id: string;
+  item: {
+    line_id?: string | null;
+    canonical_item: string;
+    name_ta?: string;
+    spoken_alias?: string | null;
+    quantity: number;
+    unit: string;
+    qty_milli?: number;
+    display_qty?: string;
+    catalog_item_id?: number | null;
+    price_unknown?: boolean;
+    price_reason?: 'unknown_item' | 'unit_mismatch';
+    unit_price_paise?: number;
+    amount_paise?: number;
+    estimated_unit_price_inr?: number;
+    estimated_line_total_inr?: number;
+  };
+}
+
 export interface ParseResponse {
-  status: 'needs_repeat' | 'needs_clarification' | 'ready' | 'completed_readonly';
+  status:
+    | 'needs_repeat'
+    | 'needs_clarification'
+    | 'ready'
+    | 'completed_readonly'
+    | 'replace_item'
+    | 'cancelled';
   parser_mode: 'gemini' | 'rules';
   notice: string | null;
   transcript?: string | null;
@@ -385,6 +423,7 @@ export interface ParseResponse {
   message_en: string;
   actions: ResolvedAction[];
   cancellations?: VoiceParsedCancellation[];
+  replacement?: ParseReplacementPayload | null;
   pending: PendingClarification | null;
 }
 
@@ -458,10 +497,12 @@ export interface LiveBillRow {
   id: string;
   item: string;
   tamilLabel: string;
+  spokenAlias?: string | null;
   qty: number;
   unit: string;
+  qtyMilli?: number;
   displayQty?: string;
-  catalogItemId?: number;
+  catalogItemId?: number | null;
   unitPrice: number;
   unitPricePaise?: number;
   lineTotal: number;
@@ -473,6 +514,10 @@ export interface LiveBillRow {
   needsQuantityCheck?: boolean;
   quantityConfirmed?: boolean;
   sanityWarning?: string;
+  pendingKey?: string | null;
+  pendingClarification?: boolean;
+  quotePending?: boolean;
+  quoteError?: string | null;
 }
 
 export type ConversationState = 'idle' | 'listening' | 'thinking' | 'speaking';

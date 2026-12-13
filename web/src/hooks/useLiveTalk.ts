@@ -25,20 +25,65 @@ export type LiveTalkActionPayload =
   | {
       type: 'action';
       action: 'add_items';
-      items: VoiceParsedItem[];
+      event_id?: string;
+      items: Array<VoiceParsedItem & { line_id?: string }>;
       customer_name: string | null;
       payment_type: PaymentMode | null;
     }
   | {
       type: 'action';
       action: 'update_item_quantity';
+      event_id?: string;
       canonical_item: string;
       quantity: number;
       unit: string;
     }
   | {
       type: 'action';
+      action: 'replace_bill_item';
+      event_id?: string;
+      target_line_id: string;
+      target_item?: string | null;
+      item: {
+        line_id?: string | null;
+        canonical_item: string;
+        name_ta?: string;
+        spoken_alias?: string | null;
+        quantity: number;
+        unit: string;
+        qty_milli?: number;
+        display_qty?: string;
+        catalog_item_id?: number | null;
+        price_unknown?: boolean;
+        price_reason?: 'unknown_item' | 'unit_mismatch';
+        unit_price_paise?: number;
+        amount_paise?: number;
+        estimated_unit_price_inr?: number;
+        estimated_line_total_inr?: number;
+      };
+    }
+  | {
+      type: 'action';
+      action: 'clarify_line_replacement';
+      event_id?: string;
+      replacement_item: string;
+      explicit_quantity?: number | null;
+      explicit_unit?: string | null;
+      question_ta: string;
+      question_en: string;
+      candidates: Array<{
+        line_id: string;
+        canonical_item: string;
+        name_ta: string;
+        quantity: number;
+        unit: string;
+      }>;
+    }
+  | {
+      type: 'action';
       action: 'clarify_catalog_item';
+      event_id?: string;
+      line_id?: string;
       reason: 'confirm_catalog_suggestion' | 'confirm_new_catalog_item';
       spoken_phrase: string;
       quantity: number;
@@ -58,6 +103,7 @@ export type LiveTalkActionPayload =
   | {
       type: 'action';
       action: 'cancel_items';
+      event_id?: string;
       cancellations: VoiceParsedCancellation[];
     }
   | {
@@ -115,6 +161,8 @@ export type LiveTalkActionPayload =
   | {
       type: 'action';
       action: 'propose_new_product';
+      event_id?: string;
+      line_id?: string;
       spoken_phrase: string;
       name_ta: string;
       name_en: string;
@@ -126,6 +174,9 @@ export type LiveTalkActionPayload =
   | {
       type: 'action';
       action: 'product_learned';
+      event_id?: string;
+      line_id?: string | null;
+      for_bill_line?: boolean;
       created: boolean;
       updated: boolean;
       is_correction?: boolean;
@@ -138,7 +189,7 @@ export type LiveTalkActionPayload =
         default_price_paise: number | null;
         default_price_inr: number | null;
       };
-      item: VoiceParsedItem | null;
+      item: (VoiceParsedItem & { line_id?: string | null; name_ta?: string; estimated_unit_price_inr?: number; estimated_line_total_inr?: number }) | null;
       audit_id?: number | null;
     }
   | {
@@ -164,6 +215,16 @@ export type LiveTalkActionPayload =
       action: 'cancel_save';
     };
 
+export interface LiveOpenBillItem {
+  line_id: string;
+  canonical_item: string;
+  name_ta?: string;
+  quantity: number;
+  unit: string;
+  catalog_item_id?: number | null;
+  price_unknown?: boolean;
+}
+
 export interface LiveUiStatePayload {
   confirmationOpen: boolean;
   hasCustomerOrKhata?: boolean;
@@ -172,6 +233,7 @@ export interface LiveUiStatePayload {
   unpricedCount?: number;
   totalPaise?: number;
   paymentMode?: PaymentMode | null;
+  openBillItems?: LiveOpenBillItem[];
 }
 
 export interface UseLiveTalkOptions {
@@ -841,6 +903,7 @@ export function createLiveTalkController(
           unpricedCount: uiState.unpricedCount ?? 0,
           totalPaise: uiState.totalPaise ?? 0,
           paymentMode: uiState.paymentMode ?? null,
+          openBillItems: uiState.openBillItems ?? [],
         })
       );
     }

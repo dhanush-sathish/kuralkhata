@@ -161,6 +161,15 @@ export const api = {
       audioBase64?: string;
       audioMimeType?: string;
       signal?: AbortSignal;
+      openBillLines?: Array<{
+        line_id: string;
+        item: string;
+        tamil_label?: string;
+        qty: number;
+        unit: string;
+        catalog_item_id?: number | null;
+        price_unknown?: boolean;
+      }>;
     }
   ) =>
     requestJson<ParseResponse>('/api/parse', {
@@ -169,7 +178,16 @@ export const api = {
       body: JSON.stringify({
         text,
         ...(typeof sttConfidence === 'number' ? { stt_confidence: sttConfidence } : {}),
-        ...(pending ? { context: { pending } } : {}),
+        ...(pending || (opts?.openBillLines && opts.openBillLines.length > 0)
+          ? {
+              context: {
+                ...(pending ? { pending } : {}),
+                ...(opts?.openBillLines && opts.openBillLines.length > 0
+                  ? { open_bill_lines: opts.openBillLines }
+                  : {}),
+              },
+            }
+          : {}),
         ...(opts?.audioBase64 && opts?.audioMimeType
           ? { audio_base64: opts.audioBase64, audio_mime_type: opts.audioMimeType }
           : {}),

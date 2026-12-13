@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type http from 'node:http';
 import {
   type FunctionDeclaration,
@@ -25,6 +26,10 @@ import {
   extractSessionTokenFromRequest,
   verifyShopSessionToken,
 } from './auth.js';
+import {
+  resolveReplacementTargetLine,
+  type OpenBillLineRef,
+} from './brandCorrection.js';
 import {
   learnOrUpdateProductPrice,
   listCatalogItems,
@@ -61,6 +66,9 @@ export interface LiveBridgeDeps {
   config: AppConfig;
   connectLiveFn?: ConnectLiveFn;
   storageMode?: StorageMode;
+  quoteDraftFn?: (
+    ...args: Parameters<typeof quoteBillDraft>
+  ) => ReturnType<typeof quoteBillDraft> | Promise<ReturnType<typeof quoteBillDraft>>;
 }
 
 /**
@@ -363,6 +371,42 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     },
   },
   {
+    name: 'replace_bill_item',
+    description:
+      'Replace or specify the brand/SKU on an EXISTING bill line (e.g. "Adhu Maggi noodles", "Maggi illa, Yippee noodles-ku maathu"). Preserves the existing line quantity and unit unless explicitly changed. Do NOT call this for explicit additions like "Yippee noodles oru packet kooda add pannu" — use add_items for additions.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target_item: {
+          type: Type.STRING,
+          description: 'Existing item/brand name being replaced (optional if clear from context, e.g. "Adhu Maggi noodles").',
+          nullable: true,
+        },
+        target_line_id: {
+          type: Type.STRING,
+          description: 'Optional exact bill line ID when disambiguating between two rows.',
+          nullable: true,
+        },
+        new_item: {
+          type: Type.STRING,
+          description: 'Replacement brand or product name (e.g. "Maggi Noodles", "YiPPee! Noodles").',
+        },
+        spoken_alias: { type: Type.STRING, nullable: true },
+        quantity: {
+          type: Type.NUMBER,
+          description: 'Only include if the speaker explicitly changed the quantity.',
+          nullable: true,
+        },
+        unit: {
+          type: Type.STRING,
+          description: 'Only include if the speaker explicitly changed the unit.',
+          nullable: true,
+        },
+      },
+      required: ['new_item'],
+    },
+  },
+  {
     name: 'set_payment_mode',
     description:
       'Set the payment mode ("cash", "upi", or "credit") on the open bill draft and open the review sheet so the shopkeeper can confirm saving. Never commits money.',
@@ -423,6 +467,8 @@ export function buildLiveSystemInstruction(
     '   - விலை சொல்லாமல் புதிய பொருள் கேட்டால் `propose_new_product` கருவியை அழைத்து, "இது புதிய பொருள். கோதுமை, ஒரு கிலோ விலை எவ்வளவு?" எனத் தமிழில் கேட்கவும்.',
     '   - கடைக்காரர் விலை சொன்னால் ("அறுபது ரூபாய்", "40 ruba", "kilo 80", "साठ") உடனே `set_product_price` (அல்லது `add_items` with `unit_price`) அழைத்து, "கோதுமை, கிலோ அறுபது ரூபாய். சேர்த்துவிட்டேன்." எனச் சொல்லவும்.',
     '   - கடைக்காரர் விலையை மாற்றினால் ("இல்லை, எழுபது ரூபாய்") `set_product_price` (is_correction=true) அழைக்கவும்.',
+    '   - ஏற்கனவே பில்லில் உள்ள பொருளின் பிராண்டை மாற்றினால் ("அது மேகி நூடுல்ஸ்", "மேகி இல்ல, யிப்பி நூடுல்ஸ்-க்கு மாத்து") `replace_bill_item` அழைக்கவும்; அளவை மாற்றாமல் அதே வரியைப் புதுப்பிக்கவும்.',
+    '   - கூடுதலாக இன்னொரு பொருள் சேர்க்கச் சொன்னால் ("யிப்பி நூடுல்ஸ் ஒரு பாக்கெட் கூட சேர்") `add_items` அழைக்கவும் (`replace_bill_item` அல்ல).',
     '',
     '4. மொத்தம், பணம் செலுத்தும் முறை மற்றும் பாதுகாப்பு:',
     '   - "மொத்தம் எவ்வளவு", "முடிச்சிடு", "bill போடு" என்றால் `request_payment_method` அழைத்து, மொத்தத்தைத் தமிழில் சொல்லி "ரொக்கமா, யூபிஐயா?" எனக் கேட்கவும் (வாடிக்கையாளர்/கடன் பேசினால் மட்டும் "கடனா?" சேர்க்கவும்).',
@@ -517,9 +563,12 @@ export function attachLiveWebSocketServer(
     };
     const pendingClientMessages: Array<{ type: 'audio' | 'text'; payload: string }> = [];
 
+    const runQuoteBillDraft = deps.quoteDraftFn ?? quoteBillDraft;
+
     // Session-scoped state for voice learning, unpriced blockers, and Tamil-only turn checks
     interface PendingNewProduct {
       key: string;
+      line_id: string;
       spoken_phrase: string;
       name_ta: string;
       name_en: string;
@@ -527,9 +576,21 @@ export function attachLiveWebSocketServer(
       unit: string;
       utterance_id: string | null;
       ask_count: number;
+      tier?: 'low' | 'medium';
+      catalog_item_id?: number | null;
+      quote_pending?: boolean;
+      is_replacement?: boolean;
     }
     const pendingNewProducts = new Map<string, PendingNewProduct>();
-    let lastLearnedItem: { id: number; name_ta: string; name_en: string; unit: string; qty: number; spoken_unit: string } | null = null;
+    let lastLearnedItem: {
+      id: number;
+      line_id?: string | null;
+      name_ta: string;
+      name_en: string;
+      unit: string;
+      qty: number;
+      spoken_unit: string;
+    } | null = null;
     let sessionUiState: {
       confirmationOpen: boolean;
       hasCustomerOrKhata: boolean;
@@ -538,6 +599,7 @@ export function attachLiveWebSocketServer(
       unpricedCount: number;
       totalPaise: number;
       paymentMode: 'cash' | 'upi' | 'credit' | null;
+      openBillItems: OpenBillLineRef[];
     } = {
       confirmationOpen: false,
       hasCustomerOrKhata: false,
@@ -546,8 +608,55 @@ export function attachLiveWebSocketServer(
       unpricedCount: 0,
       totalPaise: 0,
       paymentMode: null,
+      openBillItems: [],
     };
     let turnOutputBuffer = '';
+
+    const parseOpenBillItems = (raw: unknown): OpenBillLineRef[] => {
+      if (!Array.isArray(raw)) return [];
+      const out: OpenBillLineRef[] = [];
+      for (const entry of raw) {
+        if (!entry || typeof entry !== 'object') continue;
+        const r = entry as Record<string, unknown>;
+        const id =
+          typeof r.id === 'string' && r.id.trim()
+            ? r.id.trim()
+            : typeof r.line_id === 'string' && r.line_id.trim()
+              ? r.line_id.trim()
+              : '';
+        const item =
+          typeof r.item === 'string' && r.item.trim()
+            ? r.item.trim()
+            : typeof r.canonical_item === 'string' && r.canonical_item.trim()
+              ? r.canonical_item.trim()
+              : '';
+        const qty = Number(r.qty ?? r.quantity);
+        const unit = typeof r.unit === 'string' && r.unit.trim() ? r.unit.trim() : 'unit';
+        if (!id || !item || !Number.isFinite(qty) || qty <= 0) continue;
+        out.push({
+          id,
+          item,
+          tamil_label:
+            typeof r.tamil_label === 'string' && r.tamil_label.trim()
+              ? r.tamil_label.trim()
+              : typeof r.tamilLabel === 'string' && r.tamilLabel.trim()
+                ? r.tamilLabel.trim()
+                : typeof r.name_ta === 'string' && r.name_ta.trim()
+                  ? r.name_ta.trim()
+                  : undefined,
+          qty,
+          unit,
+          catalog_item_id:
+            typeof r.catalog_item_id === 'number'
+              ? r.catalog_item_id
+              : typeof r.catalogItemId === 'number'
+                ? r.catalogItemId
+                : null,
+          price_unknown: Boolean(r.price_unknown ?? r.priceUnknown),
+        });
+      }
+      return out;
+    };
 
     // Audio frame rate limiter (per second window)
     let audioWindowStart = Date.now();
@@ -786,8 +895,11 @@ export function attachLiveWebSocketServer(
               const key = (rawNameTa || spokenPhrase).toLowerCase();
               const prev = pendingNewProducts.get(key);
               const askCount = (prev?.ask_count ?? 0) + 1;
+              const lineId = prev?.line_id || `live-pending-${crypto.randomUUID()}`;
+              const eventId = `evt-${crypto.randomUUID()}`;
               const pending: PendingNewProduct = {
                 key,
+                line_id: lineId,
                 spoken_phrase: spokenPhrase || rawNameTa,
                 name_ta: rawNameTa || spokenPhrase,
                 name_en: rawNameEn,
@@ -795,12 +907,17 @@ export function attachLiveWebSocketServer(
                 unit: validUnit,
                 utterance_id: utteranceId,
                 ask_count: askCount,
+                tier: 'low',
+                catalog_item_id: prev?.catalog_item_id ?? null,
+                quote_pending: false,
               };
               pendingNewProducts.set(key, pending);
 
               sendJson(clientWs, {
                 type: 'action',
                 action: 'propose_new_product',
+                event_id: eventId,
+                line_id: pending.line_id,
                 spoken_phrase: pending.spoken_phrase,
                 name_ta: pending.name_ta,
                 name_en: pending.name_en,
@@ -815,6 +932,7 @@ export function attachLiveWebSocketServer(
                 validUnit === 'g' ? 'kg' : validUnit === 'ml' ? 'litre' : validUnit;
               response = {
                 ok: true,
+                line_id: pending.line_id,
                 pending_price: true,
                 status_ta: 'விலை தேவை',
                 ask_count: askCount,
@@ -837,19 +955,33 @@ export function attachLiveWebSocketServer(
             const rawPriceInr = Number(args.price_inr);
             const productName =
               typeof args.product_name === 'string' ? args.product_name.trim() : '';
+            const requestedLineId =
+              typeof args.line_id === 'string' && args.line_id.trim()
+                ? args.line_id.trim()
+                : null;
             const priceUnitArg =
               typeof args.unit === 'string' && args.unit.trim()
                 ? resolveValidUnit(args.unit) ?? args.unit.trim()
                 : null;
             const isCorrection = Boolean(args.is_correction);
+            const explicitForBillLine =
+              typeof args.for_bill_line === 'boolean' ? args.for_bill_line : null;
             const utteranceId =
               typeof args.utterance_id === 'string' && args.utterance_id.trim()
                 ? args.utterance_id.trim()
                 : null;
 
-            // Find matching pending new product (most recent if name omitted)
+            // Find matching pending product: by line_id first, then productName, then FIFO (spoken order!)
             let pendingTarget: PendingNewProduct | undefined;
-            if (productName) {
+            if (requestedLineId) {
+              for (const p of pendingNewProducts.values()) {
+                if (p.line_id === requestedLineId) {
+                  pendingTarget = p;
+                  break;
+                }
+              }
+            }
+            if (!pendingTarget && productName) {
               const lc = productName.toLowerCase();
               for (const p of pendingNewProducts.values()) {
                 if (
@@ -864,22 +996,23 @@ export function attachLiveWebSocketServer(
               }
             }
             if (!pendingTarget && !isCorrection && pendingNewProducts.size > 0) {
-              const allPending = Array.from(pendingNewProducts.values());
-              pendingTarget = allPending[allPending.length - 1];
+              pendingTarget = Array.from(pendingNewProducts.values())[0];
             }
 
-            // If correction or no pending new product, match existing catalog or last learned item
-            let existingTargetId: number | null = null;
+            // Determine whether this price update belongs to an open bill line or is a catalog-only edit outside billing
+            let existingTargetId: number | null = pendingTarget?.catalog_item_id ?? null;
             let targetNameTa = pendingTarget?.name_ta || productName;
             let targetNameEn = pendingTarget?.name_en || productName;
             let targetItemUnit = pendingTarget?.unit || priceUnitArg || 'piece';
             let targetQty = pendingTarget?.quantity ?? 1;
+            let correlatedLineId: string | null = pendingTarget?.line_id ?? requestedLineId ?? null;
             let spokenPhrases: string[] = pendingTarget
               ? [pendingTarget.spoken_phrase, pendingTarget.name_ta, pendingTarget.name_en]
               : productName
                 ? [productName]
                 : [];
 
+            let matchedOpenBillLine: OpenBillLineRef | null = null;
             if (!pendingTarget) {
               const catalogItems = await listCatalogItems(pool, sessionShopId);
               if (productName) {
@@ -891,6 +1024,7 @@ export function attachLiveWebSocketServer(
                   targetItemUnit = matched.top.item.unit;
                   if (lastLearnedItem && lastLearnedItem.id === existingTargetId) {
                     targetQty = lastLearnedItem.qty;
+                    correlatedLineId = correlatedLineId ?? lastLearnedItem.line_id ?? null;
                   }
                 }
               } else if (lastLearnedItem) {
@@ -899,8 +1033,44 @@ export function attachLiveWebSocketServer(
                 targetNameEn = lastLearnedItem.name_en;
                 targetItemUnit = lastLearnedItem.unit;
                 targetQty = lastLearnedItem.qty;
+                correlatedLineId = correlatedLineId ?? lastLearnedItem.line_id ?? null;
+              }
+
+              // Check if an open bill row corresponds to this product
+              if (sessionUiState.openBillItems.length > 0) {
+                const lcName = (targetNameEn || productName).toLowerCase();
+                matchedOpenBillLine =
+                  sessionUiState.openBillItems.find(
+                    (l) =>
+                      (correlatedLineId && l.id === correlatedLineId) ||
+                      (existingTargetId !== null && l.catalog_item_id === existingTargetId) ||
+                      l.item.toLowerCase() === lcName ||
+                      (l.tamil_label && l.tamil_label.toLowerCase() === targetNameTa.toLowerCase())
+                  ) ?? null;
+                if (matchedOpenBillLine) {
+                  correlatedLineId = matchedOpenBillLine.id;
+                  targetQty = matchedOpenBillLine.qty;
+                  targetItemUnit = matchedOpenBillLine.unit;
+                }
               }
             }
+
+            // Catalog-only edit outside billing: no pending line, no explicit bill-line request,
+            // no matching open bill row, AND either no open bill items or not correcting a just-learned line.
+            const hasBillContext =
+              Boolean(pendingTarget) ||
+              explicitForBillLine === true ||
+              Boolean(matchedOpenBillLine) ||
+              (sessionUiState.openItemsCount > 0 &&
+                (sessionUiState.openBillItems.length === 0 || Boolean(matchedOpenBillLine))) ||
+              (existingTargetId !== null &&
+                lastLearnedItem !== null &&
+                lastLearnedItem.id === existingTargetId &&
+                explicitForBillLine !== false);
+            const forBillLine =
+              explicitForBillLine === false
+                ? false
+                : hasBillContext;
 
             if (!targetNameTa && !existingTargetId) {
               scheduling = FunctionResponseScheduling.WHEN_IDLE;
@@ -939,98 +1109,213 @@ export function attachLiveWebSocketServer(
                   instruction,
                 };
               } else {
+                // Persist learned catalog_item_id on pendingTarget BEFORE quoting/sending so a
+                // transient quote/network failure keeps the pending line recoverable without duplicates!
                 if (pendingTarget) {
-                  pendingNewProducts.delete(pendingTarget.key);
+                  pendingTarget.catalog_item_id = learned.item.id;
+                  pendingTarget.quote_pending = true;
                 }
-                const spokenUnit = pendingTarget?.unit ?? lastLearnedItem?.spoken_unit ?? learned.item.unit;
-                lastLearnedItem = {
-                  id: learned.item.id,
-                  name_ta: learned.item.name_ta,
-                  name_en: learned.item.name_en,
-                  unit: learned.item.unit,
-                  qty: targetQty,
-                  spoken_unit: spokenUnit,
-                };
+                const spokenUnit =
+                  pendingTarget?.unit ??
+                  matchedOpenBillLine?.unit ??
+                  lastLearnedItem?.spoken_unit ??
+                  learned.item.unit;
 
                 await loadShopCatalogContext();
                 const updatedCatalog = await listCatalogItems(pool, sessionShopId);
-                const quote = quoteBillDraft(
-                  [
-                    {
-                      item: learned.item.name_en,
-                      qty: targetQty,
-                      unit: spokenUnit,
-                      catalog_item_id: learned.item.id,
+                let line: ReturnType<typeof quoteBillDraft>['items'][number] | undefined;
+                let quoteFailedError: string | null = null;
+                if (forBillLine) {
+                  try {
+                    const quote = await runQuoteBillDraft(
+                      [
+                        {
+                          item: learned.item.name_en,
+                          qty: targetQty,
+                          unit: spokenUnit,
+                          catalog_item_id: learned.item.id,
+                        },
+                      ],
+                      updatedCatalog
+                    );
+                    line = quote.items[0];
+                    if (!line) {
+                      throw new Error('Server quote returned empty line for learned product');
+                    }
+                  } catch (quoteErr) {
+                    quoteFailedError =
+                      quoteErr instanceof Error ? quoteErr.message : String(quoteErr);
+                  }
+                }
+
+                if (quoteFailedError) {
+                  // Keep pendingTarget queued with catalog_item_id so retry reuses the saved
+                  // catalog item without duplicating it or silently dropping the bill line.
+                  scheduling = FunctionResponseScheduling.WHEN_IDLE;
+                  response = {
+                    ok: false,
+                    recoverable: true,
+                    catalog_item_id: learned.item.id,
+                    line_id: correlatedLineId,
+                    error: redactSensitiveText(quoteFailedError, [config.geminiApiKey]),
+                    instruction:
+                      'விலை சேமிக்கப்பட்டது, ஆனால் பில் கணக்கிட முடியவில்லை. மீண்டும் முயற்சிக்கவும்.',
+                  };
+                } else {
+                  const eventId = `evt-${crypto.randomUUID()}`;
+                  sendJson(clientWs, {
+                    type: 'action',
+                    action: 'product_learned',
+                    event_id: eventId,
+                    line_id: correlatedLineId,
+                    for_bill_line: forBillLine,
+                    created: learned.created,
+                    updated: learned.updated,
+                    is_correction: isCorrection || learned.updated,
+                    spoken_phrase: pendingTarget?.spoken_phrase ?? productName ?? learned.item.name_ta,
+                    catalog_item: {
+                      id: learned.item.id,
+                      name_ta: learned.item.name_ta,
+                      name_en: learned.item.name_en,
+                      unit: learned.item.unit,
+                      default_price_paise: learned.item.default_price_paise,
+                      default_price_inr: learned.item.default_price_inr,
                     },
-                  ],
-                  updatedCatalog
-                );
-                const line = quote.items[0];
+                    item:
+                      forBillLine && line
+                        ? {
+                            line_id: correlatedLineId,
+                            canonical_item: line.item,
+                            name_ta: learned.item.name_ta,
+                            spoken_alias:
+                              pendingTarget?.spoken_phrase ?? productName ?? learned.item.name_ta,
+                            quantity: line.qty,
+                            unit: line.unit,
+                            qty_milli: line.qty_milli,
+                            display_qty: line.display_qty,
+                            catalog_item_id: learned.item.id,
+                            price_unknown: false,
+                            unit_price_paise: line.unit_price_paise,
+                            amount_paise: line.amount_paise,
+                            estimated_unit_price_inr:
+                              typeof line.unit_price_paise === 'number'
+                                ? line.unit_price_paise / 100
+                                : undefined,
+                            estimated_line_total_inr:
+                              typeof line.amount_paise === 'number'
+                                ? paiseToRoundedRupees(line.amount_paise)
+                                : undefined,
+                          }
+                        : null,
+                    audit_id: learned.audit?.id ?? null,
+                  });
 
-                sendJson(clientWs, {
-                  type: 'action',
-                  action: 'product_learned',
-                  created: learned.created,
-                  updated: learned.updated,
-                  is_correction: isCorrection || learned.updated,
-                  spoken_phrase: pendingTarget?.spoken_phrase ?? productName ?? learned.item.name_ta,
-                  catalog_item: {
-                    id: learned.item.id,
-                    name_ta: learned.item.name_ta,
-                    name_en: learned.item.name_en,
-                    unit: learned.item.unit,
-                    default_price_paise: learned.item.default_price_paise,
-                    default_price_inr: learned.item.default_price_inr,
-                  },
-                  item: line
-                    ? {
-                        canonical_item: line.item,
-                        name_ta: learned.item.name_ta,
-                        spoken_alias:
-                          pendingTarget?.spoken_phrase ?? productName ?? learned.item.name_ta,
-                        quantity: line.qty,
-                        unit: line.unit,
-                        qty_milli: line.qty_milli,
-                        display_qty: line.display_qty,
-                        catalog_item_id: learned.item.id,
-                        price_unknown: false,
-                        unit_price_paise: line.unit_price_paise,
-                        amount_paise: line.amount_paise,
-                        estimated_unit_price_inr:
-                          typeof line.unit_price_paise === 'number'
-                            ? line.unit_price_paise / 100
-                            : undefined,
-                        estimated_line_total_inr:
-                          typeof line.amount_paise === 'number'
-                            ? paiseToRoundedRupees(line.amount_paise)
-                            : undefined,
-                      }
-                    : null,
-                  audit_id: learned.audit?.id ?? null,
-                });
+                  // Delete pendingTarget ONLY AFTER catalog reload, server quote, and WS send succeed!
+                  if (pendingTarget) {
+                    pendingNewProducts.delete(pendingTarget.key);
+                  }
+                  if (forBillLine) {
+                    lastLearnedItem = {
+                      id: learned.item.id,
+                      line_id: correlatedLineId,
+                      name_ta: learned.item.name_ta,
+                      name_en: learned.item.name_en,
+                      unit: learned.item.unit,
+                      qty: targetQty,
+                      spoken_unit: spokenUnit,
+                    };
+                  }
 
-                scheduling = FunctionResponseScheduling.WHEN_IDLE;
-                const spokenConfirm =
-                  isCorrection || learned.updated
-                    ? TAMIL_PHRASE_BANK.confirmPriceUpdated(
-                        learned.item.name_ta,
-                        learned.item.unit,
-                        learned.new_price_paise
-                      )
-                    : TAMIL_PHRASE_BANK.confirmProductLearned(
-                        learned.item.name_ta,
-                        learned.item.unit,
-                        learned.new_price_paise
-                      );
-                response = {
-                  ok: true,
-                  created: learned.created,
-                  updated: learned.updated,
-                  catalog_item_id: learned.item.id,
-                  unit_price_paise: learned.new_price_paise,
-                  line_amount_paise: line?.amount_paise ?? null,
-                  instruction: spokenConfirm,
-                };
+                  // If another unknown item remains queued from a multi-unknown utterance, advance to it!
+                  const nextPending = Array.from(pendingNewProducts.values())[0] ?? null;
+                  if (nextPending) {
+                    const nextMatch = matchCatalogCandidates(
+                      nextPending.spoken_phrase,
+                      updatedCatalog,
+                      5
+                    );
+                    const isNextSuggestion =
+                      nextMatch.tier === 'medium' && Boolean(nextMatch.top);
+                    sendJson(clientWs, {
+                      type: 'action',
+                      action: 'clarify_catalog_item',
+                      line_id: nextPending.line_id,
+                      queued_count: pendingNewProducts.size,
+                      reason: isNextSuggestion
+                        ? 'confirm_catalog_suggestion'
+                        : 'confirm_new_catalog_item',
+                      spoken_phrase: nextPending.spoken_phrase,
+                      quantity: nextPending.quantity,
+                      unit: nextPending.unit,
+                      explicit_price_inr: null,
+                      suggestion:
+                        isNextSuggestion && nextMatch.top
+                          ? {
+                              catalog_item_id: nextMatch.top.item.id,
+                              name_en: nextMatch.top.item.name_en,
+                              name_ta: nextMatch.top.item.name_ta,
+                              unit: nextMatch.top.item.unit,
+                              default_price_inr: nextMatch.top.item.default_price_inr,
+                              default_price_paise: nextMatch.top.item.default_price_paise,
+                              score: nextMatch.top.score,
+                            }
+                          : null,
+                      candidates: nextMatch.candidates.map((c) => ({
+                        id: c.item.id,
+                        name_en: c.item.name_en,
+                        name_ta: c.item.name_ta,
+                        unit: c.item.unit,
+                        default_price_inr: c.item.default_price_inr,
+                        default_price_paise: c.item.default_price_paise,
+                        score: c.score,
+                      })),
+                    });
+                  }
+
+                  scheduling = FunctionResponseScheduling.WHEN_IDLE;
+                  const spokenConfirm =
+                    isCorrection || learned.updated
+                      ? TAMIL_PHRASE_BANK.confirmPriceUpdated(
+                          learned.item.name_ta,
+                          learned.item.unit,
+                          learned.new_price_paise
+                        )
+                      : TAMIL_PHRASE_BANK.confirmProductLearned(
+                          learned.item.name_ta,
+                          learned.item.unit,
+                          learned.new_price_paise
+                        );
+                  const nextQuestion = nextPending
+                    ? ` ${TAMIL_PHRASE_BANK.askNewProductPrice(
+                        safeTamilSpokenLabel(nextPending.name_ta, 'அடுத்த பொருள்'),
+                        nextPending.unit === 'g'
+                          ? 'kg'
+                          : nextPending.unit === 'ml'
+                            ? 'litre'
+                            : nextPending.unit
+                      )}`
+                    : '';
+                  response = {
+                    ok: true,
+                    created: learned.created,
+                    updated: learned.updated,
+                    for_bill_line: forBillLine,
+                    line_id: correlatedLineId,
+                    catalog_item_id: learned.item.id,
+                    unit_price_paise: learned.new_price_paise,
+                    line_amount_paise: line?.amount_paise ?? null,
+                    remaining_pending_count: pendingNewProducts.size,
+                    next_pending_product: nextPending
+                      ? {
+                          line_id: nextPending.line_id,
+                          spoken_phrase: nextPending.spoken_phrase,
+                          quantity: nextPending.quantity,
+                          unit: nextPending.unit,
+                        }
+                      : null,
+                    instruction: `${spokenConfirm}${nextQuestion}`.trim(),
+                  };
+                }
               }
             }
           }
@@ -1228,8 +1513,18 @@ export function attachLiveWebSocketServer(
           }
 
           // Server-side deterministic integer-paise pricing (ZERO ₹50 fallback)
-          const quote = quoteBillDraft(quoteInputs, catalogItems);
+          const quote =
+            quoteInputs.length > 0
+              ? await runQuoteBillDraft(quoteInputs, catalogItems)
+              : {
+                  items: [],
+                  total_paise: 0,
+                  total_inr: 0,
+                  has_blockers: false,
+                  blockers: [],
+                };
           const items = quote.items.map((line, idx) => ({
+            line_id: `live-line-${crypto.randomUUID()}`,
             canonical_item: line.item,
             spoken_alias: quoteInputs[idx]?.spoken_alias || line.item,
             quantity: line.qty,
@@ -1269,20 +1564,66 @@ export function attachLiveWebSocketServer(
             sendJson(clientWs, {
               type: 'action',
               action: 'add_items',
+              event_id: `evt-${crypto.randomUUID()}`,
               items,
               customer_name: customerName,
               payment_type: paymentType,
             });
           }
 
-          const firstUncertain = uncertainList[0] ?? null;
-          if (firstUncertain) {
+          // Queue EVERY uncertain/unknown item in order into pendingNewProducts AND emit visible
+          // pending draft rows immediately so no spoken item is dropped or invisible while waiting for price.
+          const queuedPending: Array<{
+            pending: PendingNewProduct;
+            entry: (typeof uncertainList)[number];
+          }> = [];
+          for (const u of uncertainList) {
+            const pKey = u.spoken_phrase.toLowerCase();
+            const existingP = pendingNewProducts.get(pKey);
+            const lineId = existingP?.line_id || `live-pending-${crypto.randomUUID()}`;
+            const pendingObj: PendingNewProduct = {
+              key: pKey,
+              line_id: lineId,
+              spoken_phrase: u.spoken_phrase,
+              name_ta: u.spoken_phrase,
+              name_en: u.spoken_phrase,
+              quantity: u.quantity,
+              unit: u.unit,
+              utterance_id: null,
+              ask_count: (existingP?.ask_count ?? 0) + 1,
+              tier: u.matchRes.tier === 'medium' ? 'medium' : 'low',
+              catalog_item_id: existingP?.catalog_item_id ?? null,
+              quote_pending: false,
+            };
+            pendingNewProducts.set(pKey, pendingObj);
+            queuedPending.push({ pending: pendingObj, entry: u });
+
+            sendJson(clientWs, {
+              type: 'action',
+              action: 'propose_new_product',
+              event_id: `evt-${crypto.randomUUID()}`,
+              line_id: pendingObj.line_id,
+              spoken_phrase: pendingObj.spoken_phrase,
+              name_ta: pendingObj.name_ta,
+              name_en: pendingObj.name_en,
+              quantity: pendingObj.quantity,
+              unit: pendingObj.unit,
+              price_unknown: true,
+              status_ta: 'விலை தேவை',
+            });
+          }
+
+          const firstQueued = queuedPending[0] ?? null;
+          const firstUncertain = firstQueued?.entry ?? null;
+          if (firstQueued && firstUncertain) {
             const isSuggestion =
               firstUncertain.matchRes.tier === 'medium' && Boolean(firstUncertain.matchRes.top);
             const topCand = firstUncertain.matchRes.top;
             sendJson(clientWs, {
               type: 'action',
               action: 'clarify_catalog_item',
+              line_id: firstQueued.pending.line_id,
+              queued_count: queuedPending.length,
               reason: isSuggestion ? 'confirm_catalog_suggestion' : 'confirm_new_catalog_item',
               spoken_phrase: firstUncertain.spoken_phrase,
               quantity: firstUncertain.quantity,
@@ -1323,15 +1664,19 @@ export function attachLiveWebSocketServer(
               ? FunctionResponseScheduling.WHEN_IDLE
               : FunctionResponseScheduling.SILENT;
           response = {
-            ok: items.length > 0,
+            ok: items.length > 0 || queuedPending.length > 0,
             added_count: items.length,
+            pending_count: queuedPending.length,
             items,
             total_paise: quote.total_paise,
             estimated_added_inr: quote.total_inr,
             unknown_price_items: unknownItems,
             quantity_check_items: qtyChecks,
-            uncertain_items: uncertainList.map((u) => ({
+            uncertain_items: queuedPending.map(({ pending, entry: u }) => ({
+              line_id: pending.line_id,
               spoken_phrase: u.spoken_phrase,
+              quantity: u.quantity,
+              unit: u.unit,
               tier: u.matchRes.tier,
               top_candidate: u.matchRes.top
                 ? {
@@ -1361,6 +1706,192 @@ export function attachLiveWebSocketServer(
                   ? TAMIL_PHRASE_BANK.askPriceAgain('இந்தப் பொருள்')
                   : undefined,
           };
+        } else if (name === 'replace_bill_item') {
+          const catalogItems = await listCatalogItems(pool, sessionShopId);
+          const newItemRaw =
+            typeof args.new_item === 'string' && args.new_item.trim()
+              ? args.new_item.trim()
+              : typeof args.replacement_item === 'string' && args.replacement_item.trim()
+                ? args.replacement_item.trim()
+                : typeof args.spoken_alias === 'string' && args.spoken_alias.trim()
+                  ? args.spoken_alias.trim()
+                  : '';
+          const targetItemRaw =
+            typeof args.target_item === 'string' && args.target_item.trim()
+              ? args.target_item.trim()
+              : null;
+          const targetLineIdRaw =
+            typeof args.target_line_id === 'string' && args.target_line_id.trim()
+              ? args.target_line_id.trim()
+              : null;
+          const explicitQty =
+            args.quantity !== undefined && args.quantity !== null && Number.isFinite(Number(args.quantity)) && Number(args.quantity) > 0
+              ? Math.round(Number(args.quantity) * 1000) / 1000
+              : null;
+          const explicitUnit =
+            typeof args.unit === 'string' && args.unit.trim()
+              ? resolveValidUnit(args.unit) ?? args.unit.trim()
+              : null;
+
+          if (!newItemRaw) {
+            scheduling = FunctionResponseScheduling.WHEN_IDLE;
+            response = { ok: false, instruction: 'எந்த பிராண்ட் எனச் சொல்லுங்கள்.' };
+          } else {
+            const targetRes = resolveReplacementTargetLine(
+              sessionUiState.openBillItems,
+              {
+                targetLineId: targetLineIdRaw,
+                sourceQuery: targetItemRaw,
+                targetQuery: newItemRaw,
+              },
+              catalogItems
+            );
+
+            if (targetRes.status === 'ambiguous') {
+              sendJson(clientWs, {
+                type: 'action',
+                action: 'clarify_line_replacement',
+                target_query: newItemRaw,
+                explicit_qty: explicitQty,
+                explicit_unit: explicitUnit,
+                candidates: targetRes.candidates,
+                question_ta: targetRes.question_ta,
+                question_en: targetRes.question_en,
+              });
+              scheduling = FunctionResponseScheduling.WHEN_IDLE;
+              response = {
+                ok: false,
+                ambiguous: true,
+                candidates: targetRes.candidates,
+                instruction: 'எந்த வரியை மாற்ற வேண்டும்?',
+              };
+            } else if (targetRes.status === 'no_target') {
+              scheduling = FunctionResponseScheduling.WHEN_IDLE;
+              response = {
+                ok: false,
+                code: 'NO_TARGET_LINE',
+                instruction: 'மாற்றுவதற்கு பில்லில் பொருள் இல்லை.',
+              };
+            } else {
+              const targetLine = targetRes.line;
+              const nextQty = explicitQty ?? targetLine.qty;
+              const nextUnit = explicitUnit ?? targetLine.unit;
+              const matchRes = matchCatalogCandidates(newItemRaw, catalogItems, 5);
+
+              if (matchRes.tier === 'high' && matchRes.top) {
+                const quote = await runQuoteBillDraft(
+                  [
+                    {
+                      item: matchRes.top.item.name_en,
+                      qty: nextQty,
+                      unit: nextUnit,
+                      catalog_item_id: matchRes.top.item.id,
+                    },
+                  ],
+                  catalogItems
+                );
+                const quoted = quote.items[0];
+                const eventId = `evt-${crypto.randomUUID()}`;
+                const replacedPayload = {
+                  line_id: targetLine.id,
+                  canonical_item: quoted.item,
+                  name_ta: matchRes.top.item.name_ta,
+                  spoken_alias:
+                    typeof args.spoken_alias === 'string' && args.spoken_alias.trim()
+                      ? args.spoken_alias.trim()
+                      : newItemRaw,
+                  quantity: quoted.qty,
+                  unit: quoted.unit,
+                  qty_milli: quoted.qty_milli,
+                  display_qty: quoted.display_qty,
+                  catalog_item_id: matchRes.top.item.id,
+                  price_unknown: Boolean(quoted.price_unknown),
+                  price_reason: quoted.price_reason,
+                  unit_price_paise: quoted.unit_price_paise,
+                  amount_paise: quoted.amount_paise,
+                  estimated_unit_price_inr:
+                    typeof quoted.unit_price_paise === 'number'
+                      ? quoted.unit_price_paise / 100
+                      : undefined,
+                  estimated_line_total_inr:
+                    typeof quoted.amount_paise === 'number'
+                      ? paiseToRoundedRupees(quoted.amount_paise)
+                      : undefined,
+                };
+                sendJson(clientWs, {
+                  type: 'action',
+                  action: 'replace_bill_item',
+                  event_id: eventId,
+                  target_line_id: targetLine.id,
+                  target_item: targetLine.item,
+                  item: replacedPayload,
+                });
+                scheduling = quoted.price_unknown
+                  ? FunctionResponseScheduling.WHEN_IDLE
+                  : FunctionResponseScheduling.SILENT;
+                response = {
+                  ok: true,
+                  target_line_id: targetLine.id,
+                  item: replacedPayload,
+                  instruction: quoted.price_unknown
+                    ? TAMIL_PHRASE_BANK.askNewProductPrice(matchRes.top.item.name_ta, nextUnit)
+                    : undefined,
+                };
+              } else {
+                // Unknown brand SKU: update the SAME row to unpriced pending state & ask price in Tamil
+                const pKey = newItemRaw.toLowerCase();
+                const pendingObj: PendingNewProduct = {
+                  key: pKey,
+                  line_id: targetLine.id,
+                  spoken_phrase: newItemRaw,
+                  name_ta: newItemRaw,
+                  name_en: newItemRaw,
+                  quantity: nextQty,
+                  unit: nextUnit,
+                  utterance_id: null,
+                  ask_count: 1,
+                  tier: matchRes.tier === 'medium' ? 'medium' : 'low',
+                  catalog_item_id: null,
+                  quote_pending: false,
+                  is_replacement: true,
+                };
+                pendingNewProducts.set(pKey, pendingObj);
+
+                const eventId = `evt-${crypto.randomUUID()}`;
+                sendJson(clientWs, {
+                  type: 'action',
+                  action: 'replace_bill_item',
+                  event_id: eventId,
+                  target_line_id: targetLine.id,
+                  target_item: targetLine.item,
+                  item: {
+                    line_id: targetLine.id,
+                    canonical_item: newItemRaw,
+                    name_ta: newItemRaw,
+                    spoken_alias: newItemRaw,
+                    quantity: nextQty,
+                    unit: nextUnit,
+                    catalog_item_id: null,
+                    price_unknown: true,
+                    unit_price_paise: 0,
+                    amount_paise: 0,
+                    status_ta: 'விலை தேவை',
+                  },
+                });
+                scheduling = FunctionResponseScheduling.WHEN_IDLE;
+                response = {
+                  ok: true,
+                  target_line_id: targetLine.id,
+                  pending_price: true,
+                  status_ta: 'விலை தேவை',
+                  instruction: TAMIL_PHRASE_BANK.askNewProductPrice(
+                    safeTamilSpokenLabel(newItemRaw, 'இந்தப் பொருள்'),
+                    nextUnit === 'g' ? 'kg' : nextUnit === 'ml' ? 'litre' : nextUnit
+                  ),
+                };
+              }
+            }
+          }
         } else if (name === 'update_item_quantity') {
           const canonical = resolveCanonicalItemName(args.canonical_item, shopContext);
           const qty = Number(args.quantity);
@@ -2006,6 +2537,7 @@ export function attachLiveWebSocketServer(
               rawPayment === 'cash' || rawPayment === 'upi' || rawPayment === 'credit'
                 ? rawPayment
                 : null,
+            openBillItems: parseOpenBillItems(ui.open_bill_items ?? ui.openBillItems),
           };
         }
         if (!connectStarted) {
@@ -2031,6 +2563,8 @@ export function attachLiveWebSocketServer(
         const rawUnpriced = msg.unpriced_count ?? msg.unpricedCount;
         const rawTotal = msg.total_paise ?? msg.totalPaise;
         const rawPayment = msg.payment_mode ?? msg.paymentMode;
+        const hasOpenBillItemsField =
+          Array.isArray(msg.open_bill_items) || Array.isArray(msg.openBillItems);
         sessionUiState = {
           confirmationOpen: Boolean(msg.confirmation_open ?? msg.confirmationOpen),
           hasCustomerOrKhata: Boolean(msg.has_customer_or_khata ?? msg.hasCustomerOrKhata),
@@ -2054,6 +2588,9 @@ export function attachLiveWebSocketServer(
               : rawPayment === null
                 ? null
                 : sessionUiState.paymentMode,
+          openBillItems: hasOpenBillItemsField
+            ? parseOpenBillItems(msg.open_bill_items ?? msg.openBillItems)
+            : sessionUiState.openBillItems,
         };
         return;
       }

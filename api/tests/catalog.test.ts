@@ -313,9 +313,9 @@ const PHRASE_TABLE: TableCase[] = [
     expectedItems: [],
   },
   {
-    id: '37-unknown-maggi-mixed',
-    input: '1 kg sugar, 2 packet maggi',
-    expectUnknown: 'maggi',
+    id: '37-unknown-lays-mixed',
+    input: '1 kg sugar, 2 packet lays',
+    expectUnknown: 'lays',
     expectedItems: [{ item: 'sugar', qty: 1, unit: 'kg' }],
   },
   {

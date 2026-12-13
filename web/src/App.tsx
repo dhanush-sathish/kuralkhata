@@ -20,7 +20,6 @@ import {
 } from 'lucide-react';
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { ApiHttpError, api, getAuthToken, setAuthToken } from './api/client';
-import { BillTapeVoice } from './components/BillTapeVoice';
 import { ClarificationCard } from './components/ClarificationCard';
 import { ConfirmSheet, formatPaiseDisplay } from './components/ConfirmSheet';
 import { KhataTab } from './components/KhataTab';
@@ -76,6 +75,26 @@ import {
   type LiveInputTranscriptEvent,
   type SplitPaymentReviewDetails,
 } from './utils/liveVoiceController';
+import {
+  applyAddItemsToBill,
+  applyCorrelatedServerQuote,
+  applyProductLearnedToBill,
+  applyProposeNewProductToBill,
+  applyReplaceBillItemToBill,
+  clearBillDraftState,
+  createInitialBillDraftState,
+  markRowsQuoteFailed,
+  removeBillDraftRow,
+  setBillDraftRows,
+  type BillDraftState,
+  type QuoteRowSnapshot,
+} from './utils/billDraftState';
+import {
+  createVoiceEngineGuard,
+  getBillingMicLabel,
+  type BillingMicEngine,
+  type BillingMicVisualState,
+} from './utils/voiceEngineGuard';
 
 declare global {
   interface Window {
@@ -354,13 +373,25 @@ export function App() {
     retryPayload?: { text: string; confidence?: number; audio?: AudioCapturePayload };
   } | null>(null);
 
-  // Primary Live Voice mode (one-tap on/off) + hidden Manual entry fallback
+  // Primary Live Voice mode (one-tap on/off) + single-mic guard + typing backup
   const [liveTalkEnabled, setLiveTalkEnabled] = useState(false);
   const [liveTalkNotice, setLiveTalkNotice] = useState<string | null>(null);
   const [manualEntryOpen, setManualEntryOpen] = useState(false);
   const [liveHelperText, setLiveHelperText] = useState<string>('');
   const [awaitingPaymentMethod, setAwaitingPaymentMethod] = useState(false);
   const [offerCreditOnPayment, setOfferCreditOnPayment] = useState(false);
+  const voiceEngineGuardRef = useRef(createVoiceEngineGuard());
+  const activeMicGenerationRef = useRef<number>(0);
+  const [micEngine, setMicEngine] = useState<BillingMicEngine>('none');
+  const [micVisualState, setMicVisualState] = useState<BillingMicVisualState>('ready');
+  const [micFallbackReady, setMicFallbackReady] = useState(false);
+
+  const syncMicGuardState = useCallback(() => {
+    const snap = voiceEngineGuardRef.current.getState();
+    setMicEngine(snap.activeEngine);
+    setMicVisualState(snap.visualState);
+    setMicFallbackReady(snap.fallbackActive);
+  }, []);
 
   // Assistant short spoken/displayed reply (<15 words)
   const [assistantReply, setAssistantReply] = useState<{
@@ -377,7 +408,8 @@ export function App() {
   awaitingPaymentMethodRef.current = awaitingPaymentMethod;
   offerCreditOnPaymentRef.current = offerCreditOnPayment;
 
-  // Live Bill draft built incrementally as the user speaks
+  // Live Bill draft built incrementally as the user speaks (ref-backed synchronous state)
+  const billDraftStateRef = useRef<BillDraftState>(createInitialBillDraftState());
   const [liveBillRows, setLiveBillRows] = useState<LiveBillRow[]>([]);
   const [liveBillPaymentMode, setLiveBillPaymentMode] = useState<PaymentMode>('cash');
   const [liveBillCustomerId, setLiveBillCustomerId] = useState<number | null>(null);
@@ -405,7 +437,6 @@ export function App() {
   const preClarificationRowsRef = useRef<LiveBillRow[]>([]);
   const submitLockRef = useRef<boolean>(false);
   const parseAbortRef = useRef<AbortController | null>(null);
-  const quoteSeqRef = useRef<number>(0);
   const restoredShopIdRef = useRef<string | null>(null);
 
   const customersRef = useRef(customers);
@@ -425,7 +456,7 @@ export function App() {
   lexiconRef.current = lexicon;
   priceListRef.current = priceList;
   catalogItemsRef.current = catalogItems;
-  liveBillRowsRef.current = liveBillRows;
+  liveBillRowsRef.current = billDraftStateRef.current.rows;
   liveBillPaymentModeRef.current = liveBillPaymentMode;
   liveBillCustomerIdRef.current = liveBillCustomerId;
   proposedCustomerRef.current = proposedCustomer;
@@ -433,6 +464,17 @@ export function App() {
   activeDraftRef.current = activeDraft;
   confirmActionsRef.current = confirmActions;
   metaRef.current = meta;
+
+  const commitBillDraftState = useCallback(
+    (updater: (prev: BillDraftState) => BillDraftState): BillDraftState => {
+      const next = updater(billDraftStateRef.current);
+      billDraftStateRef.current = next;
+      liveBillRowsRef.current = next.rows;
+      setLiveBillRows(next.rows);
+      return next;
+    },
+    []
+  );
 
   // Saved green toast strictly bound to committed entryId (ONLY shown after server commit)
   const [savedToast, setSavedToast] = useState<{
@@ -496,7 +538,7 @@ export function App() {
 
   const resetLiveBillDraft = useCallback(() => {
     preClarificationRowsRef.current = [];
-    setLiveBillRows([]);
+    commitBillDraftState(() => clearBillDraftState());
     setLiveBillPaymentMode('cash');
     setLiveBillCustomerId(null);
     setProposedCustomer(null);
@@ -504,7 +546,7 @@ export function App() {
     setSplitPaymentReview(null);
     clearDraftStorage(metaRef.current?.shop_id || 'sri-murugan-maligai');
     invalidateDraftConfirmation();
-  }, [clearDraftStorage, invalidateDraftConfirmation]);
+  }, [clearDraftStorage, commitBillDraftState, invalidateDraftConfirmation]);
 
   const showAssistantReply = useCallback(
     (
@@ -612,50 +654,37 @@ export function App() {
     }
   }, []);
 
-  // Re-quote live bill rows against the authoritative server pricing engine (integer paise + BigInt round-half-up)
-  const requoteBillRows = useCallback(async (rows: LiveBillRow[]) => {
-    if (rows.length === 0) return;
-    const seq = ++quoteSeqRef.current;
-    try {
-      const quote = await api.quoteDraft(ledgerItemsToQuotePayload(rows));
-      if (seq !== quoteSeqRef.current) return;
-      setLiveBillRows((current) => {
-        if (current.length !== rows.length) return current;
-        return current.map((row, idx) => {
-          const q = quote.items[idx];
-          if (!q) return row;
-          const amountPaise =
-            typeof q.amount_paise === 'number'
-              ? q.amount_paise
-              : typeof q.amount_inr === 'number'
-                ? Math.round(q.amount_inr * 100)
-                : 0;
-          const unitPricePaise =
-            typeof q.unit_price_paise === 'number' ? q.unit_price_paise : row.unitPricePaise ?? 0;
-          return {
-            ...row,
-            item: q.item || row.item,
-            qty: q.qty,
-            unit: q.unit,
-            displayQty: q.display_qty || row.displayQty,
-            catalogItemId: q.catalog_item_id ?? row.catalogItemId,
-            unitPricePaise,
-            unitPrice: unitPricePaise / 100,
-            lineTotalPaise: q.price_unknown ? 0 : amountPaise,
-            lineTotal: q.price_unknown ? 0 : amountPaise / 100,
-            priceUnknown: Boolean(q.price_unknown),
-            priceReason: q.price_reason,
-            unitAssumed: Boolean(q.unit_assumed),
-            needsQuantityCheck: Boolean(q.needs_quantity_check),
-            quantityConfirmed: Boolean(q.quantity_confirmed),
-            sanityWarning: q.sanity_warning,
-          };
-        });
-      });
-    } catch {
-      // Keep current rows if offline; commit will always validate server-side
-    }
-  }, []);
+  // Re-quote live bill rows against the authoritative server pricing engine,
+  // correlated by billId + row.id so delayed quotes never drop, clobber, or resurrect rows.
+  const requoteBillRows = useCallback(
+    async (rows: LiveBillRow[]) => {
+      if (rows.length === 0) return;
+      const requestedBillId = billDraftStateRef.current.billId;
+      const snapshots: QuoteRowSnapshot[] = rows.map((r) => ({
+        id: r.id,
+        item: r.item,
+        qty: r.qty,
+        unit: r.unit,
+        explicitPrice: r.explicitPrice,
+      }));
+      try {
+        const quote = await api.quoteDraft(ledgerItemsToQuotePayload(rows));
+        commitBillDraftState((state) =>
+          applyCorrelatedServerQuote(state, requestedBillId, snapshots, quote.items)
+        );
+      } catch {
+        commitBillDraftState((state) =>
+          markRowsQuoteFailed(
+            state,
+            requestedBillId,
+            snapshots.map((s) => s.id),
+            'விலை கணக்கிட முடியவில்லை · Quote retry'
+          )
+        );
+      }
+    },
+    [commitBillDraftState]
+  );
 
   const loadAll = useCallback(async () => {
     try {
@@ -760,7 +789,7 @@ export function App() {
           proposedCustomer?: ProposedNewCustomer | null;
         };
         if (Array.isArray(saved.rows) && saved.rows.length > 0) {
-          setLiveBillRows(saved.rows);
+          commitBillDraftState((s) => setBillDraftRows(s, saved.rows!));
           if (saved.paymentMode === 'cash' || saved.paymentMode === 'upi' || saved.paymentMode === 'credit') {
             setLiveBillPaymentMode(saved.paymentMode);
           }
@@ -772,7 +801,7 @@ export function App() {
     } catch {
       // ignore
     }
-  }, [authLocked, clearDraftStorage, clearPendingOpStorage, loadAll, meta?.shop_id, requoteBillRows, showSavedToast]);
+  }, [authLocked, clearDraftStorage, clearPendingOpStorage, commitBillDraftState, loadAll, meta?.shop_id, requoteBillRows, showSavedToast]);
 
   // Persist unsent live bill draft per shop
   useEffect(() => {
@@ -989,12 +1018,18 @@ export function App() {
     lang,
     voiceEnabled,
     onFinalUtterance: (transcript, confidence, audio) => {
+      const cleaned = transcript.trim();
+      if (cleaned && !voiceEngineGuardRef.current.shouldProcessTranscript('browser', cleaned)) {
+        return;
+      }
       void submitCommandRef.current(transcript, confidence, audio);
     },
   });
 
   const voiceConversationActiveRef = useRef(false);
   voiceConversationActiveRef.current = voice.conversationActive;
+  const voiceMicSupportedRef = useRef(voice.micSupported);
+  voiceMicSupportedRef.current = voice.micSupported;
 
   const liveTalkActiveRef = useRef(false);
   const handleLiveActionRef = useRef<(payload: LiveTalkActionPayload) => void>(() => {});
@@ -1011,15 +1046,24 @@ export function App() {
     ) => Promise<boolean>
   >(async () => false);
 
-  const handleLiveUnavailable = useCallback((message?: string) => {
-    liveVoiceCoordinatorRef.current.invalidatePendingSpeech();
-    setLiveTalkEnabled(false);
-    setLiveTalkNotice(
-      message && !hasLatinLetters(message) ? message : LIVE_TAMIL_MESSAGES.liveUnavailableFallback
-    );
-    // Automatically expand Manual entry fallback while preserving open draft & catalog
-    setManualEntryOpen(true);
-  }, []);
+  const handleLiveUnavailable = useCallback(
+    (message?: string) => {
+      liveVoiceCoordinatorRef.current.invalidatePendingSpeech();
+      voiceEngineGuardRef.current.markFailure(
+        null,
+        message || LIVE_TAMIL_MESSAGES.liveUnavailableFallback,
+        { enableFallback: voiceMicSupportedRef.current }
+      );
+      syncMicGuardState();
+      setLiveTalkEnabled(false);
+      setLiveTalkNotice(
+        message && !hasLatinLetters(message) ? message : LIVE_TAMIL_MESSAGES.liveUnavailableFallback
+      );
+      // Preserve draft bill and offer typing fallback without spawning a second mic
+      setManualEntryOpen(true);
+    },
+    [syncMicGuardState]
+  );
 
   const isDevMode = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
 
@@ -1060,6 +1104,30 @@ export function App() {
     getCurrentUtteranceId: liveTalk.getCurrentUtteranceId,
   };
 
+  // Sync guard visual state when Live transitions from connecting -> listening
+  useEffect(() => {
+    if (
+      liveTalkEnabled &&
+      liveTalk.conversationActive &&
+      (liveTalk.state === 'listening' || liveTalk.state === 'speaking')
+    ) {
+      if (voiceEngineGuardRef.current.markListening(activeMicGenerationRef.current, 'live')) {
+        syncMicGuardState();
+      }
+    }
+  }, [liveTalk.conversationActive, liveTalk.state, liveTalkEnabled, syncMicGuardState]);
+
+  // Surface browser fallback mic failure cleanly without dropping draft bill
+  useEffect(() => {
+    if (micEngine === 'browser' && voice.speechError) {
+      voiceEngineGuardRef.current.markFailure(activeMicGenerationRef.current, voice.speechError, {
+        enableFallback: false,
+      });
+      syncMicGuardState();
+      setLiveTalkNotice(voice.speechError);
+    }
+  }, [micEngine, syncMicGuardState, voice.speechError]);
+
   const buildCurrentLiveUiState = useCallback((): LiveUiStatePayload => {
     const rows = liveBillRowsRef.current;
     const unpricedCount = rows.filter(
@@ -1089,6 +1157,15 @@ export function App() {
       unpricedCount,
       totalPaise,
       paymentMode: liveBillPaymentModeRef.current,
+      openBillItems: rows.map((r) => ({
+        line_id: r.id,
+        canonical_item: r.item,
+        name_ta: r.tamilLabel,
+        quantity: r.qty,
+        unit: r.unit,
+        catalog_item_id: r.catalogItemId ?? null,
+        price_unknown: Boolean(r.priceUnknown),
+      })),
     };
   }, []);
 
@@ -1316,7 +1393,7 @@ export function App() {
       if (!wasReversal && !wasAddCustomer) {
         clearDraftStorage(shopId);
         preClarificationRowsRef.current = [];
-        setLiveBillRows([]);
+        commitBillDraftState(() => clearBillDraftState());
         setLiveBillPaymentMode('cash');
         setLiveBillCustomerId(null);
         setProposedCustomer(null);
@@ -1335,7 +1412,7 @@ export function App() {
       await loadAll();
       void deliverShortReply(LIVE_TAMIL_MESSAGES.saved, '');
     },
-    [clearDraftStorage, clearPendingOpStorage, deliverShortReply, liveTalk, loadAll, showSavedToast, voice]
+    [clearDraftStorage, clearPendingOpStorage, commitBillDraftState, deliverShortReply, liveTalk, loadAll, showSavedToast, voice]
   );
 
   const handleConfirmCommit = useCallback(async () => {
@@ -1490,6 +1567,9 @@ export function App() {
   // Decisions ONLY execute on finalized user utterances with a reliable endpoint,
   // bound to the same live session and same open draft ID/version, with per-utterance consumption.
   handleLiveInputTranscriptRef.current = (event: LiveInputTranscriptEvent) => {
+    if (event.isFinal && event.utterance.trim()) {
+      voiceEngineGuardRef.current.shouldProcessTranscript('live', event.utterance);
+    }
     const openDraft = activeDraftRef.current;
     const rows = liveBillRowsRef.current;
     const hasUnpriced = rows.some(
@@ -1667,53 +1747,49 @@ export function App() {
   // Live Talk server-validated tool actions (ZERO commit action — model cannot commit money)
   handleLiveActionRef.current = (payload: LiveTalkActionPayload) => {
     if (payload.action === 'add_items') {
-      const ledgerItems: LedgerItem[] = payload.items.map((it) => ({
-        item: it.canonical_item,
-        qty: it.quantity,
-        unit: it.unit,
-        display_qty: it.display_qty,
-        catalog_item_id: it.catalog_item_id,
-        unit_price_paise: it.unit_price_paise,
-        amount_paise: it.amount_paise,
-        ...(typeof it.explicit_price_inr === 'number' && it.explicit_price_inr > 0
-          ? { amount_inr: it.explicit_price_inr, explicit_price: true }
-          : {}),
-        ...(it.price_unknown
-          ? { price_unknown: true, price_reason: it.price_reason || 'unknown_item' }
-          : {}),
-        unit_assumed: it.unit_assumed,
-        needs_quantity_check: it.needs_quantity_check,
-        sanity_warning: it.sanity_warning,
-      }));
-      const addedRows = buildBillRowsFromItems(ledgerItems);
-      if (addedRows.length > 0) {
+      const inputs = payload.items.map((it) => {
+        const canonical = resolvePriceEntry(
+          it.canonical_item,
+          priceListRef.current,
+          lexiconRef.current
+        ).canonical;
+        const tamilLabel = getTamilItemLabel(
+          it.canonical_item,
+          lexiconRef.current,
+          priceListRef.current
+        );
+        const explicitTotalInr =
+          typeof it.explicit_price_inr === 'number' && it.explicit_price_inr > 0
+            ? it.explicit_price_inr
+            : undefined;
+        return {
+          line_id: it.line_id ?? null,
+          canonical_item: canonical,
+          tamil_label: tamilLabel,
+          spoken_alias: it.spoken_alias || it.canonical_item,
+          quantity: it.quantity,
+          unit: it.unit,
+          qty_milli: it.qty_milli,
+          display_qty: it.display_qty,
+          catalog_item_id: it.catalog_item_id ?? null,
+          unit_price_paise: it.unit_price_paise,
+          amount_paise: explicitTotalInr ? Math.round(explicitTotalInr * 100) : it.amount_paise,
+          line_total_inr: explicitTotalInr,
+          explicit_price: Boolean(explicitTotalInr),
+          price_unknown: Boolean(it.price_unknown),
+          price_reason: it.price_reason,
+          needs_quantity_check: it.needs_quantity_check,
+          sanity_warning: it.sanity_warning ?? null,
+        };
+      });
+      if (inputs.length > 0) {
         invalidateDraftConfirmation();
-        const existingRows = [...liveBillRowsRef.current];
-        const remainingToAdd: LiveBillRow[] = [];
-        for (const added of addedRows) {
-          const addedNameLower = added.item.trim().toLowerCase();
-          const addedTaLower = added.tamilLabel.trim().toLowerCase();
-          const pendingIdx = !added.priceUnknown
-            ? existingRows.findIndex(
-                (r) =>
-                  r.priceUnknown &&
-                  (r.item.trim().toLowerCase() === addedNameLower ||
-                    r.tamilLabel.trim().toLowerCase() === addedTaLower)
-              )
-            : -1;
-          if (pendingIdx >= 0) {
-            existingRows[pendingIdx] = {
-              ...existingRows[pendingIdx],
-              ...added,
-              id: existingRows[pendingIdx].id,
-            };
-          } else {
-            remainingToAdd.push(added);
-          }
+        const next = commitBillDraftState((state) =>
+          applyAddItemsToBill(state, inputs, { eventId: payload.event_id })
+        );
+        if (next.rows.length > 0) {
+          void requoteBillRows(next.rows);
         }
-        const nextRows = [...existingRows, ...remainingToAdd];
-        setLiveBillRows(nextRows);
-        void requoteBillRows(nextRows);
       }
       if (
         payload.payment_type === 'cash' ||
@@ -1745,26 +1821,92 @@ export function App() {
       return;
     }
 
+    if (payload.action === 'replace_bill_item') {
+      invalidateDraftConfirmation();
+      setPendingClarification(null);
+      const next = commitBillDraftState((state) =>
+        applyReplaceBillItemToBill(state, {
+          event_id: payload.event_id,
+          target_line_id: payload.target_line_id,
+          target_item: payload.target_item,
+          item: payload.item,
+        })
+      );
+      if (!payload.item.price_unknown && next.rows.length > 0) {
+        void requoteBillRows(next.rows);
+      }
+      return;
+    }
+
+    if (payload.action === 'clarify_line_replacement') {
+      invalidateDraftConfirmation();
+      // Do NOT mutate any row when ambiguous — ask one short Tamil question with line choices
+      setPendingClarification({
+        action_index: 0,
+        reason: 'disambiguate_line_replacement',
+        draft: { intent: 'general_sale', items: [] },
+        remaining_drafts: [],
+        resolved_actions: [],
+        target_item: payload.replacement_item,
+        replacement_target_query: payload.replacement_item,
+        replacement_explicit_qty: payload.explicit_quantity ?? null,
+        replacement_explicit_unit: payload.explicit_unit ?? null,
+        line_candidates: payload.candidates.map((c) => ({
+          line_id: c.line_id,
+          item: c.canonical_item,
+          tamil_label: c.name_ta,
+          qty: c.quantity,
+          unit: c.unit,
+        })),
+        question_ta: payload.question_ta || 'எந்த வரியை மாற்ற வேண்டும்?',
+        question_en: payload.question_en || 'Which line should be changed?',
+        quick_replies: [
+          ...payload.candidates.map((c) => ({
+            label: `${c.name_ta} (${c.quantity} ${c.unit})`,
+            value: `replace_line:${c.line_id}`,
+          })),
+          { label: 'வேண்டாம் · Cancel', value: 'no' },
+        ],
+      });
+      return;
+    }
+
     if (payload.action === 'update_item_quantity') {
       invalidateDraftConfirmation();
       const targetLower = payload.canonical_item.toLowerCase();
-      const nextRows = liveBillRowsRef.current.map((r) => {
-        if (r.item.toLowerCase() !== targetLower) return r;
-        return {
-          ...r,
-          qty: payload.quantity,
-          unit: payload.unit || r.unit,
-          displayQty: undefined,
-          explicitPrice: false,
-        };
-      });
-      setLiveBillRows(nextRows);
-      void requoteBillRows(nextRows);
+      const next = commitBillDraftState((state) =>
+        setBillDraftRows(
+          state,
+          state.rows.map((r) => {
+            if (r.item.toLowerCase() !== targetLower) return r;
+            return {
+              ...r,
+              qty: payload.quantity,
+              unit: payload.unit || r.unit,
+              displayQty: undefined,
+              explicitPrice: false,
+            };
+          })
+        )
+      );
+      if (next.rows.length > 0) void requoteBillRows(next.rows);
       return;
     }
 
     if (payload.action === 'clarify_catalog_item') {
       invalidateDraftConfirmation();
+      // Ensure the spoken addition is visibly present on the bill while clarifying
+      commitBillDraftState((state) =>
+        applyProposeNewProductToBill(state, {
+          event_id: payload.event_id ? `${payload.event_id}:pending` : null,
+          line_id: payload.line_id ?? null,
+          spoken_phrase: payload.spoken_phrase,
+          name_ta: payload.spoken_phrase,
+          name_en: payload.spoken_phrase,
+          quantity: payload.quantity,
+          unit: payload.unit,
+        })
+      );
       const sug = payload.suggestion;
       const isSuggestion = payload.reason === 'confirm_catalog_suggestion' && Boolean(sug);
       const qEn =
@@ -1814,6 +1956,7 @@ export function App() {
         remaining_drafts: [],
         resolved_actions: [],
         target_item: payload.spoken_phrase,
+        target_line_id: payload.line_id ?? null,
         unresolved_item: {
           spoken_phrase: payload.spoken_phrase,
           qty: payload.quantity,
@@ -1833,14 +1976,18 @@ export function App() {
 
     if (payload.action === 'cancel_items') {
       invalidateDraftConfirmation();
-      const nextRows = applyCancellationsToBillRows(
-        liveBillRowsRef.current,
-        payload.cancellations,
-        priceListRef.current,
-        lexiconRef.current
+      const next = commitBillDraftState((state) =>
+        setBillDraftRows(
+          state,
+          applyCancellationsToBillRows(
+            state.rows,
+            payload.cancellations,
+            priceListRef.current,
+            lexiconRef.current
+          )
+        )
       );
-      setLiveBillRows(nextRows);
-      if (nextRows.length > 0) void requoteBillRows(nextRows);
+      if (next.rows.length > 0) void requoteBillRows(next.rows);
       return;
     }
 
@@ -1982,42 +2129,17 @@ export function App() {
 
     if (payload.action === 'propose_new_product') {
       invalidateDraftConfirmation();
-      const targetItem = (payload.name_en || payload.name_ta || '').trim().toLowerCase();
-      const targetTa = (payload.name_ta || payload.spoken_phrase || '').trim().toLowerCase();
-      const existingIdx = liveBillRowsRef.current.findIndex(
-        (r) =>
-          r.priceUnknown &&
-          (r.item.trim().toLowerCase() === targetItem ||
-            r.tamilLabel.trim().toLowerCase() === targetTa)
+      commitBillDraftState((state) =>
+        applyProposeNewProductToBill(state, {
+          event_id: payload.event_id,
+          line_id: payload.line_id,
+          spoken_phrase: payload.spoken_phrase,
+          name_ta: payload.name_ta,
+          name_en: payload.name_en,
+          quantity: payload.quantity,
+          unit: payload.unit,
+        })
       );
-      if (existingIdx >= 0) {
-        const nextRows = liveBillRowsRef.current.map((r, idx) =>
-          idx === existingIdx
-            ? {
-                ...r,
-                qty: payload.quantity > 0 ? payload.quantity : r.qty,
-                unit: payload.unit || r.unit,
-              }
-            : r
-        );
-        setLiveBillRows(nextRows);
-        return;
-      }
-      const pendingRow: LiveBillRow = {
-        id: generateKey(),
-        item: payload.name_en || payload.name_ta,
-        tamilLabel: payload.name_ta || payload.spoken_phrase,
-        qty: payload.quantity > 0 ? payload.quantity : 1,
-        unit: payload.unit || 'kg',
-        unitPrice: 0,
-        unitPricePaise: 0,
-        lineTotal: 0,
-        lineTotalPaise: 0,
-        priceUnknown: true,
-        priceReason: 'unknown_item',
-      };
-      const nextRows = [...liveBillRowsRef.current, pendingRow];
-      setLiveBillRows(nextRows);
       return;
     }
 
@@ -2028,71 +2150,48 @@ export function App() {
         .then((c) => mergeCatalogIntoState(c.items))
         .catch(() => {});
 
-      const cat = payload.catalog_item;
-      const unitPaise =
-        typeof cat.default_price_paise === 'number' && cat.default_price_paise > 0
-          ? cat.default_price_paise
-          : typeof cat.default_price_inr === 'number' && cat.default_price_inr > 0
-            ? Math.round(cat.default_price_inr * 100)
-            : 0;
-      const targetNames = new Set(
-        [cat.name_en, cat.name_ta, payload.spoken_phrase]
-          .filter(Boolean)
-          .map((s) => s.trim().toLowerCase())
+      const next = commitBillDraftState((state) =>
+        applyProductLearnedToBill(state, {
+          event_id: payload.event_id,
+          line_id: payload.line_id,
+          for_bill_line: payload.for_bill_line,
+          is_correction: payload.is_correction,
+          spoken_phrase: payload.spoken_phrase,
+          catalog_item: payload.catalog_item,
+          item: payload.item
+            ? {
+                line_id: payload.item.line_id ?? payload.line_id ?? null,
+                canonical_item: payload.item.canonical_item,
+                name_ta: payload.item.name_ta || payload.catalog_item.name_ta,
+                spoken_alias: payload.item.spoken_alias,
+                quantity: payload.item.quantity,
+                unit: payload.item.unit,
+                qty_milli: payload.item.qty_milli,
+                display_qty: payload.item.display_qty,
+                catalog_item_id: payload.item.catalog_item_id ?? payload.catalog_item.id,
+                price_unknown: payload.item.price_unknown,
+                unit_price_paise: payload.item.unit_price_paise,
+                amount_paise: payload.item.amount_paise,
+                estimated_unit_price_inr: payload.item.estimated_unit_price_inr,
+                estimated_line_total_inr: payload.item.estimated_line_total_inr,
+              }
+            : null,
+        })
       );
-
-      let matchedExisting = false;
-      const updatedRows = liveBillRowsRef.current.map((row) => {
-        const matchesId = typeof row.catalogItemId === 'number' && row.catalogItemId === cat.id;
-        const matchesName =
-          targetNames.has(row.item.trim().toLowerCase()) ||
-          targetNames.has(row.tamilLabel.trim().toLowerCase());
-        if (!matchesId && !matchesName) return row;
-
-        matchedExisting = true;
-        const computedPaise =
-          payload.item &&
-          typeof payload.item.amount_paise === 'number' &&
-          payload.item.amount_paise > 0 &&
-          Math.abs(row.qty - payload.item.quantity) < 1e-6 &&
-          row.unit.toLowerCase() === payload.item.unit.toLowerCase()
-            ? payload.item.amount_paise
-            : Math.round(unitPaise * row.qty);
-
-        return {
-          ...row,
-          item: cat.name_en,
-          tamilLabel: cat.name_ta || cat.name_en,
-          catalogItemId: cat.id,
-          unitPricePaise: unitPaise,
-          unitPrice: unitPaise / 100,
-          lineTotalPaise: computedPaise,
-          lineTotal: computedPaise / 100,
-          explicitPrice: false,
-          priceUnknown: computedPaise <= 0,
-          priceReason: undefined,
-        };
+      setPendingClarification((cur) => {
+        if (!cur) return null;
+        if (
+          (payload.line_id && cur.target_line_id === payload.line_id) ||
+          (payload.spoken_phrase &&
+            cur.target_item &&
+            cur.target_item.trim().toLowerCase() === payload.spoken_phrase.trim().toLowerCase())
+        ) {
+          return null;
+        }
+        return cur;
       });
-
-      if (!matchedExisting && payload.item) {
-        const addedRows = buildBillRowsFromItems([
-          {
-            item: cat.name_en,
-            qty: payload.item.quantity,
-            unit: payload.item.unit,
-            display_qty: payload.item.display_qty,
-            catalog_item_id: cat.id,
-            unit_price_paise: unitPaise,
-            amount_paise: payload.item.amount_paise,
-            price_unknown: payload.item.price_unknown,
-          },
-        ]).map((r) => ({ ...r, tamilLabel: cat.name_ta || r.tamilLabel }));
-        const nextRows = [...updatedRows, ...addedRows];
-        setLiveBillRows(nextRows);
-        void requoteBillRows(nextRows);
-      } else {
-        setLiveBillRows(updatedRows);
-        if (updatedRows.length > 0) void requoteBillRows(updatedRows);
+      if (payload.for_bill_line !== false && next.rows.length > 0) {
+        void requoteBillRows(next.rows);
       }
       return;
     }
@@ -2275,14 +2374,34 @@ export function App() {
       });
 
       try {
+        const openBillLines = liveBillRowsRef.current.map((r) => ({
+          line_id: r.id,
+          item: r.item,
+          tamil_label: r.tamilLabel,
+          qty: r.qty,
+          unit: r.unit,
+          catalog_item_id: r.catalogItemId ?? null,
+          price_unknown: Boolean(r.priceUnknown),
+        }));
+
+        const isPaymentOrCancelReply =
+          /^(?:cash|upi|gpay|credit|khata|kadan|rokkam|ரொக்கம்|யூபிஐ|யுபிஐ|ஜிபே|கடன்|பாக்கி|no|cancel|illa|vendam|இல்லை|வேண்டாம்)$/i.test(
+            trimmed
+          );
+        const pendingForParse =
+          pendingClarification?.reason === 'missing_payment_mode' && !isPaymentOrCancelReply
+            ? null
+            : pendingClarification;
+
         const result = await api.parseCommand(
           normalized || trimmed,
           sttConfidence,
-          pendingClarification,
+          pendingForParse,
           {
             audioBase64: audio?.base64,
             audioMimeType: audio?.mimeType,
             signal: controller.signal,
+            openBillLines,
           }
         );
         setInputText('');
@@ -2312,19 +2431,80 @@ export function App() {
           );
         }
 
+        // Spoken or typed brand replacement of an existing bill line (preserves row.id & qty/unit)
+        if (result.status === 'replace_item' && result.replacement) {
+          invalidateDraftConfirmation();
+          const rep = result.replacement;
+          const next = commitBillDraftState((state) =>
+            applyReplaceBillItemToBill(state, {
+              target_line_id: rep.target_line_id,
+              item: rep.item,
+            })
+          );
+          if (
+            pendingClarification?.reason === 'missing_price' ||
+            pendingClarification?.reason === 'confirm_new_catalog_item'
+          ) {
+            void api
+              .getCatalog()
+              .then((c) => mergeCatalogIntoState(c.items))
+              .catch(() => {});
+          }
+          if (result.pending) {
+            setPendingClarification(result.pending);
+            setUtteranceStatus({
+              phase: 'clarify',
+              heard: returnedTranscript || heardPreview,
+              detail: result.pending.question_en || result.message_en,
+              parserMode: result.parser_mode,
+            });
+            await deliverShortReply(result.pending.question_ta, result.pending.question_en);
+          } else {
+            preClarificationRowsRef.current = [];
+            setPendingClarification(null);
+            if (!rep.item.price_unknown && next.rows.length > 0) {
+              void requoteBillRows(next.rows);
+            }
+            setUtteranceStatus({
+              phase: 'added',
+              heard: returnedTranscript || heardPreview,
+              detail: result.message_en || 'Line updated',
+              parserMode: result.parser_mode,
+            });
+            await deliverShortReply(result.message_ta, result.message_en);
+          }
+          return;
+        }
+
+        if (result.status === 'cancelled') {
+          preClarificationRowsRef.current = [];
+          setPendingClarification(null);
+          setUtteranceStatus({
+            phase: 'added',
+            heard: returnedTranscript || heardPreview,
+            detail: result.message_en || 'Cancelled',
+            parserMode: result.parser_mode,
+          });
+          await deliverShortReply(result.message_ta, result.message_en, null, 2500);
+          return;
+        }
+
         // Apply unit-normalized cancellations
-        const updatedExistingRows =
-          result.cancellations && result.cancellations.length > 0
-            ? applyCancellationsToBillRows(
-                liveBillRowsRef.current,
-                result.cancellations,
+        let updatedExistingRows = liveBillRowsRef.current;
+        if (result.cancellations && result.cancellations.length > 0) {
+          invalidateDraftConfirmation();
+          const next = commitBillDraftState((state) =>
+            setBillDraftRows(
+              state,
+              applyCancellationsToBillRows(
+                state.rows,
+                result.cancellations!,
                 priceListRef.current,
                 lexiconRef.current
               )
-            : liveBillRowsRef.current;
-        if (result.cancellations && result.cancellations.length > 0) {
-          invalidateDraftConfirmation();
-          setLiveBillRows(updatedExistingRows);
+            )
+          );
+          updatedExistingRows = next.rows;
           if (updatedExistingRows.length > 0) void requoteBillRows(updatedExistingRows);
         }
 
@@ -2397,13 +2577,41 @@ export function App() {
           if (builtRows.length > 0) {
             voice.markTapeDetached();
             invalidateDraftConfirmation();
-            if (!pendingClarification && result.status === 'needs_clarification') {
+            const correlatedTargetLineId = pendingForParse?.target_line_id ?? null;
+            if (!pendingForParse && result.status === 'needs_clarification') {
               preClarificationRowsRef.current = updatedExistingRows;
             }
-            const mergedRows = pendingClarification
-              ? [...preClarificationRowsRef.current, ...builtRows]
-              : [...updatedExistingRows, ...builtRows];
-            setLiveBillRows(mergedRows);
+            const nextState = commitBillDraftState((state) => {
+              let working = state;
+              if (pendingForParse && !correlatedTargetLineId) {
+                working = setBillDraftRows(working, preClarificationRowsRef.current);
+              }
+              return applyAddItemsToBill(
+                working,
+                builtRows.map((row, idx) => ({
+                  line_id: idx === 0 && correlatedTargetLineId ? correlatedTargetLineId : row.id,
+                  canonical_item: row.item,
+                  tamil_label: row.tamilLabel,
+                  spoken_alias: row.spokenAlias ?? row.item,
+                  quantity: row.qty,
+                  unit: row.unit,
+                  qty_milli: row.qtyMilli,
+                  display_qty: row.displayQty,
+                  catalog_item_id: row.catalogItemId ?? null,
+                  unit_price_inr: row.unitPrice,
+                  unit_price_paise: row.unitPricePaise,
+                  amount_paise: row.lineTotalPaise,
+                  line_total_inr: row.lineTotal,
+                  explicit_price: row.explicitPrice,
+                  price_unknown: row.priceUnknown,
+                  price_reason: row.priceReason,
+                  needs_quantity_check: row.needsQuantityCheck,
+                  sanity_warning: row.sanityWarning ?? null,
+                })),
+                { mergeSameCatalogUnit: !pendingForParse }
+              );
+            });
+            const mergedRows = nextState.rows;
             void requoteBillRows(mergedRows);
 
             const nextTotalOverride =
@@ -2552,6 +2760,26 @@ export function App() {
           if (!pendingClarification) {
             preClarificationRowsRef.current = updatedExistingRows;
           }
+          // Make unknown/ambiguous catalog additions immediately visible on the bill as Price needed
+          if (
+            (result.pending.reason === 'confirm_catalog_suggestion' ||
+              result.pending.reason === 'confirm_new_catalog_item') &&
+            result.pending.unresolved_item
+          ) {
+            const unres = result.pending.unresolved_item;
+            const pendingLineId = result.pending.target_line_id || `clarify-${generateKey()}`;
+            result.pending.target_line_id = pendingLineId;
+            commitBillDraftState((state) =>
+              applyProposeNewProductToBill(state, {
+                line_id: pendingLineId,
+                spoken_phrase: unres.spoken_phrase,
+                name_ta: unres.spoken_phrase,
+                name_en: unres.spoken_phrase,
+                quantity: unres.qty,
+                unit: unres.unit,
+              })
+            );
+          }
           setPendingClarification(result.pending);
           setUtteranceStatus({
             phase: 'clarify',
@@ -2643,6 +2871,7 @@ export function App() {
     },
     [
       buildBillRowsFromItems,
+      commitBillDraftState,
       deliverShortReply,
       handleCancelConfirm,
       invalidateDraftConfirmation,
@@ -2708,97 +2937,57 @@ export function App() {
     })();
   };
 
-  // One-tap Live toggle: turning ON starts Live immediately; turning OFF stops mic/WS
-  // without discarding the current draft or learned catalog.
-  const handleToggleLiveTalk = () => {
+  const stopAllVoiceEngines = useCallback(() => {
     liveVoiceCoordinatorRef.current.invalidatePendingSpeech();
     liveTalk.invalidatePendingUtterance();
-    if (liveTalkEnabled || liveTalk.conversationActive) {
-      liveTalk.endSession();
-      setLiveTalkEnabled(false);
-      setLiveTalkNotice(null);
-      return;
-    }
+    liveTalk.endSession();
+    voice.endConversation();
+    setLiveTalkEnabled(false);
+  }, [liveTalk, voice]);
+
+  const startLiveEngine = useCallback(() => {
     if (meta && !meta.gemini_configured) {
       handleLiveUnavailable(LIVE_TAMIL_MESSAGES.liveUnavailableFallback);
       return;
     }
-    if (voice.conversationActive) {
-      voice.endConversation();
-    }
+    const { generation } = voiceEngineGuardRef.current.beginStart('live', stopAllVoiceEngines);
+    activeMicGenerationRef.current = generation;
+    syncMicGuardState();
     setLiveTalkNotice(null);
     setLiveHelperText(LIVE_TAMIL_MESSAGES.ready);
     liveHelperTurnDoneRef.current = true;
     setLiveTalkEnabled(true);
     void liveTalk.startSession(buildCurrentLiveUiState());
-  };
+  }, [buildCurrentLiveUiState, handleLiveUnavailable, liveTalk, meta, stopAllVoiceEngines, syncMicGuardState]);
 
-  const handleStartVoice = () => {
-    if (liveTalkEnabled) {
-      if (meta && !meta.gemini_configured) {
-        handleLiveUnavailable(LIVE_TAMIL_MESSAGES.liveUnavailableFallback);
-        return;
-      }
-      setLiveTalkNotice(null);
-      void liveTalk.startSession(buildCurrentLiveUiState());
+  const startBrowserFallbackEngine = useCallback(() => {
+    if (!voice.micSupported) {
+      setManualEntryOpen(true);
       return;
     }
+    const { generation } = voiceEngineGuardRef.current.beginStart('browser', stopAllVoiceEngines);
+    activeMicGenerationRef.current = generation;
+    syncMicGuardState();
+    setLiveTalkNotice(null);
     voice.startConversation();
-  };
+  }, [stopAllVoiceEngines, syncMicGuardState, voice]);
 
-  const handlePillCancel = () => {
-    if (liveTalkEnabled) {
-      liveTalk.endSession();
-      liveTalk.setTapeWords([]);
-    } else {
-      voice.discardUtterance();
-    }
-    resetLiveBillDraft();
-    setPendingClarification(null);
-    showAssistantReply({ ta: 'நீக்கப்பட்டது.', en: 'Discarded.' }, 3000);
-  };
-
-  const handleEndConversation = () => {
-    if (liveTalkEnabled) {
-      liveTalk.endSession();
-      if (liveBillRowsRef.current.length > 0 && !activeDraftRef.current) {
-        void openConfirmForLiveBill();
-      }
+  // Single primary billing mic toggle:
+  // - Running (Live or Browser fallback) -> stop & release mic immediately without discarding bill
+  // - After Live failure (when browser speech is supported) -> reuse SAME primary control in explicit browser fallback
+  // - Otherwise -> start Gemini Live
+  const handleToggleLiveTalk = () => {
+    if (micEngine !== 'none' || liveTalkEnabled || liveTalk.conversationActive || voice.conversationActive) {
+      voiceEngineGuardRef.current.markStopped(stopAllVoiceEngines);
+      syncMicGuardState();
+      setLiveTalkNotice(null);
       return;
     }
-    void (async () => {
-      const captured = await voice.endConversationWithAudio();
-      if (captured && (captured.text || captured.audio)) {
-        await submitCommandText(captured.text, 0.9, captured.audio);
-      }
-    })();
-  };
-
-  const handlePillConfirmNow = () => {
-    if (liveTalkEnabled) {
-      if (liveBillRowsRef.current.length > 0 && !activeDraftRef.current) {
-        void openConfirmForLiveBill();
-      }
+    if (micVisualState === 'failure' && micFallbackReady && voice.micSupported) {
+      startBrowserFallbackEngine();
       return;
     }
-    void (async () => {
-      if (voice.hasPendingSubmission() || parseAbortRef.current) {
-        return;
-      }
-      const flushed = await voice.flushCurrentUtteranceWithAudio();
-      if (flushed) {
-        await submitCommandText(flushed.text, 0.92, flushed.audio);
-        return;
-      }
-      if (
-        !voice.hasPendingSubmission() &&
-        !parseAbortRef.current &&
-        liveBillRowsRef.current.length > 0 &&
-        !activeDraftRef.current
-      ) {
-        await openConfirmForLiveBill();
-      }
-    })();
+    startLiveEngine();
   };
 
   const handleUpdateBillRow = (
@@ -2807,56 +2996,68 @@ export function App() {
   ) => {
     invalidateDraftConfirmation();
     setLiveBillTotalOverride(null);
-    const nextRows = liveBillRowsRef.current.map((row) => {
-      if (row.id !== rowId) return row;
-      const nextQty = patch.qty ?? row.qty;
-      const nextQtyConfirmed =
-        patch.quantityConfirmed !== undefined ? patch.quantityConfirmed : row.quantityConfirmed;
+    const next = commitBillDraftState((state) =>
+      setBillDraftRows(
+        state,
+        state.rows.map((row) => {
+          if (row.id !== rowId) return row;
+          const nextQty = patch.qty ?? row.qty;
+          const nextQtyConfirmed =
+            patch.quantityConfirmed !== undefined ? patch.quantityConfirmed : row.quantityConfirmed;
 
-      if (patch.lineTotalPaise !== undefined || patch.lineTotal !== undefined) {
-        const linePaise =
-          patch.lineTotalPaise !== undefined
-            ? patch.lineTotalPaise
-            : Math.round((patch.lineTotal ?? 0) * 100);
-        const unitPaise = Math.round(linePaise / Math.max(0.001, nextQty));
-        return {
-          ...row,
-          qty: nextQty,
-          unitPricePaise: unitPaise,
-          unitPrice: unitPaise / 100,
-          lineTotalPaise: linePaise,
-          lineTotal: linePaise / 100,
-          explicitPrice: true,
-          priceUnknown: linePaise <= 0,
-          priceReason: undefined,
-          quantityConfirmed: nextQtyConfirmed,
-        };
-      }
+          if (patch.lineTotalPaise !== undefined || patch.lineTotal !== undefined) {
+            const linePaise =
+              patch.lineTotalPaise !== undefined
+                ? patch.lineTotalPaise
+                : Math.round((patch.lineTotal ?? 0) * 100);
+            const unitPaise = Math.round(linePaise / Math.max(0.001, nextQty));
+            return {
+              ...row,
+              qty: nextQty,
+              unitPricePaise: unitPaise,
+              unitPrice: unitPaise / 100,
+              lineTotalPaise: linePaise,
+              lineTotal: linePaise / 100,
+              explicitPrice: true,
+              priceUnknown: linePaise <= 0,
+              priceReason: undefined,
+              pendingClarification: false,
+              quoteError: null,
+              quantityConfirmed: nextQtyConfirmed,
+            };
+          }
 
-      if (patch.quantityConfirmed !== undefined && patch.qty === undefined) {
-        return {
-          ...row,
-          quantityConfirmed: nextQtyConfirmed,
-        };
-      }
+          if (patch.quantityConfirmed !== undefined && patch.qty === undefined) {
+            return {
+              ...row,
+              quantityConfirmed: nextQtyConfirmed,
+            };
+          }
 
-      const priced = calculateRowPrice(row.item, nextQty, row.unit, priceListRef.current, lexiconRef.current);
-      return {
-        ...row,
-        qty: nextQty,
-        displayQty: undefined,
-        unitPrice: priced.unitPrice,
-        unitPricePaise: Math.round(priced.unitPrice * 100),
-        lineTotal: priced.lineTotal,
-        lineTotalPaise: Math.round(priced.lineTotal * 100),
-        priceUnknown: priced.priceUnknown,
-        priceReason: priced.priceReason,
-        explicitPrice: false,
-        quantityConfirmed: nextQtyConfirmed,
-      };
-    });
-    setLiveBillRows(nextRows);
-    void requoteBillRows(nextRows);
+          const priced = calculateRowPrice(
+            row.item,
+            nextQty,
+            row.unit,
+            priceListRef.current,
+            lexiconRef.current
+          );
+          return {
+            ...row,
+            qty: nextQty,
+            displayQty: undefined,
+            unitPrice: priced.unitPrice,
+            unitPricePaise: Math.round(priced.unitPrice * 100),
+            lineTotal: priced.lineTotal,
+            lineTotalPaise: Math.round(priced.lineTotal * 100),
+            priceUnknown: priced.priceUnknown,
+            priceReason: priced.priceReason,
+            explicitPrice: false,
+            quantityConfirmed: nextQtyConfirmed,
+          };
+        })
+      )
+    );
+    void requoteBillRows(next.rows);
   };
 
   const handleAddManualItem = (spec: { catalogItem: CatalogItemRecord; qty: number; unit: string }) => {
@@ -2869,30 +3070,28 @@ export function App() {
           ? Math.round(spec.catalogItem.default_price_inr * 100)
           : 0;
     const estPaise = unitPricePaise > 0 ? Math.round(unitPricePaise * spec.qty) : 0;
-    const newRow: LiveBillRow = {
-      id: generateKey(),
-      item: spec.catalogItem.name_en,
-      tamilLabel: spec.catalogItem.name_ta || spec.catalogItem.name_en,
-      qty: spec.qty,
-      unit: spec.unit || spec.catalogItem.unit,
-      catalogItemId: spec.catalogItem.id,
-      unitPricePaise,
-      unitPrice: unitPricePaise / 100,
-      lineTotalPaise: estPaise,
-      lineTotal: estPaise / 100,
-      priceUnknown: unitPricePaise <= 0,
-      priceReason: unitPricePaise <= 0 ? 'unknown_item' : undefined,
-    };
-    const nextRows = [...liveBillRowsRef.current, newRow];
-    setLiveBillRows(nextRows);
-    void requoteBillRows(nextRows);
+    const next = commitBillDraftState((state) =>
+      applyAddItemsToBill(state, [
+        {
+          canonical_item: spec.catalogItem.name_en,
+          tamil_label: spec.catalogItem.name_ta || spec.catalogItem.name_en,
+          quantity: spec.qty,
+          unit: spec.unit || spec.catalogItem.unit,
+          catalog_item_id: spec.catalogItem.id,
+          unit_price_paise: unitPricePaise,
+          amount_paise: estPaise,
+          price_unknown: unitPricePaise <= 0,
+          price_reason: unitPricePaise <= 0 ? 'unknown_item' : undefined,
+        },
+      ])
+    );
+    void requoteBillRows(next.rows);
   };
 
   const handleRemoveBillRow = (rowId: string) => {
     invalidateDraftConfirmation();
     setLiveBillTotalOverride(null);
-    const nextRows = liveBillRowsRef.current.filter((r) => r.id !== rowId);
-    setLiveBillRows(nextRows);
+    commitBillDraftState((state) => removeBillDraftRow(state, rowId));
   };
 
   const handlePaymentModeSelect = (mode: PaymentMode) => {
@@ -3010,13 +3209,30 @@ export function App() {
       ? Math.round(dashboard.total_pending_credit_inr * 100)
       : null);
 
-  const activeVoiceConversation = liveTalkEnabled
-    ? liveTalk.conversationActive
-    : voice.conversationActive;
-  const activeVoiceState = liveTalkEnabled ? liveTalk.state : voice.state;
-  const activeTapeWords = liveTalkEnabled ? liveTalk.tapeWords : voice.tapeWords;
-  const activeWaveformBars = liveTalkEnabled ? liveTalk.waveformBars : voice.waveformBars;
-  const activeSpeechError = liveTalkEnabled ? liveTalk.speechError : voice.speechError;
+  const activeVoiceState =
+    micEngine === 'live'
+      ? liveTalk.state
+      : micEngine === 'browser'
+        ? voice.state
+        : 'idle';
+  const activeTapeWords =
+    micEngine === 'live'
+      ? liveTalk.tapeWords
+      : micEngine === 'browser'
+        ? voice.tapeWords
+        : [];
+  const activeWaveformBars =
+    micEngine === 'live'
+      ? liveTalk.waveformBars
+      : micEngine === 'browser'
+        ? voice.waveformBars
+        : [];
+  const isPrimaryMicActive = micEngine !== 'none';
+  const primaryMicSpec = getBillingMicLabel(micVisualState, micEngine);
+  const primaryMicActionLabel =
+    micVisualState === 'failure' && micFallbackReady && voice.micSupported
+      ? 'உலாவி குரல்'
+      : primaryMicSpec.actionTa;
 
   // Distinct visible flow state (pure Tamil labels)
   const currentFlowStage: FlowStage =
@@ -3291,19 +3507,21 @@ export function App() {
                     </div>
                   </section>
 
-                  {/* Primary Live-Only Voice Card (single toggle starts/stops Live immediately) */}
+                  {/* Single Primary Billing Mic Card (Live default + explicit browser fallback on same control) */}
                   <section
                     aria-label="Live Voice Assistant"
                     data-testid="live-primary-card"
                     className={`khata-card rounded-2xl p-4 space-y-3 border-2 transition-colors ${
-                      liveTalkEnabled
+                      isPrimaryMicActive
                         ? 'border-[#15803D] bg-[#F4FBF6]'
-                        : 'border-[#C7B797] bg-[#FFFDF5]'
+                        : micVisualState === 'failure'
+                          ? 'border-[#FCA5A5] bg-[#FFFDF5]'
+                          : 'border-[#C7B797] bg-[#FFFDF5]'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span
                             id="live-talk-label"
                             className="text-[19px] font-extrabold text-[#1C1917] leading-tight"
@@ -3312,32 +3530,50 @@ export function App() {
                           </span>
                           <span
                             data-testid="live-status-pill"
-                            className={`rounded-lg border px-2 py-0.5 text-[12px] font-extrabold ${flowBadge.tone}`}
+                            className={`rounded-lg border px-2 py-0.5 text-[12px] font-extrabold ${
+                              micVisualState === 'failure'
+                                ? 'bg-[#FEE2E2] text-[#991B1B] border-[#FCA5A5]'
+                                : micVisualState === 'listening'
+                                  ? 'bg-[#DCFCE7] text-[#166534] border-[#86EFAC]'
+                                  : micVisualState === 'connecting'
+                                    ? 'bg-[#E0F2FE] text-[#075985] border-[#38BDF8]'
+                                    : 'bg-[#FAF5E6] text-[#574C3F] border-[#C7B797]'
+                            }`}
                           >
-                            {flowBadge.label}
+                            {primaryMicSpec.ta}
                           </span>
+                          {primaryMicSpec.engineBadgeTa && (
+                            <span
+                              data-testid="billing-mic-engine-badge"
+                              className="rounded-lg border border-[#D99B00] bg-[#FEF9E7] px-2 py-0.5 text-[11px] font-extrabold text-[#92400E]"
+                            >
+                              {primaryMicSpec.engineBadgeTa}
+                            </span>
+                          )}
                         </div>
-                        <p className="text-[13px] font-semibold text-[#574C3F] mt-0.5">
-                          {liveTalkEnabled
-                            ? 'பொருட்கள் பேசப் பேச பில் தானாக சேரும்'
-                            : 'இயக்கி பேசினால் பில் தானாக உருவாகும்'}
+                        <p className="text-[13px] font-semibold text-[#574C3F] mt-1">
+                          {micEngine === 'browser'
+                            ? 'உலாவி குரல் வழியாக பொருட்களைச் சொல்லுங்கள்'
+                            : isPrimaryMicActive
+                              ? 'பொருட்கள் பேசப் பேச பில் தானாக சேரும்'
+                              : 'இயக்கி பேசினால் பில் தானாக உருவாகும்'}
                         </p>
                       </div>
 
                       <button
                         type="button"
                         role="switch"
-                        aria-checked={liveTalkEnabled}
+                        aria-checked={isPrimaryMicActive}
                         aria-labelledby="live-talk-label"
                         data-testid="live-talk-toggle"
                         onClick={handleToggleLiveTalk}
-                        className={`min-h-[54px] min-w-[116px] shrink-0 inline-flex items-center justify-center gap-2 rounded-2xl border-2 px-4 text-[16px] font-extrabold transition active:scale-[0.98] ${
-                          liveTalkEnabled
+                        className={`w-full sm:w-auto min-h-[54px] sm:min-w-[148px] shrink-0 inline-flex items-center justify-center gap-2 rounded-2xl border-2 px-4 text-[16px] font-extrabold transition active:scale-[0.98] ${
+                          isPrimaryMicActive
                             ? 'border-[#14532D] bg-[#15803D] text-white'
                             : 'border-[#1C1917] bg-[#EAB308] text-[#1C1917]'
                         }`}
                       >
-                        {liveTalkEnabled ? (
+                        {isPrimaryMicActive ? (
                           <>
                             <Mic className="h-5 w-5" />
                             <span>நிறுத்து</span>
@@ -3345,17 +3581,17 @@ export function App() {
                         ) : (
                           <>
                             <MicOff className="h-5 w-5" />
-                            <span>தொடங்கு</span>
+                            <span>{primaryMicActionLabel}</span>
                           </>
                         )}
                       </button>
                     </div>
 
-                    {liveTalkEnabled && (
+                    {isPrimaryMicActive && (
                       <div className="rounded-xl border border-[#DFD3B8] bg-[#FFFDF5] px-3.5 py-2.5 space-y-2">
                         <div className="flex items-center justify-between gap-3">
                           <div className="flex items-end gap-1 h-6" aria-hidden="true">
-                            {liveTalk.waveformBars.map((level, idx) => (
+                            {activeWaveformBars.map((level, idx) => (
                               <span
                                 key={idx}
                                 className="w-1.5 rounded-full bg-[#15803D] transition-all duration-100"
@@ -3363,7 +3599,7 @@ export function App() {
                               />
                             ))}
                           </div>
-                          {liveTalk.state === 'speaking' && (
+                          {micEngine === 'live' && liveTalk.state === 'speaking' && (
                             <button
                               type="button"
                               onClick={liveTalk.interruptAndListen}
@@ -3374,12 +3610,12 @@ export function App() {
                           )}
                         </div>
 
-                        {liveTalk.tapeWords.length > 0 && (
+                        {activeTapeWords.length > 0 && (
                           <p
                             data-testid="live-heard-words"
                             className="text-[14px] font-bold text-[#574C3F] truncate"
                           >
-                            {liveTalk.tapeWords.map((w) => w.text).join(' ')}
+                            {activeTapeWords.map((w) => w.text).join(' ')}
                           </p>
                         )}
                       </div>
@@ -3405,7 +3641,7 @@ export function App() {
                         <button
                           type="button"
                           data-testid="live-retry-btn"
-                          onClick={handleToggleLiveTalk}
+                          onClick={startLiveEngine}
                           className="min-h-[40px] shrink-0 rounded-lg bg-[#991B1B] px-3 py-1.5 text-[13px] font-extrabold text-white"
                         >
                           மீண்டும் முயற்சி · Retry
@@ -3467,6 +3703,14 @@ export function App() {
                       disabled={parsing}
                       onQuickReply={(val) => {
                         if (
+                          pendingClarification.reason === 'disambiguate_line_replacement' &&
+                          val === 'no'
+                        ) {
+                          setPendingClarification(null);
+                          return;
+                        }
+
+                        if (
                           liveTalk.conversationActive &&
                           pendingClarification.reason === 'disambiguate_customer'
                         ) {
@@ -3492,7 +3736,11 @@ export function App() {
                             pendingClarification.reason === 'confirm_new_catalog_item')
                         ) {
                           const spec = pendingClarification.unresolved_item;
+                          const targetLineId = pendingClarification.target_line_id ?? null;
                           if (val === 'no') {
+                            if (targetLineId) {
+                              commitBillDraftState((state) => removeBillDraftRow(state, targetLineId));
+                            }
                             setPendingClarification(null);
                             liveTalk.sendText('no, skip that item');
                             return;
@@ -3511,30 +3759,32 @@ export function App() {
                                   const catalogRes = await api.getCatalog().catch(() => null);
                                   if (catalogRes?.items) mergeCatalogIntoState(catalogRes.items);
                                   invalidateDraftConfirmation();
-                                  const nextRows: LiveBillRow[] = [
-                                    ...liveBillRowsRef.current,
-                                    {
-                                      id: generateKey(),
-                                      item: saved.item.name_en,
-                                      tamilLabel: saved.item.name_ta,
-                                      qty: spec.qty,
-                                      unit: spec.unit || saved.item.unit,
-                                      catalogItemId: saved.item.id,
-                                      unitPrice: saved.item.default_price_inr ?? 0,
-                                      unitPricePaise: saved.item.default_price_paise ?? 0,
-                                      lineTotal: spec.explicit_price ? spec.amount_inr ?? 0 : 0,
-                                      lineTotalPaise: spec.explicit_price
-                                        ? Math.round((spec.amount_inr ?? 0) * 100)
-                                        : 0,
-                                      explicitPrice: Boolean(spec.explicit_price),
-                                      priceUnknown: !spec.explicit_price && !saved.item.default_price_paise,
-                                    },
-                                  ];
-                                  setLiveBillRows(nextRows);
-                                  void requoteBillRows(nextRows);
+                                  const next = commitBillDraftState((state) =>
+                                    applyAddItemsToBill(state, [
+                                      {
+                                        line_id: targetLineId,
+                                        canonical_item: saved.item.name_en,
+                                        tamil_label: saved.item.name_ta,
+                                        spoken_alias: alias,
+                                        quantity: spec.qty,
+                                        unit: spec.unit || saved.item.unit,
+                                        catalog_item_id: saved.item.id,
+                                        unit_price_inr: saved.item.default_price_inr ?? 0,
+                                        unit_price_paise: saved.item.default_price_paise ?? 0,
+                                        amount_paise: spec.explicit_price
+                                          ? Math.round((spec.amount_inr ?? 0) * 100)
+                                          : undefined,
+                                        line_total_inr: spec.explicit_price ? spec.amount_inr ?? 0 : 0,
+                                        explicit_price: Boolean(spec.explicit_price),
+                                        price_unknown:
+                                          !spec.explicit_price && !saved.item.default_price_paise,
+                                      },
+                                    ])
+                                  );
+                                  void requoteBillRows(next.rows);
                                   setPendingClarification(null);
                                   liveTalk.sendText(
-                                    `Confirmed: "${alias}" is ${saved.item.name_en}. Added ${spec.qty} ${spec.unit}.`
+                                    `Confirmed: "${alias}" is ${saved.item.name_en}. Row already updated on the bill.`
                                   );
                                 } catch {
                                   void submitCommandText(val);
@@ -3570,26 +3820,27 @@ export function App() {
                                   spec.explicit_price && typeof spec.amount_inr === 'number'
                                     ? Math.round(spec.amount_inr * 100)
                                     : 0;
-                                const nextRows: LiveBillRow[] = [
-                                  ...liveBillRowsRef.current,
-                                  {
-                                    id: generateKey(),
-                                    item: created.item.name_en,
-                                    tamilLabel: created.item.name_ta,
-                                    qty: spec.qty,
-                                    unit: spec.unit || created.item.unit,
-                                    catalogItemId: created.item.id,
-                                    unitPricePaise: perUnitPaise ?? 0,
-                                    unitPrice: (perUnitPaise ?? 0) / 100,
-                                    lineTotalPaise: rowPaise,
-                                    lineTotal: rowPaise / 100,
-                                    explicitPrice: Boolean(spec.explicit_price),
-                                    priceUnknown: rowPaise <= 0,
-                                    priceReason: rowPaise <= 0 ? 'unknown_item' : undefined,
-                                  },
-                                ];
-                                setLiveBillRows(nextRows);
-                                void requoteBillRows(nextRows);
+                                const next = commitBillDraftState((state) =>
+                                  applyAddItemsToBill(state, [
+                                    {
+                                      line_id: targetLineId,
+                                      canonical_item: created.item.name_en,
+                                      tamil_label: created.item.name_ta,
+                                      spoken_alias: spec.spoken_phrase,
+                                      quantity: spec.qty,
+                                      unit: spec.unit || created.item.unit,
+                                      catalog_item_id: created.item.id,
+                                      unit_price_paise: perUnitPaise ?? 0,
+                                      unit_price_inr: (perUnitPaise ?? 0) / 100,
+                                      amount_paise: rowPaise,
+                                      line_total_inr: rowPaise / 100,
+                                      explicit_price: Boolean(spec.explicit_price),
+                                      price_unknown: rowPaise <= 0,
+                                      price_reason: rowPaise <= 0 ? 'unknown_item' : undefined,
+                                    },
+                                  ])
+                                );
+                                void requoteBillRows(next.rows);
                                 setPendingClarification(null);
                                 liveTalk.sendText(
                                   rowPaise > 0
@@ -3763,13 +4014,14 @@ export function App() {
                       }}
                       onUpdateRow={handleUpdateBillRow}
                       onRemoveRow={handleRemoveBillRow}
+                      onRetryQuote={() => void requoteBillRows(liveBillRowsRef.current)}
                       onAddManualItem={handleAddManualItem}
                       onClearBill={resetLiveBillDraft}
                       onSaveBill={() => void openConfirmForLiveBill()}
                     />
                   </div>
 
-                  {/* Secondary Fallback: Manual entry (hidden by default; auto-expands when Live fails) */}
+                  {/* Secondary Fallback: Typing Only ("டைப் செய்ய / Type instead" — zero duplicate mic) */}
                   <div className="space-y-2.5">
                     <button
                       type="button"
@@ -3782,7 +4034,7 @@ export function App() {
                           : 'border-[#DFD3B8] bg-[#FAF5E6] text-[#574C3F]'
                       }`}
                     >
-                      <span>கைமுறை உள்ளீடு · Manual entry</span>
+                      <span>டைப் செய்ய / Type instead</span>
                       {manualEntryOpen ? (
                         <ChevronUp className="h-4 w-4 shrink-0" />
                       ) : (
@@ -3795,26 +4047,7 @@ export function App() {
                         data-testid="manual-entry-panel"
                         className="space-y-3 rounded-2xl border border-[#DFD3B8] bg-[#FAF5E6]/70 p-3"
                       >
-                        {/* Preserved Push-to-Talk fallback (only rendered inside Manual entry) */}
-                        <BillTapeVoice
-                          conversationActive={activeVoiceConversation}
-                          state={activeVoiceState}
-                          tapeWords={activeTapeWords}
-                          waveformBars={activeWaveformBars}
-                          micSupported={voice.micSupported}
-                          disabledReason={voice.disabledReason}
-                          speechError={activeSpeechError}
-                          hasDraftToSave={liveBillRows.length > 0 || Boolean(activeDraft)}
-                          onStartConversation={handleStartVoice}
-                          onEndConversation={handleEndConversation}
-                          onInterruptAndListen={
-                            liveTalkEnabled ? liveTalk.interruptAndListen : voice.interruptAndListen
-                          }
-                          onCancelUtterance={handlePillCancel}
-                          onConfirmNow={handlePillConfirmNow}
-                        />
-
-                        {/* Preserved Typed Input Backup */}
+                        {/* Typed Input Backup (text input + send button ONLY; no second mic) */}
                         <form
                           onSubmit={handleFormSubmit}
                           className="khata-card rounded-2xl p-3 flex items-center gap-2"
@@ -3951,6 +4184,7 @@ export function App() {
                       }}
                       onUpdateRow={handleUpdateBillRow}
                       onRemoveRow={handleRemoveBillRow}
+                      onRetryQuote={() => void requoteBillRows(liveBillRowsRef.current)}
                       onAddManualItem={handleAddManualItem}
                       onClearBill={resetLiveBillDraft}
                       onSaveBill={() => void openConfirmForLiveBill()}

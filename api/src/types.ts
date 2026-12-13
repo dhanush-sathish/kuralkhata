@@ -323,6 +323,7 @@ export interface PendingClarification {
     | 'confirm_new_customer'
     | 'confirm_catalog_suggestion'
     | 'confirm_new_catalog_item'
+    | 'disambiguate_line_replacement'
     | 'missing_amount'
     | 'missing_price'
     | 'conflicting_amount'
@@ -337,6 +338,17 @@ export interface PendingClarification {
   resolved_actions: ResolvedAction[];
   candidates?: CustomerCandidate[];
   target_item?: string | null;
+  target_line_id?: string | null;
+  replacement_target_query?: string | null;
+  replacement_explicit_qty?: number | null;
+  replacement_explicit_unit?: string | null;
+  line_candidates?: Array<{
+    id: string;
+    item: string;
+    tamil_label?: string;
+    qty: number;
+    unit: string;
+  }>;
   unresolved_item?: PendingUnresolvedCatalogItem;
   remaining_unresolved_items?: PendingUnresolvedCatalogItem[];
   catalog_suggestion?: CatalogSuggestionInfo | null;

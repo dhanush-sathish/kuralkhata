@@ -14,12 +14,18 @@ import {
   type ShopSessionClaims,
 } from '../services/auth.js';
 import {
+  parseBrandCorrectionUtterance,
+  resolveReplacementTargetLine,
+  type OpenBillLineRef,
+} from '../services/brandCorrection.js';
+import {
   addCatalogAlias,
   createCatalogItemWithAlias,
   deleteCatalogItem,
   importCatalogPrices,
   listCatalogAuditLog,
   listCatalogItems,
+  matchCatalogCandidates,
   recordCatalogAudit,
   updateCatalogItem,
   type CatalogItemRecord,
@@ -1082,6 +1088,279 @@ export function createApiRouter(deps: RouterDeps): express.Router {
         : textStr;
 
       const { shopContext, catalogItems } = await buildShopParseContext(pool, shopId);
+
+      // Parse open bill lines from client context for spoken/typed brand corrections
+      const rawOpenLines = Array.isArray(context?.open_bill_lines)
+        ? (context.open_bill_lines as Array<Record<string, unknown>>)
+        : [];
+      const openBillLines: OpenBillLineRef[] = rawOpenLines
+        .map((r) => ({
+          id:
+            typeof r.id === 'string' && r.id.trim()
+              ? r.id.trim()
+              : typeof r.line_id === 'string' && r.line_id.trim()
+                ? r.line_id.trim()
+                : '',
+          item:
+            typeof r.item === 'string' && r.item.trim()
+              ? r.item.trim()
+              : typeof r.canonical_item === 'string' && r.canonical_item.trim()
+                ? r.canonical_item.trim()
+                : '',
+          tamil_label:
+            typeof r.tamil_label === 'string' && r.tamil_label.trim()
+              ? r.tamil_label.trim()
+              : typeof r.name_ta === 'string' && r.name_ta.trim()
+                ? r.name_ta.trim()
+                : undefined,
+          qty: Number(r.qty ?? r.quantity ?? 1),
+          unit: typeof r.unit === 'string' && r.unit.trim() ? r.unit.trim() : 'unit',
+          catalog_item_id: typeof r.catalog_item_id === 'number' ? r.catalog_item_id : null,
+          price_unknown: Boolean(r.price_unknown),
+        }))
+        .filter((l) => l.id && l.item && Number.isFinite(l.qty) && l.qty > 0);
+
+      const buildReplaceItemResponse = (
+        targetLine: OpenBillLineRef,
+        targetQuery: string,
+        explicitQty: number | null,
+        explicitUnit: string | null
+      ) => {
+        const nextQty = explicitQty ?? targetLine.qty;
+        const nextUnit = explicitUnit ?? targetLine.unit;
+        const matched = matchCatalogCandidates(targetQuery, catalogItems, 5);
+
+        if (matched.tier === 'high' && matched.top) {
+          const quote = quoteBillDraft(
+            [
+              {
+                item: matched.top.item.name_en,
+                qty: nextQty,
+                unit: nextUnit,
+                catalog_item_id: matched.top.item.id,
+              },
+            ],
+            catalogItems
+          );
+          const line = quote.items[0];
+          return {
+            status: 'replace_item',
+            parser_mode: 'rules',
+            notice: config.geminiApiKey ? null : BASIC_MODE_NOTICE,
+            transcript: textForExtract.trim() || null,
+            message_ta: `${matched.top.item.name_ta} என மாற்றப்பட்டது.`,
+            message_en: `Updated line to ${matched.top.item.name_en}.`,
+            actions: [],
+            cancellations: [],
+            pending: null,
+            replacement: {
+              target_line_id: targetLine.id,
+              target_item: targetLine.item,
+              item: {
+                ...line,
+                canonical_item: line.item,
+                quantity: line.qty,
+                tamil_label: matched.top.item.name_ta,
+                catalog_item_id: matched.top.item.id,
+              },
+              needs_price: Boolean(line.price_unknown),
+            },
+          };
+        }
+
+        // Unknown brand SKU: replace the SAME line with unpriced pending row ("விலை தேவை / Price needed")
+        const unknownLine = {
+          item: targetQuery,
+          tamil_label: targetQuery,
+          qty: nextQty,
+          unit: nextUnit,
+          catalog_item_id: null,
+          price_unknown: true,
+          amount_inr: 0,
+          amount_paise: 0,
+        };
+        return {
+          status: 'replace_item',
+          parser_mode: 'rules',
+          notice: config.geminiApiKey ? null : BASIC_MODE_NOTICE,
+          transcript: textForExtract.trim() || null,
+          message_ta: `"${targetQuery}" விலை தேவை. ஒரு ${nextUnit} விலை எவ்வளவு ரூபாய்?`,
+          message_en: `"${targetQuery}" needs a price. How many rupees per ${nextUnit}?`,
+          actions: [],
+          cancellations: [],
+          pending: {
+            action_index: 0,
+            reason: 'missing_price',
+            draft: {
+              intent: 'general_sale',
+              items: [unknownLine],
+              confidence: 1,
+              raw_clause: textForExtract,
+            },
+            remaining_drafts: [],
+            resolved_actions: [],
+            target_item: targetQuery,
+            target_line_id: targetLine.id,
+            question_ta: `"${targetQuery}" (${nextQty} ${nextUnit}) விலை பட்டியலில் இல்லை. ஒரு ${nextUnit} எவ்வளவு ரூபாய்?`,
+            question_en: `"${targetQuery}" is not priced yet. What is the price per ${nextUnit} in Rs?`,
+            quick_replies: [
+              { label: '₹15', value: '15' },
+              { label: '₹20', value: '20' },
+              { label: '₹30', value: '30' },
+              { label: 'வேண்டாம் · Cancel', value: 'no' },
+            ],
+          } satisfies PendingClarification,
+          replacement: {
+            target_line_id: targetLine.id,
+            target_item: targetLine.item,
+            item: unknownLine,
+            needs_price: true,
+          },
+        };
+      };
+
+      // Handle follow-up answer to disambiguate_line_replacement
+      if (effectivePending?.reason === 'disambiguate_line_replacement') {
+        if (isCancelReply) {
+          res.json({
+            status: 'cancelled',
+            parser_mode: 'rules',
+            notice: null,
+            transcript: textStr.trim() || null,
+            message_ta: 'மாற்றம் ரத்து செய்யப்பட்டது.',
+            message_en: 'Line replacement cancelled.',
+            actions: [],
+            cancellations: [],
+            pending: null,
+          });
+          return;
+        }
+        const candidates = effectivePending.line_candidates ?? openBillLines;
+        let pickedLine: OpenBillLineRef | null = null;
+        let targetQuery = effectivePending.replacement_target_query || '';
+        const explicitReply = textStr.trim().match(/^replace_line:([^:]+)(?::(.+))?$/);
+        if (explicitReply) {
+          pickedLine = candidates.find((c) => c.id === explicitReply[1]) ?? null;
+          if (explicitReply[2]?.trim()) {
+            targetQuery = explicitReply[2].trim();
+          }
+        } else {
+          const numPick = textStr.trim().match(/^#?(\d+)$/);
+          if (numPick) {
+            const idx = Number(numPick[1]) - 1;
+            if (idx >= 0 && idx < candidates.length) {
+              pickedLine = candidates[idx];
+            }
+          } else {
+            const lowerReply = textStr.trim().toLowerCase();
+            pickedLine =
+              candidates.find(
+                (c) =>
+                  c.item.toLowerCase().includes(lowerReply) ||
+                  (c.tamil_label && c.tamil_label.toLowerCase().includes(lowerReply))
+              ) ?? null;
+          }
+        }
+        if (pickedLine && targetQuery) {
+          res.json(
+            buildReplaceItemResponse(
+              pickedLine,
+              targetQuery,
+              effectivePending.replacement_explicit_qty ?? null,
+              effectivePending.replacement_explicit_unit ?? null
+            )
+          );
+          return;
+        }
+        res.json({
+          status: 'needs_clarification',
+          parser_mode: 'rules',
+          notice: null,
+          transcript: textStr.trim() || null,
+          message_ta: effectivePending.question_ta,
+          message_en: effectivePending.question_en,
+          actions: [],
+          cancellations: [],
+          pending: effectivePending,
+        });
+        return;
+      }
+
+      // Check for spoken/typed brand correction when open bill lines exist (including while payment mode is still unselected)
+      if (
+        (!effectivePending || effectivePending.reason === 'missing_payment_mode') &&
+        openBillLines.length > 0 &&
+        textForExtract.trim()
+      ) {
+        const parsedCorr = parseBrandCorrectionUtterance(textForExtract);
+        if (parsedCorr) {
+          const targetRes = resolveReplacementTargetLine(
+            openBillLines,
+            {
+              sourceQuery: parsedCorr.sourceQuery,
+              targetQuery: parsedCorr.targetQuery,
+            },
+            catalogItems
+          );
+          if (targetRes.status === 'resolved') {
+            res.json(
+              buildReplaceItemResponse(
+                targetRes.line,
+                parsedCorr.targetQuery,
+                parsedCorr.explicitQty,
+                parsedCorr.explicitUnit
+              )
+            );
+            return;
+          }
+          if (targetRes.status === 'ambiguous') {
+            const pendingDisambig: PendingClarification = {
+              action_index: 0,
+              reason: 'disambiguate_line_replacement',
+              draft: {
+                intent: 'general_sale',
+                items: [],
+                confidence: 1,
+                raw_clause: textForExtract,
+              },
+              remaining_drafts: [],
+              resolved_actions: [],
+              replacement_target_query: parsedCorr.targetQuery,
+              replacement_explicit_qty: parsedCorr.explicitQty,
+              replacement_explicit_unit: parsedCorr.explicitUnit,
+              line_candidates: targetRes.candidates.map((c) => ({
+                id: c.id,
+                item: c.item,
+                tamil_label: c.tamil_label,
+                qty: c.qty,
+                unit: c.unit,
+              })),
+              question_ta: targetRes.question_ta,
+              question_en: targetRes.question_en,
+              quick_replies: [
+                ...targetRes.candidates.map((c) => ({
+                  label: `${c.tamil_label || c.item} (${c.qty} ${c.unit})`,
+                  value: `replace_line:${c.id}:${parsedCorr.targetQuery}`,
+                })),
+                { label: 'வேண்டாம் · Cancel', value: 'no' },
+              ],
+            };
+            res.json({
+              status: 'needs_clarification',
+              parser_mode: 'rules',
+              notice: config.geminiApiKey ? null : BASIC_MODE_NOTICE,
+              transcript: textForExtract.trim() || null,
+              message_ta: targetRes.question_ta,
+              message_en: targetRes.question_en,
+              actions: [],
+              cancellations: [],
+              pending: pendingDisambig,
+            });
+            return;
+          }
+        }
+      }
+
       let extraction: ParseExtractionResult;
       if (effectivePending) {
         extraction = {

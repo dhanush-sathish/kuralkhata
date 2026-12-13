@@ -30,6 +30,7 @@ interface LiveBillLedgerProps {
     patch: { qty?: number; lineTotalPaise?: number; lineTotal?: number; quantityConfirmed?: boolean }
   ) => void;
   onRemoveRow: (rowId: string) => void;
+  onRetryQuote?: () => void;
   onAddManualItem?: (item: { catalogItem: CatalogItemRecord; qty: number; unit: string }) => void;
   onClearBill: () => void;
   onSaveBill: () => void;
@@ -58,6 +59,7 @@ export function LiveBillLedger({
   onProposedCustomerChange,
   onUpdateRow,
   onRemoveRow,
+  onRetryQuote,
   onAddManualItem,
   onClearBill,
   onSaveBill,
@@ -69,6 +71,11 @@ export function LiveBillLedger({
   const [manualQty, setManualQty] = useState<string>('1');
   const [manualUnit, setManualUnit] = useState<string>('kg');
   const [editingProposed, setEditingProposed] = useState(false);
+  const [isPickingCustomer, setIsPickingCustomer] = useState(false);
+  const [priorCustomerSnapshot, setPriorCustomerSnapshot] = useState<{
+    customerId: number | null;
+    proposed: ProposedNewCustomer | null;
+  } | null>(null);
 
   if (rows.length === 0) return null;
 
@@ -261,9 +268,9 @@ export function LiveBillLedger({
               }`}
               data-testid="live-bill-row"
             >
-              <div className="flex items-end gap-1">
-                <div className="min-w-0">
-                  <div className="text-[19px] font-extrabold text-[#1C1917] leading-snug">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <div className="text-[19px] font-extrabold text-[#1C1917] leading-snug break-words">
                     {row.tamilLabel}
                   </div>
                   <div className="text-[13px] font-semibold text-[#574C3F] flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
@@ -282,30 +289,19 @@ export function LiveBillLedger({
                         unit assumed
                       </span>
                     )}
-                    {isMissingPrice && (
-                      <span className="text-[11px] font-extrabold text-[#B45309]">
-                        ·{' '}
-                        {row.priceReason === 'unit_mismatch'
-                          ? 'அலகு பொருந்தவில்லை / Unit mismatch'
-                          : 'விலை தேவை / Price needed'}
+                    {row.quoteError && (
+                      <span
+                        data-testid="row-quote-error"
+                        className="text-[11px] font-bold text-[#991B1B]"
+                      >
+                        · {row.quoteError}
                       </span>
                     )}
                   </div>
                 </div>
 
-                <span className="dotted-leader" aria-hidden="true" />
-
                 <div className="shrink-0 flex items-center gap-1.5">
-                  {isMissingPrice ? (
-                    <button
-                      type="button"
-                      onClick={() => beginEditRow(row)}
-                      data-testid="row-price-unknown-btn"
-                      className="min-h-[40px] rounded-lg border border-[#D99B00] bg-[#FEF3C7] px-2.5 text-[14px] font-extrabold text-[#92400E]"
-                    >
-                      விலை தேவை
-                    </button>
-                  ) : (
+                  {!isMissingPrice && (
                     <span className="font-slab tabular-nums text-[22px] font-bold text-[#1C1917]">
                       ₹{formatPaiseDisplay(rowPaise)}
                     </span>
@@ -328,6 +324,33 @@ export function LiveBillLedger({
                   </button>
                 </div>
               </div>
+
+              {(isMissingPrice || (row.quoteError && onRetryQuote)) && (
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                  {isMissingPrice && (
+                    <button
+                      type="button"
+                      onClick={() => beginEditRow(row)}
+                      data-testid="row-price-unknown-btn"
+                      className="min-h-[40px] rounded-xl border border-[#D99B00] bg-[#FEF3C7] px-3 py-1.5 text-[13px] font-extrabold text-[#92400E]"
+                    >
+                      {row.priceReason === 'unit_mismatch'
+                        ? 'அலகு பொருந்தவில்லை / Unit mismatch'
+                        : 'விலை தேவை / Price needed'}
+                    </button>
+                  )}
+                  {row.quoteError && onRetryQuote && (
+                    <button
+                      type="button"
+                      onClick={onRetryQuote}
+                      data-testid="retry-quote-btn"
+                      className="min-h-[40px] rounded-xl border border-[#D99B00] bg-[#FFFDF5] px-3 py-1.5 text-[12px] font-extrabold text-[#92400E]"
+                    >
+                      மீண்டும் · Retry
+                    </button>
+                  )}
+                </div>
+              )}
 
               {needsQtyCheck && (
                 <div
@@ -390,6 +413,7 @@ export function LiveBillLedger({
                     </label>
                     <input
                       id={`price-${row.id}`}
+                      data-testid="row-price-input"
                       type="number"
                       step="0.01"
                       min="0.01"
@@ -400,6 +424,7 @@ export function LiveBillLedger({
                     />
                     <button
                       type="button"
+                      data-testid="row-price-save"
                       onClick={() => commitPriceEdit(row.id)}
                       className="min-h-[44px] px-3 rounded-xl bg-[#15803D] text-white font-bold text-[14px]"
                     >
@@ -478,35 +503,85 @@ export function LiveBillLedger({
         </div>
 
         {paymentMode === 'credit' && (
-          <div className="space-y-2">
-            {/* Editable Proposed New Customer Chip (Tamil + English + optional area; NO phone required) */}
-            {(proposedCustomer || newCustomerName) && !selectedCustomerId && (
+          <div className="space-y-2" data-testid="credit-customer-section">
+            {/* Single Credit Customer Summary Card when resolved (existing OR proposed new customer) */}
+            {(selectedCust || effectiveNewCustomerName) && !isPickingCustomer ? (
               <div
-                data-testid="proposed-customer-chip"
-                className="rounded-xl border border-[#D99B00] bg-[#FEF9E7] p-3 space-y-2"
+                data-testid={
+                  !selectedCust && (proposedCustomer || newCustomerName)
+                    ? 'proposed-customer-chip'
+                    : 'credit-customer-summary'
+                }
+                className={`rounded-xl border p-3 space-y-2 ${
+                  selectedCust
+                    ? 'border-[#C7B797] bg-[#FFFDF5]'
+                    : 'border-[#D99B00] bg-[#FEF9E7]'
+                }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-[14px] font-extrabold text-[#1C1917]">
-                    <UserPlus className="h-4 w-4 text-[#92400E]" />
-                    <span>
-                      புதிய வாடிக்கையாளர்:{' '}
-                      {proposedCustomer?.name_ta || newCustomerName} (
-                      {proposedCustomer?.name_en || newCustomerName}
-                      {proposedCustomer?.area ? ` · ${proposedCustomer.area}` : ''})
-                    </span>
+                <div
+                  data-testid="credit-customer-summary-card"
+                  className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-[15px] font-extrabold text-[#1C1917] leading-snug">
+                      {!selectedCust && <UserPlus className="h-4 w-4 shrink-0 text-[#92400E]" />}
+                      <span className="break-words">
+                        {selectedCust
+                          ? `${selectedCust.name_ta} (${selectedCust.name})`
+                          : `புதிய வாடிக்கையாளர்: ${proposedCustomer?.name_ta || newCustomerName}`}
+                      </span>
+                    </div>
+                    <p className="text-[12px] font-semibold text-[#574C3F] mt-0.5">
+                      {selectedCust
+                        ? `#${selectedCust.id}${selectedCust.area ? ` · ${selectedCust.area}` : ''} · நிலுவை ₹${formatPaiseDisplay(
+                            typeof selectedCust.balance_paise === 'number'
+                              ? selectedCust.balance_paise
+                              : selectedCust.balance_inr * 100
+                          )}`
+                        : `${proposedCustomer?.name_en || newCustomerName}${
+                            proposedCustomer?.area ? ` · ${proposedCustomer.area}` : ''
+                          } · கடன் வாடிக்கையாளர்`}
+                    </p>
                   </div>
-                  {onProposedCustomerChange && (
+                  <div className="shrink-0 flex flex-wrap items-center gap-2">
+                    {!selectedCust && onProposedCustomerChange && (
+                      <button
+                        type="button"
+                        data-testid="edit-proposed-customer-btn"
+                        onClick={() => setEditingProposed((v) => !v)}
+                        className="min-h-[36px] px-2.5 rounded-lg border border-[#D99B00] bg-[#FFFDF5] text-[12px] font-extrabold text-[#92400E]"
+                      >
+                        {editingProposed ? 'Done' : 'Edit'}
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => setEditingProposed((v) => !v)}
-                      className="text-[12px] font-extrabold text-[#92400E] underline"
+                      data-testid="change-customer-btn"
+                      onClick={() => {
+                        setPriorCustomerSnapshot({
+                          customerId: selectedCustomerId,
+                          proposed: proposedCustomer
+                            ? { ...proposedCustomer }
+                            : newCustomerName
+                              ? {
+                                  name_en: newCustomerName,
+                                  name_ta: newCustomerName,
+                                  area: 'Local',
+                                  is_new: true,
+                                }
+                              : null,
+                        });
+                        setEditingProposed(false);
+                        setIsPickingCustomer(true);
+                      }}
+                      className="min-h-[36px] px-2.5 rounded-lg border border-[#C7B797] bg-[#FAF5E6] text-[12px] font-extrabold text-[#1C1917]"
                     >
-                      {editingProposed ? 'Done' : 'Edit'}
+                      மாற்று / Change
                     </button>
-                  )}
+                  </div>
                 </div>
-                {editingProposed && onProposedCustomerChange && (
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {!selectedCust && editingProposed && onProposedCustomerChange && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
                     <input
                       type="text"
                       value={proposedCustomer?.name_ta || newCustomerName || ''}
@@ -552,34 +627,70 @@ export function LiveBillLedger({
                   </div>
                 )}
               </div>
-            )}
-
-            <label
-              htmlFor="live-bill-customer"
-              className="block text-[14px] font-bold text-[#1C1917]"
-            >
-              வாடிக்கையாளர் · Select Customer
-            </label>
-            <select
-              id="live-bill-customer"
-              value={selectedCustomerId ?? ''}
-              onChange={(e) => onCustomerChange(e.target.value ? Number(e.target.value) : null)}
-              className="w-full min-h-[52px] rounded-xl border border-[#C7B797] bg-[#FFFDF5] px-3 py-2 text-[16px] font-bold text-[#1C1917]"
-            >
-              <option value="">
-                {effectiveNewCustomerName
-                  ? `-- புதிய வாடிக்கையாளர்: ${effectiveNewCustomerName} --`
-                  : '-- தேர்ந்தெடு / Choose customer --'}
-              </option>
-              {customers.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name_ta} ({c.name} #{c.id} · {c.area}) — ₹
-                  {formatPaiseDisplay(
-                    typeof c.balance_paise === 'number' ? c.balance_paise : c.balance_inr * 100
+            ) : (
+              /* Customer Picker: shown ONLY when credit customer is unresolved OR user explicitly tapped Change */
+              <div data-testid="credit-customer-picker" className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="live-bill-customer"
+                    className="block text-[14px] font-bold text-[#1C1917]"
+                  >
+                    வாடிக்கையாளர் · Select Customer
+                  </label>
+                  {isPickingCustomer && priorCustomerSnapshot && (
+                    <button
+                      type="button"
+                      data-testid="cancel-customer-change-btn"
+                      onClick={() => {
+                        if (priorCustomerSnapshot.customerId) {
+                          onCustomerChange(priorCustomerSnapshot.customerId);
+                        } else if (priorCustomerSnapshot.proposed && onProposedCustomerChange) {
+                          onProposedCustomerChange(priorCustomerSnapshot.proposed);
+                        }
+                        setIsPickingCustomer(false);
+                        setPriorCustomerSnapshot(null);
+                      }}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-[#C7B797] bg-[#FFFDF5] text-[12px] font-extrabold text-[#574C3F]"
+                    >
+                      ரத்து / Cancel
+                    </button>
                   )}
-                </option>
-              ))}
-            </select>
+                </div>
+                <select
+                  id="live-bill-customer"
+                  value={selectedCustomerId ?? ''}
+                  onChange={(e) => {
+                    const nextId = e.target.value ? Number(e.target.value) : null;
+                    if (nextId) {
+                      onCustomerChange(nextId);
+                      setIsPickingCustomer(false);
+                      setPriorCustomerSnapshot(null);
+                    } else if (isPickingCustomer && priorCustomerSnapshot?.proposed && onProposedCustomerChange) {
+                      onProposedCustomerChange(priorCustomerSnapshot.proposed);
+                      setIsPickingCustomer(false);
+                      setPriorCustomerSnapshot(null);
+                    } else {
+                      onCustomerChange(null);
+                    }
+                  }}
+                  className="w-full min-h-[52px] rounded-xl border border-[#C7B797] bg-[#FFFDF5] px-3 py-2 text-[16px] font-bold text-[#1C1917]"
+                >
+                  <option value="">
+                    {effectiveNewCustomerName
+                      ? `-- புதிய வாடிக்கையாளர்: ${effectiveNewCustomerName} --`
+                      : '-- தேர்ந்தெடு / Choose customer --'}
+                  </option>
+                  {customers.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name_ta} ({c.name} #{c.id} · {c.area}) — ₹
+                      {formatPaiseDisplay(
+                        typeof c.balance_paise === 'number' ? c.balance_paise : c.balance_inr * 100
+                      )}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
         )}
 
