@@ -1568,13 +1568,19 @@ export function App() {
       awaitingPaymentMethodRef.current = false;
       setAwaitingPaymentMethod(false);
       setLiveBillPaymentMode(effect.mode);
-      void openConfirmForLiveBillRef.current(
-        rows,
-        effect.mode,
-        effect.mode === 'credit' ? liveBillCustomerIdRef.current : null,
-        effect.mode === 'credit' ? proposedCustomerRef.current : null,
-        liveBillTotalOverrideRef.current
-      );
+      void (async () => {
+        const opened = await openConfirmForLiveBillRef.current(
+          rows,
+          effect.mode,
+          effect.mode === 'credit' ? liveBillCustomerIdRef.current : null,
+          effect.mode === 'credit' ? proposedCustomerRef.current : null,
+          liveBillTotalOverrideRef.current
+        );
+        if (opened && effect.autoCommit && !submitLockRef.current) {
+          setLiveHelperText(LIVE_TAMIL_MESSAGES.saving);
+          await handleConfirmCommitRef.current();
+        }
+      })();
       return;
     }
 
@@ -1682,7 +1688,30 @@ export function App() {
       const addedRows = buildBillRowsFromItems(ledgerItems);
       if (addedRows.length > 0) {
         invalidateDraftConfirmation();
-        const nextRows = [...liveBillRowsRef.current, ...addedRows];
+        const existingRows = [...liveBillRowsRef.current];
+        const remainingToAdd: LiveBillRow[] = [];
+        for (const added of addedRows) {
+          const addedNameLower = added.item.trim().toLowerCase();
+          const addedTaLower = added.tamilLabel.trim().toLowerCase();
+          const pendingIdx = !added.priceUnknown
+            ? existingRows.findIndex(
+                (r) =>
+                  r.priceUnknown &&
+                  (r.item.trim().toLowerCase() === addedNameLower ||
+                    r.tamilLabel.trim().toLowerCase() === addedTaLower)
+              )
+            : -1;
+          if (pendingIdx >= 0) {
+            existingRows[pendingIdx] = {
+              ...existingRows[pendingIdx],
+              ...added,
+              id: existingRows[pendingIdx].id,
+            };
+          } else {
+            remainingToAdd.push(added);
+          }
+        }
+        const nextRows = [...existingRows, ...remainingToAdd];
         setLiveBillRows(nextRows);
         void requoteBillRows(nextRows);
       }
@@ -2086,7 +2115,7 @@ export function App() {
 
     if (payload.action === 'set_payment_mode') {
       const activeUtt = liveTalkControlRef.current?.getCurrentUtteranceId();
-      if (activeUtt && !liveVoiceCoordinatorRef.current.consumeUtterance(activeUtt)) {
+      if (activeUtt && liveVoiceCoordinatorRef.current.isUtteranceConsumed(activeUtt)) {
         return;
       }
       setSplitPaymentReview(null);

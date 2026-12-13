@@ -86,6 +86,13 @@ export const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
               spoken_alias: { type: Type.STRING },
               quantity: { type: Type.NUMBER },
               unit: { type: Type.STRING },
+              unit_price: {
+                type: Type.NUMBER,
+                nullable: true,
+                description: 'Spoken per-unit price/rate in rupees (e.g. 40 for ₹40/kg or ₹40/piece).',
+              },
+              price: { type: Type.NUMBER, nullable: true },
+              rate: { type: Type.NUMBER, nullable: true },
               explicit_price_inr: { type: Type.NUMBER, nullable: true },
             },
             required: ['canonical_item', 'spoken_alias', 'quantity', 'unit'],
@@ -412,14 +419,15 @@ export function buildLiveSystemInstruction(
     '',
     '3. புதிய பொருளைக் கற்றுக்கொள்ளுதல்:',
     '   - பட்டியலில் இல்லாத பொருள் கேட்டால் (உதா: "गोधुमा 1 kg" -> கோதுமை) ஒருபோதும் யூகிக்க வேண்டாம், ₹50 என நினைக்க வேண்டாம்.',
-    '   - `propose_new_product` கருவியை அழைத்து, "இது புதிய பொருள். கோதுமை, ஒரு கிலோ விலை எவ்வளவு?" எனத் தமிழில் கேட்கவும்.',
-    '   - கடைக்காரர் விலை சொன்னால் ("அறுபது ரூபாய்", "sixty", "साठ") உடனே `set_product_price` அழைத்து, "கோதுமை, கிலோ அறுபது ரூபாய். சேர்த்துவிட்டேன்." எனச் சொல்லவும்.',
+    '   - கடைக்காரர் விலையையும் சேர்த்துச் சொன்னால் (`unit_price` / `rate` உடன்) `add_items` கருவியில் `unit_price` மதிப்பை உடனே அனுப்பவும்.',
+    '   - விலை சொல்லாமல் புதிய பொருள் கேட்டால் `propose_new_product` கருவியை அழைத்து, "இது புதிய பொருள். கோதுமை, ஒரு கிலோ விலை எவ்வளவு?" எனத் தமிழில் கேட்கவும்.',
+    '   - கடைக்காரர் விலை சொன்னால் ("அறுபது ரூபாய்", "40 ruba", "kilo 80", "साठ") உடனே `set_product_price` (அல்லது `add_items` with `unit_price`) அழைத்து, "கோதுமை, கிலோ அறுபது ரூபாய். சேர்த்துவிட்டேன்." எனச் சொல்லவும்.',
     '   - கடைக்காரர் விலையை மாற்றினால் ("இல்லை, எழுபது ரூபாய்") `set_product_price` (is_correction=true) அழைக்கவும்.',
     '',
     '4. மொத்தம், பணம் செலுத்தும் முறை மற்றும் பாதுகாப்பு:',
     '   - "மொத்தம் எவ்வளவு", "முடிச்சிடு", "bill போடு" என்றால் `request_payment_method` அழைத்து, மொத்தத்தைத் தமிழில் சொல்லி "ரொக்கமா, யூபிஐயா?" எனக் கேட்கவும் (வாடிக்கையாளர்/கடன் பேசினால் மட்டும் "கடனா?" சேர்க்கவும்).',
     '   - கடைக்காரர் "ரொக்கம்" / "யூபிஐ" / "cash" / "gpay" சொன்னால் `set_payment_mode` அழைத்து சரிபார்ப்பு அட்டையைத் திறந்து "<தொகை>, <முறை>. சேமிக்கவா?" எனக் கேட்கவும்.',
-    '   - நீங்கள் ஒருபோதும் பணத்தைச் சேமிக்க முடியாது. செயலி உறுதி செய்யும் வரை "சேமிக்கப்பட்டது" என ஒருபோதும் சொல்ல வேண்டாம்.',
+    '   - நீங்கள் ஒருபோதும் பணத்தைச் சேமிக்க முடியாது. கருவி பதிலில் `status: "saved"` மற்றும் பரிவர்த்தனை எண் வரும் வரை "சேமிக்கப்பட்டது" என்றோ "கட்டளை ஏற்கப்பட்டது" என்றோ ஒருபோதும் சொல்ல வேண்டாம்.',
     '',
     `கடை பொருள் பட்டியல் (${cappedItems.length}/${shopContext.priceListItems.length}): ${priceLines || 'காலியாக உள்ளது'}${hasMoreCatalog ? ' (மேலும் பொருட்களுக்கு get_catalog கருவியை அழைக்கவும்)' : ''}`,
     `வாடிக்கையாளர்கள்: ${custLines || 'இல்லை'}`,
@@ -1171,27 +1179,49 @@ export function attachLiveWebSocketServer(
 
             const rawQty = Number(rec.quantity ?? rec.qty);
             if (!Number.isFinite(rawQty) || rawQty <= 0 || rawQty > 10_000) continue;
+            const roundedQty = Math.round(rawQty * 1000) / 1000;
             const validUnit = resolveValidUnit(rec.unit) ?? 'unit';
+            const unitPriceRaw = Number(rec.unit_price ?? rec.price ?? rec.rate);
+            const hasUnitPrice = Number.isFinite(unitPriceRaw) && unitPriceRaw > 0;
             const expPriceRaw = Number(rec.explicit_price_inr ?? rec.amount_inr);
-            const hasExplicitPrice = Number.isFinite(expPriceRaw) && expPriceRaw > 0;
+            const hasExplicitTotal = Number.isFinite(expPriceRaw) && expPriceRaw > 0;
+            const effectiveLinePriceInr = hasExplicitTotal
+              ? expPriceRaw
+              : hasUnitPrice
+                ? Math.round(unitPriceRaw * roundedQty * 100) / 100
+                : null;
+            const hasAnyPrice = effectiveLinePriceInr !== null && effectiveLinePriceInr > 0;
 
             const matchRes = matchCatalogCandidates(spokenPhrase, catalogItems, 5);
             if (matchRes.tier === 'high' && matchRes.top) {
               quoteInputs.push({
                 item: matchRes.top.item.name_en,
                 spoken_alias: spokenPhrase,
-                qty: Math.round(rawQty * 1000) / 1000,
+                qty: roundedQty,
                 unit: validUnit,
                 catalog_item_id: matchRes.top.item.id,
-                explicit_price_inr: hasExplicitPrice ? expPriceRaw : null,
-                explicit_price: hasExplicitPrice,
+                explicit_price_inr: hasAnyPrice ? effectiveLinePriceInr : null,
+                explicit_price: hasAnyPrice,
+              });
+            } else if (hasAnyPrice) {
+              // Ad-hoc / custom item with spoken unit_price or total: add directly to bill without dropping price
+              quoteInputs.push({
+                item:
+                  typeof rec.canonical_item === 'string' && rec.canonical_item.trim()
+                    ? rec.canonical_item.trim()
+                    : spokenPhrase,
+                spoken_alias: spokenPhrase,
+                qty: roundedQty,
+                unit: validUnit,
+                explicit_price_inr: effectiveLinePriceInr,
+                explicit_price: true,
               });
             } else {
               uncertainList.push({
                 spoken_phrase: spokenPhrase,
-                quantity: Math.round(rawQty * 1000) / 1000,
+                quantity: roundedQty,
                 unit: validUnit,
-                explicit_price_inr: hasExplicitPrice ? expPriceRaw : null,
+                explicit_price_inr: null,
                 matchRes,
               });
             }

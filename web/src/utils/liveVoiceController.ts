@@ -378,8 +378,14 @@ const CORE_AFFIRMATIVE_TOKENS = new Set([
   'சேமிங்க',
   'சேமித்துடு',
   'சேமிச்சிடு',
+  'சேமிச்சிடுங்க',
+  'சேமிச்சிரு',
+  'சேமிச்சுரு',
+  'சேமிச்சிருங்க',
+  'சேமிச்சுக்கோ',
   'சேமிக்கவும்',
   'சேமிக்கலாம்',
+  'சேமிக்கவா',
   'உறுதி',
   'போடு',
   'போடுங்க',
@@ -411,6 +417,16 @@ const CORE_AFFIRMATIVE_TOKENS = new Set([
   'seminga',
   'semichidu',
   'semithudu',
+  'samichuru',
+  'samichiru',
+  'semichuru',
+  'semichiru',
+  'samichidunga',
+  'semichidunga',
+  'samichu',
+  'semichu',
+  'semikava',
+  'semikkava',
   'seivunga',
   'podu',
   'podunga',
@@ -438,7 +454,26 @@ const AFFIRMATIVE_FILLER_TOKENS = new Set([
   'செய்யுங்க',
   'செய்',
   'जी',
+  // Payment mode words paired with explicit save ("UPI samichuru", "cash save")
+  'upi',
+  'gpay',
+  'cash',
+  'rokkam',
+  'யூபிஐ',
+  'யுபிஐ',
+  'ஜிபே',
+  'ரொக்கம்',
 ]);
+
+const EXPLICIT_SAVE_VERB_RE =
+  /(?:சேமி|சேமிங்க|சேமிச்சிடு|சேமிச்சிரு|சேமிச்சுரு|சேமித்துடு|சேமிக்கவும்|போடு|போடுங்க|सेव|\b(?:save|confirm|semi|seminga|semichidu|semithudu|samichuru|samichiru|semichuru|semichiru|samichidunga|semichidunga|samichu|semichu|podu|podunga)\b)/iu;
+
+export function hasExplicitSaveCommand(transcript: string): boolean {
+  const clean = normalizeIndicDigits(transcript).trim().toLowerCase();
+  if (!clean) return false;
+  if (APPROVAL_REJECT_RE.test(clean) || NEGATION_RE.test(clean)) return false;
+  return EXPLICIT_SAVE_VERB_RE.test(clean);
+}
 
 /**
  * Application-controlled voice approval matcher for an open confirmation sheet.
@@ -534,7 +569,7 @@ export type LiveVoiceDecisionEffect =
   | { effect: 'cancel_draft'; utteranceId: string }
   | { effect: 'prompt_unclear'; fallbackToTap: boolean; utteranceId: string }
   | { effect: 'blocked_unpriced'; utteranceId: string }
-  | { effect: 'select_payment_and_review'; mode: PaymentMode; utteranceId: string }
+  | { effect: 'select_payment_and_review'; mode: PaymentMode; autoCommit?: boolean; utteranceId: string }
   | { effect: 'split_payment_review'; resolution: SplitPaymentReviewDetails; utteranceId: string }
   | {
       effect: 'clarify_payment';
@@ -694,9 +729,13 @@ export function createLiveVoiceCoordinator(): LiveVoiceCoordinator {
           if (resolution.kind === 'single') {
             consumedUtterances.add(event.utteranceId);
             trimBounded(consumedUtterances);
+            const autoCommit =
+              (resolution.mode === 'cash' || resolution.mode === 'upi') &&
+              hasExplicitSaveCommand(cleaned);
             return {
               effect: 'select_payment_and_review',
               mode: resolution.mode,
+              autoCommit,
               utteranceId: event.utteranceId,
             };
           }

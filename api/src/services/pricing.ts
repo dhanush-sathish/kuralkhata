@@ -216,12 +216,14 @@ export function priceBillLine(
         : null;
 
   if (explicitPaise !== null) {
+    const unitPricePaise = qty > 0 ? Math.round(explicitPaise / qty) : explicitPaise;
     const line: LedgerItem = {
       item: input.item,
       qty,
       unit: canonicalUnit,
       qty_milli: qtyMilli,
       display_qty: displayQty,
+      unit_price_paise: unitPricePaise,
       amount_paise: explicitPaise,
       amount_inr: paiseToRoundedRupees(explicitPaise),
       explicit_price: true,
