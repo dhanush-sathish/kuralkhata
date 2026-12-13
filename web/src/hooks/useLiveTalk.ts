@@ -10,6 +10,9 @@ import type {
   VoiceParsedItem,
 } from '../types';
 import type { SpeechLang } from './useSpeech';
+import type { LiveInputTranscriptEvent } from '../utils/liveVoiceController';
+
+export type { LiveInputTranscriptEvent };
 
 export const LIVE_UNAVAILABLE_MESSAGE = 'Live talk is not available right now';
 const MAX_TAPE_WORDS = 12;
@@ -171,14 +174,53 @@ export interface LiveUiStatePayload {
   paymentMode?: PaymentMode | null;
 }
 
-interface UseLiveTalkOptions {
+export interface UseLiveTalkOptions {
   lang?: SpeechLang;
   voiceEnabled?: boolean;
   onAction: (payload: LiveTalkActionPayload) => void;
   onUnavailable: (message: string) => void;
   onModelTranscript?: (text: string) => void;
-  onInputTranscript?: (chunk: string, utterance: string) => void;
+  onInputTranscript?: (event: LiveInputTranscriptEvent) => void;
   onTurnComplete?: (meta: { tamil_only_violation?: boolean }) => void;
+}
+
+export interface LiveTalkControllerCallbacks {
+  setConversationActive: (active: boolean) => void;
+  setState: (state: ConversationState) => void;
+  setTapeWords: (updater: TapeWordToken[] | ((prev: TapeWordToken[]) => TapeWordToken[])) => void;
+  setWaveformBars: (bars: number[]) => void;
+  setSpeechError: (error: string | null) => void;
+}
+
+interface LiveSessionResources {
+  id: number;
+  disposed: boolean;
+  sessionReady: boolean;
+  stream: MediaStream | null;
+  inputCtx: AudioContext | null;
+  outputCtx: AudioContext | null;
+  sourceNode: MediaStreamAudioSourceNode | null;
+  processorNode: ScriptProcessorNode | null;
+  muteGain: GainNode | null;
+  ws: WebSocket | null;
+  connectTimeout: ReturnType<typeof setTimeout> | null;
+  activeSources: Set<AudioBufferSourceNode>;
+  nextStartTime: number;
+  speechTriggerFrames: number;
+  lastBarUpdate: number;
+  utteranceSeq: number;
+  activeUtteranceId: string | null;
+}
+
+function createAudioContextWithFallback(
+  AudioCtx: typeof AudioContext,
+  preferredSampleRate: number
+): AudioContext {
+  try {
+    return new AudioCtx({ sampleRate: preferredSampleRate });
+  } catch {
+    return new AudioCtx();
+  }
 }
 
 function downsampleToTarget(
@@ -235,461 +277,559 @@ function base64ToFloat32Pcm(base64: string): Float32Array {
   return floats;
 }
 
-export function useLiveTalk({
-  voiceEnabled = true,
-  onAction,
-  onUnavailable,
-  onModelTranscript,
-  onInputTranscript,
-  onTurnComplete,
-}: UseLiveTalkOptions) {
-  const [conversationActive, setConversationActive] = useState(false);
-  const [state, setState] = useState<ConversationState>('idle');
-  const [tapeWords, setTapeWords] = useState<TapeWordToken[]>([]);
-  const [waveformBars, setWaveformBars] = useState<number[]>(IDLE_BARS);
-  const [speechError, setSpeechError] = useState<string | null>(null);
-
-  const wsRef = useRef<WebSocket | null>(null);
-  const inputAudioCtxRef = useRef<AudioContext | null>(null);
-  const outputAudioCtxRef = useRef<AudioContext | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
-  const processorNodeRef = useRef<ScriptProcessorNode | null>(null);
-  const muteGainRef = useRef<GainNode | null>(null);
-  const nextStartTimeRef = useRef<number>(0);
-  const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
-  const connectTimeoutRef = useRef<number | null>(null);
-  const lastBarUpdateRef = useRef<number>(0);
-  const speechTriggerFramesRef = useRef<number>(0);
-  const inputTranscriptAccRef = useRef<string>('');
-  const utteranceAccRef = useRef<string>('');
-  const wordSeqRef = useRef<number>(0);
-
-  const activeRef = useRef(false);
-  const stateRef = useRef<ConversationState>('idle');
-  const manualStopRef = useRef(false);
-  const voiceEnabledRef = useRef<boolean>(voiceEnabled);
-  const onActionRef = useRef(onAction);
-  const onUnavailableRef = useRef(onUnavailable);
-  const onModelTranscriptRef = useRef(onModelTranscript);
-  const onInputTranscriptRef = useRef(onInputTranscript);
-  const onTurnCompleteRef = useRef(onTurnComplete);
-
-  voiceEnabledRef.current = voiceEnabled;
-  onActionRef.current = onAction;
-  onUnavailableRef.current = onUnavailable;
-  onModelTranscriptRef.current = onModelTranscript;
-  onInputTranscriptRef.current = onInputTranscript;
-  onTurnCompleteRef.current = onTurnComplete;
-
-  const updateState = useCallback((next: ConversationState) => {
-    stateRef.current = next;
-    setState(next);
-  }, []);
-
-  const stopPlaybackQueue = useCallback(() => {
-    for (const src of activeSourcesRef.current) {
+function stopStreamTracks(stream: MediaStream | null): void {
+  if (!stream) return;
+  try {
+    stream.getTracks().forEach((t) => {
       try {
-        src.onended = null;
-        src.stop();
+        t.stop();
       } catch {
         // ignore
       }
-    }
-    activeSourcesRef.current.clear();
-    nextStartTimeRef.current = 0;
-  }, []);
+    });
+  } catch {
+    // ignore
+  }
+}
 
-  const teardownSession = useCallback(() => {
-    activeRef.current = false;
-    if (connectTimeoutRef.current !== null) {
-      window.clearTimeout(connectTimeoutRef.current);
-      connectTimeoutRef.current = null;
+function stopSessionPlayback(session: LiveSessionResources): void {
+  for (const src of session.activeSources) {
+    try {
+      src.onended = null;
+      src.stop();
+    } catch {
+      // ignore
     }
+  }
+  session.activeSources.clear();
+  session.nextStartTime = 0;
+}
 
-    stopPlaybackQueue();
+function disposeSessionResources(session: LiveSessionResources): void {
+  session.disposed = true;
 
-    if (processorNodeRef.current) {
-      try {
-        processorNodeRef.current.onaudioprocess = null;
-        processorNodeRef.current.disconnect();
-      } catch {
-        // ignore
-      }
-      processorNodeRef.current = null;
-    }
-    if (sourceNodeRef.current) {
-      try {
-        sourceNodeRef.current.disconnect();
-      } catch {
-        // ignore
-      }
-      sourceNodeRef.current = null;
-    }
-    if (muteGainRef.current) {
-      try {
-        muteGainRef.current.disconnect();
-      } catch {
-        // ignore
-      }
-      muteGainRef.current = null;
-    }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-    }
-    if (inputAudioCtxRef.current) {
-      void inputAudioCtxRef.current.close().catch(() => {});
-      inputAudioCtxRef.current = null;
-    }
-    if (outputAudioCtxRef.current) {
-      void outputAudioCtxRef.current.close().catch(() => {});
-      outputAudioCtxRef.current = null;
-    }
-    if (wsRef.current) {
-      const ws = wsRef.current;
-      wsRef.current = null;
-      try {
-        ws.onopen = null;
-        ws.onmessage = null;
-        ws.onerror = null;
-        ws.onclose = null;
-        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-          ws.close();
-        }
-      } catch {
-        // ignore
-      }
-    }
+  if (session.connectTimeout !== null) {
+    globalThis.clearTimeout(session.connectTimeout);
+    session.connectTimeout = null;
+  }
 
-    inputTranscriptAccRef.current = '';
-    utteranceAccRef.current = '';
-    setConversationActive(false);
-    setWaveformBars(IDLE_BARS);
+  stopSessionPlayback(session);
+
+  if (session.processorNode) {
+    try {
+      session.processorNode.onaudioprocess = null;
+      session.processorNode.disconnect();
+    } catch {
+      // ignore
+    }
+    session.processorNode = null;
+  }
+
+  if (session.sourceNode) {
+    try {
+      session.sourceNode.disconnect();
+    } catch {
+      // ignore
+    }
+    session.sourceNode = null;
+  }
+
+  if (session.muteGain) {
+    try {
+      session.muteGain.disconnect();
+    } catch {
+      // ignore
+    }
+    session.muteGain = null;
+  }
+
+  if (session.stream) {
+    stopStreamTracks(session.stream);
+    session.stream = null;
+  }
+
+  if (session.inputCtx) {
+    try {
+      void session.inputCtx.close().catch(() => {});
+    } catch {
+      // ignore
+    }
+    session.inputCtx = null;
+  }
+
+  if (session.outputCtx) {
+    try {
+      void session.outputCtx.close().catch(() => {});
+    } catch {
+      // ignore
+    }
+    session.outputCtx = null;
+  }
+
+  if (session.ws) {
+    const ws = session.ws;
+    session.ws = null;
+    try {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      const wsCtor =
+        typeof WebSocket !== 'undefined'
+          ? WebSocket
+          : ({ CONNECTING: 0, OPEN: 1 } as Pick<typeof WebSocket, 'CONNECTING' | 'OPEN'>);
+      if (ws.readyState === wsCtor.OPEN || ws.readyState === wsCtor.CONNECTING) {
+        ws.close();
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * Per-session-owned Gemini Live controller used directly by `useLiveTalk`.
+ * Exported so regression tests can verify async permission races, resource disposal, and socket ownership.
+ */
+export function createLiveTalkController(
+  initialOptions: UseLiveTalkOptions,
+  callbacks: LiveTalkControllerCallbacks
+) {
+  let voiceEnabled = initialOptions.voiceEnabled ?? true;
+  let onAction = initialOptions.onAction;
+  let onUnavailable = initialOptions.onUnavailable;
+  let onModelTranscript = initialOptions.onModelTranscript;
+  let onInputTranscript = initialOptions.onInputTranscript;
+  let onTurnComplete = initialOptions.onTurnComplete;
+
+  let sessionSeq = 0;
+  let currentSession: LiveSessionResources | null = null;
+  let state: ConversationState = 'idle';
+  let inputTranscriptAcc = '';
+  let utteranceAcc = '';
+  let wordSeq = 0;
+
+  const isCurrentSession = (session: LiveSessionResources): boolean =>
+    !session.disposed && currentSession === session;
+
+  const updateState = (next: ConversationState) => {
+    state = next;
+    callbacks.setState(next);
+  };
+
+  const resetUiToIdle = (clearTape = false) => {
+    inputTranscriptAcc = '';
+    utteranceAcc = '';
+    callbacks.setConversationActive(false);
+    callbacks.setWaveformBars(IDLE_BARS);
+    if (clearTape) {
+      callbacks.setTapeWords([]);
+    }
     updateState('idle');
-  }, [stopPlaybackQueue, updateState]);
+  };
 
-  const failAndFallback = useCallback(
-    (message = LIVE_UNAVAILABLE_MESSAGE) => {
-      if (manualStopRef.current) return;
-      manualStopRef.current = true;
-      teardownSession();
-      setSpeechError(null);
-      onUnavailableRef.current(message);
-    },
-    [teardownSession]
-  );
+  const failSession = (session: LiveSessionResources, message = LIVE_UNAVAILABLE_MESSAGE) => {
+    const wasCurrent = isCurrentSession(session);
+    disposeSessionResources(session);
+    if (!wasCurrent) {
+      // Stale session failure must NEVER close or alter the current session.
+      return;
+    }
+    currentSession = null;
+    resetUiToIdle(false);
+    callbacks.setSpeechError(null);
+    onUnavailable(message);
+  };
 
-  const playAudioChunk = useCallback(
-    (base64Audio: string) => {
-      if (!voiceEnabledRef.current) return;
-      const outCtx = outputAudioCtxRef.current;
-      if (!outCtx || !activeRef.current) return;
-      if (outCtx.state === 'suspended') {
-        void outCtx.resume().catch(() => {});
+  const playAudioChunk = (session: LiveSessionResources, base64Audio: string) => {
+    if (!voiceEnabled || !isCurrentSession(session)) return;
+    const outCtx = session.outputCtx;
+    if (!outCtx) return;
+    if (outCtx.state === 'suspended') {
+      void outCtx.resume().catch(() => {});
+    }
+
+    const samples = base64ToFloat32Pcm(base64Audio);
+    if (samples.length === 0) return;
+
+    const buffer = outCtx.createBuffer(1, samples.length, OUTPUT_SAMPLE_RATE);
+    buffer.getChannelData(0).set(samples);
+
+    const src = outCtx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(outCtx.destination);
+
+    const startAt = Math.max(outCtx.currentTime, session.nextStartTime);
+    session.nextStartTime = startAt + buffer.duration;
+    session.activeSources.add(src);
+    updateState('speaking');
+
+    src.onended = () => {
+      session.activeSources.delete(src);
+      if (!isCurrentSession(session)) return;
+      if (session.activeSources.size === 0) {
+        session.nextStartTime = 0;
+        if (state === 'speaking') {
+          updateState('listening');
+        }
+      }
+    };
+
+    src.start(startAt);
+  };
+
+  const pushInputTranscript = (
+    session: LiveSessionResources,
+    chunk: string,
+    isFinal = false,
+    endpointReliable = false
+  ) => {
+    if (!isCurrentSession(session)) return;
+    const cleaned = chunk.trim();
+    if (!cleaned) return;
+    if (!session.activeUtteranceId) {
+      session.utteranceSeq += 1;
+      session.activeUtteranceId = `s${session.id}-u${session.utteranceSeq}`;
+    }
+    const utteranceId = session.activeUtteranceId;
+    const combined = `${inputTranscriptAcc} ${cleaned}`.trim();
+    inputTranscriptAcc = combined;
+    const nextUtterance = `${utteranceAcc} ${cleaned}`.trim();
+    utteranceAcc = nextUtterance;
+    const words = combined.split(/\s+/).filter(Boolean).slice(-MAX_TAPE_WORDS);
+    callbacks.setTapeWords(
+      words.map((word) => ({
+        id: `live-${++wordSeq}-${word}`,
+        text: word,
+        isFinal: Boolean(isFinal),
+      }))
+    );
+    onInputTranscript?.({
+      sessionId: session.id,
+      utteranceId,
+      chunk: cleaned,
+      utterance: nextUtterance,
+      isFinal: Boolean(isFinal),
+      endpointReliable: Boolean(isFinal && endpointReliable),
+    });
+    if (isFinal) {
+      utteranceAcc = '';
+      session.activeUtteranceId = null;
+    }
+  };
+
+  const invalidatePendingUtterance = () => {
+    utteranceAcc = '';
+    if (currentSession && !currentSession.disposed) {
+      currentSession.utteranceSeq += 1;
+      currentSession.activeUtteranceId = null;
+    }
+  };
+
+  const startSession = async (uiState: LiveUiStatePayload = { confirmationOpen: false }) => {
+    if (currentSession && !currentSession.disposed) return;
+    if (
+      typeof window === 'undefined' ||
+      typeof WebSocket === 'undefined' ||
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia
+    ) {
+      onUnavailable(LIVE_UNAVAILABLE_MESSAGE);
+      return;
+    }
+
+    const session: LiveSessionResources = {
+      id: ++sessionSeq,
+      disposed: false,
+      sessionReady: false,
+      stream: null,
+      inputCtx: null,
+      outputCtx: null,
+      sourceNode: null,
+      processorNode: null,
+      muteGain: null,
+      ws: null,
+      connectTimeout: null,
+      activeSources: new Set(),
+      nextStartTime: 0,
+      speechTriggerFrames: 0,
+      lastBarUpdate: 0,
+      utteranceSeq: 0,
+      activeUtteranceId: null,
+    };
+
+    currentSession = session;
+    inputTranscriptAcc = '';
+    utteranceAcc = '';
+    callbacks.setTapeWords([]);
+    callbacks.setSpeechError(null);
+    callbacks.setConversationActive(true);
+    updateState('thinking');
+
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) {
+        failSession(session, LIVE_UNAVAILABLE_MESSAGE);
+        return;
       }
 
-      const samples = base64ToFloat32Pcm(base64Audio);
-      if (samples.length === 0) return;
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      session.stream = stream;
+      if (!isCurrentSession(session)) {
+        disposeSessionResources(session);
+        return;
+      }
 
-      const buffer = outCtx.createBuffer(1, samples.length, OUTPUT_SAMPLE_RATE);
-      buffer.getChannelData(0).set(samples);
+      const inputCtx = createAudioContextWithFallback(AudioCtx, TARGET_INPUT_RATE);
+      session.inputCtx = inputCtx;
+      if (!isCurrentSession(session)) {
+        disposeSessionResources(session);
+        return;
+      }
 
-      const src = outCtx.createBufferSource();
-      src.buffer = buffer;
-      src.connect(outCtx.destination);
+      const outputCtx = createAudioContextWithFallback(AudioCtx, OUTPUT_SAMPLE_RATE);
+      session.outputCtx = outputCtx;
+      if (!isCurrentSession(session)) {
+        disposeSessionResources(session);
+        return;
+      }
 
-      const startAt = Math.max(outCtx.currentTime, nextStartTimeRef.current);
-      nextStartTimeRef.current = startAt + buffer.duration;
-      activeSourcesRef.current.add(src);
-      updateState('speaking');
+      if (inputCtx.state === 'suspended') {
+        try {
+          await inputCtx.resume();
+        } catch {
+          // Checked immediately below via inputCtx.state
+        }
+        if (!isCurrentSession(session)) {
+          disposeSessionResources(session);
+          return;
+        }
+        if (inputCtx.state === 'suspended') {
+          failSession(session, LIVE_UNAVAILABLE_MESSAGE);
+          return;
+        }
+      }
+      if (outputCtx.state === 'suspended') {
+        await outputCtx.resume().catch(() => {});
+        if (!isCurrentSession(session)) {
+          disposeSessionResources(session);
+          return;
+        }
+      }
 
-      src.onended = () => {
-        activeSourcesRef.current.delete(src);
-        if (activeSourcesRef.current.size === 0 && activeRef.current) {
-          nextStartTimeRef.current = 0;
-          if (stateRef.current === 'speaking') {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${protocol}//${window.location.host}/api/live`);
+      session.ws = ws;
+      if (!isCurrentSession(session)) {
+        disposeSessionResources(session);
+        return;
+      }
+
+      session.connectTimeout = globalThis.setTimeout(() => {
+        if (!isCurrentSession(session)) return;
+        if (!session.sessionReady) {
+          failSession(session, LIVE_UNAVAILABLE_MESSAGE);
+        }
+      }, CONNECT_TIMEOUT_MS);
+
+      ws.onopen = () => {
+        if (!isCurrentSession(session) || session.ws !== ws) return;
+        ws.send(
+          JSON.stringify({
+            type: 'setup',
+            lang: 'ta-IN',
+            confirmationOpen: Boolean(uiState.confirmationOpen),
+            ui_state: uiState,
+            auth_token: getAuthToken(),
+          })
+        );
+      };
+
+      ws.onmessage = (ev) => {
+        if (!isCurrentSession(session) || session.ws !== ws) return;
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+
+        if (msg.type === 'ready') {
+          session.sessionReady = true;
+          if (session.connectTimeout !== null) {
+            globalThis.clearTimeout(session.connectTimeout);
+            session.connectTimeout = null;
+          }
+          updateState('listening');
+          return;
+        }
+
+        if (msg.type === 'error') {
+          const errText =
+            typeof msg.message === 'string' && msg.message.trim()
+              ? msg.message.trim()
+              : LIVE_UNAVAILABLE_MESSAGE;
+          failSession(session, errText);
+          return;
+        }
+
+        if (msg.type === 'audio' && typeof msg.audio === 'string') {
+          playAudioChunk(session, msg.audio);
+          return;
+        }
+
+        if (msg.type === 'interrupted') {
+          stopSessionPlayback(session);
+          if (isCurrentSession(session)) updateState('listening');
+          return;
+        }
+
+        if (msg.type === 'turn_complete') {
+          // Model turn completion does NOT finalize or approve user speech; start a fresh user utterance slot.
+          utteranceAcc = '';
+          session.activeUtteranceId = null;
+          onTurnComplete?.({
+            tamil_only_violation: Boolean(msg.tamil_only_violation),
+          });
+          if (isCurrentSession(session) && session.activeSources.size === 0) {
+            updateState('listening');
+          }
+          return;
+        }
+
+        if (msg.type === 'input_transcript' && typeof msg.text === 'string') {
+          pushInputTranscript(
+            session,
+            msg.text,
+            msg.is_final === true,
+            msg.endpoint_reliable === true
+          );
+          return;
+        }
+
+        if (msg.type === 'output_transcript' && typeof msg.text === 'string') {
+          onModelTranscript?.(msg.text);
+          return;
+        }
+
+        if (msg.type === 'action') {
+          updateState('thinking');
+          onAction(msg as unknown as LiveTalkActionPayload);
+          if (isCurrentSession(session) && session.activeSources.size === 0) {
             updateState('listening');
           }
         }
       };
 
-      src.start(startAt);
-    },
-    [updateState]
-  );
+      ws.onerror = () => {
+        if (!isCurrentSession(session) || session.ws !== ws) return;
+        failSession(session, LIVE_UNAVAILABLE_MESSAGE);
+      };
 
-  const pushInputTranscript = useCallback((chunk: string) => {
-    const cleaned = chunk.trim();
-    if (!cleaned) return;
-    const combined = `${inputTranscriptAccRef.current} ${cleaned}`.trim();
-    inputTranscriptAccRef.current = combined;
-    const nextUtterance = `${utteranceAccRef.current} ${cleaned}`.trim();
-    utteranceAccRef.current = nextUtterance;
-    const words = combined.split(/\s+/).filter(Boolean).slice(-MAX_TAPE_WORDS);
-    setTapeWords(
-      words.map((word) => ({
-        id: `live-${++wordSeqRef.current}-${word}`,
-        text: word,
-        isFinal: true,
-      }))
-    );
-    onInputTranscriptRef.current?.(cleaned, nextUtterance);
-  }, []);
+      ws.onclose = () => {
+        if (!isCurrentSession(session) || session.ws !== ws) return;
+        failSession(session, LIVE_UNAVAILABLE_MESSAGE);
+      };
 
-  const startSession = useCallback(
-    async (uiState: LiveUiStatePayload = { confirmationOpen: false }) => {
-      if (activeRef.current) return;
-      if (
-        typeof window === 'undefined' ||
-        typeof WebSocket === 'undefined' ||
-        !navigator.mediaDevices?.getUserMedia
-      ) {
-        onUnavailableRef.current(LIVE_UNAVAILABLE_MESSAGE);
-        return;
-      }
+      const source = inputCtx.createMediaStreamSource(stream);
+      session.sourceNode = source;
+      const processor = inputCtx.createScriptProcessor(2048, 1, 1);
+      session.processorNode = processor;
+      const muteGain = inputCtx.createGain();
+      muteGain.gain.value = 0;
+      session.muteGain = muteGain;
 
-      manualStopRef.current = false;
-      activeRef.current = true;
-      inputTranscriptAccRef.current = '';
-      utteranceAccRef.current = '';
-      setTapeWords([]);
-      setSpeechError(null);
-      setConversationActive(true);
-      updateState('thinking');
+      source.connect(processor);
+      processor.connect(muteGain);
+      muteGain.connect(inputCtx.destination);
 
-      try {
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-        if (!AudioCtx) {
-          failAndFallback(LIVE_UNAVAILABLE_MESSAGE);
-          return;
+      processor.onaudioprocess = (event) => {
+        if (!isCurrentSession(session)) return;
+        const socket = session.ws;
+        if (!socket || socket.readyState !== WebSocket.OPEN) return;
+
+        const rawChannel = event.inputBuffer.getChannelData(0);
+        let sumSq = 0;
+        for (let i = 0; i < rawChannel.length; i++) {
+          sumSq += rawChannel[i] * rawChannel[i];
         }
+        const rms = Math.sqrt(sumSq / Math.max(1, rawChannel.length));
 
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            channelCount: 1,
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
-        if (!activeRef.current || manualStopRef.current) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-
-        const inputCtx = new AudioCtx({ sampleRate: TARGET_INPUT_RATE });
-        const outputCtx = new AudioCtx({ sampleRate: OUTPUT_SAMPLE_RATE });
-        if (inputCtx.state === 'suspended') await inputCtx.resume().catch(() => {});
-        if (outputCtx.state === 'suspended') await outputCtx.resume().catch(() => {});
-
-        streamRef.current = stream;
-        inputAudioCtxRef.current = inputCtx;
-        outputAudioCtxRef.current = outputCtx;
-
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const ws = new WebSocket(`${protocol}//${window.location.host}/api/live`);
-        wsRef.current = ws;
-
-        let sessionReady = false;
-        connectTimeoutRef.current = window.setTimeout(() => {
-          if (!sessionReady && activeRef.current) {
-            failAndFallback(LIVE_UNAVAILABLE_MESSAGE);
-          }
-        }, CONNECT_TIMEOUT_MS);
-
-        ws.onopen = () => {
-          if (!activeRef.current || manualStopRef.current) return;
-          ws.send(
-            JSON.stringify({
-              type: 'setup',
-              lang: 'ta-IN',
-              confirmationOpen: Boolean(uiState.confirmationOpen),
-              ui_state: uiState,
-              auth_token: getAuthToken(),
-            })
-          );
-        };
-
-        ws.onmessage = (ev) => {
-          if (!activeRef.current || manualStopRef.current) return;
-          let msg: Record<string, unknown>;
-          try {
-            msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
-          } catch {
-            return;
-          }
-
-          if (msg.type === 'ready') {
-            sessionReady = true;
-            if (connectTimeoutRef.current !== null) {
-              window.clearTimeout(connectTimeoutRef.current);
-              connectTimeoutRef.current = null;
-            }
-            updateState('listening');
-            return;
-          }
-
-          if (msg.type === 'error') {
-            const errText =
-              typeof msg.message === 'string' && msg.message.trim()
-                ? msg.message.trim()
-                : LIVE_UNAVAILABLE_MESSAGE;
-            failAndFallback(errText);
-            return;
-          }
-
-          if (msg.type === 'audio' && typeof msg.audio === 'string') {
-            playAudioChunk(msg.audio);
-            return;
-          }
-
-          if (msg.type === 'interrupted') {
-            stopPlaybackQueue();
-            if (activeRef.current) updateState('listening');
-            return;
-          }
-
-          if (msg.type === 'turn_complete') {
-            utteranceAccRef.current = '';
-            onTurnCompleteRef.current?.({
-              tamil_only_violation: Boolean(msg.tamil_only_violation),
-            });
-            if (activeSourcesRef.current.size === 0 && activeRef.current) {
+        // Echo prevention + barge-in
+        if (state === 'speaking') {
+          if (rms > 0.065) {
+            session.speechTriggerFrames += 1;
+            if (session.speechTriggerFrames >= 2) {
+              session.speechTriggerFrames = 0;
+              stopSessionPlayback(session);
               updateState('listening');
-            }
-            return;
-          }
-
-          if (msg.type === 'input_transcript' && typeof msg.text === 'string') {
-            pushInputTranscript(msg.text);
-            return;
-          }
-
-          if (msg.type === 'output_transcript' && typeof msg.text === 'string') {
-            onModelTranscriptRef.current?.(msg.text);
-            return;
-          }
-
-          if (msg.type === 'action') {
-            updateState('thinking');
-            onActionRef.current(msg as unknown as LiveTalkActionPayload);
-            if (activeSourcesRef.current.size === 0 && activeRef.current) {
-              updateState('listening');
-            }
-          }
-        };
-
-        ws.onerror = () => {
-          failAndFallback(LIVE_UNAVAILABLE_MESSAGE);
-        };
-
-        ws.onclose = () => {
-          if (!manualStopRef.current) {
-            failAndFallback(LIVE_UNAVAILABLE_MESSAGE);
-          }
-        };
-
-        const source = inputCtx.createMediaStreamSource(stream);
-        const processor = inputCtx.createScriptProcessor(2048, 1, 1);
-        const muteGain = inputCtx.createGain();
-        muteGain.gain.value = 0;
-
-        source.connect(processor);
-        processor.connect(muteGain);
-        muteGain.connect(inputCtx.destination);
-
-        sourceNodeRef.current = source;
-        processorNodeRef.current = processor;
-        muteGainRef.current = muteGain;
-
-        processor.onaudioprocess = (event) => {
-          if (!activeRef.current || manualStopRef.current) return;
-          const socket = wsRef.current;
-          if (!socket || socket.readyState !== WebSocket.OPEN) return;
-
-          const rawChannel = event.inputBuffer.getChannelData(0);
-          let sumSq = 0;
-          for (let i = 0; i < rawChannel.length; i++) {
-            sumSq += rawChannel[i] * rawChannel[i];
-          }
-          const rms = Math.sqrt(sumSq / Math.max(1, rawChannel.length));
-
-          // Echo prevention + barge-in:
-          // While helper audio is playing, pause streaming mic frames so speaker echo cannot
-          // trigger false approvals or duplicate items, unless shopkeeper clearly barges in.
-          if (stateRef.current === 'speaking') {
-            if (rms > 0.065) {
-              speechTriggerFramesRef.current += 1;
-              if (speechTriggerFramesRef.current >= 2) {
-                speechTriggerFramesRef.current = 0;
-                stopPlaybackQueue();
-                updateState('listening');
-              } else {
-                return;
-              }
             } else {
-              speechTriggerFramesRef.current = 0;
               return;
             }
           } else {
-            speechTriggerFramesRef.current = 0;
+            session.speechTriggerFrames = 0;
+            return;
           }
+        } else {
+          session.speechTriggerFrames = 0;
+        }
 
-          const now = Date.now();
-          if (now - lastBarUpdateRef.current > 75) {
-            lastBarUpdateRef.current = now;
-            if (stateRef.current === 'listening') {
-              const level = Math.min(1, Math.max(0.16, rms * 6));
-              setWaveformBars(
-                IDLE_BARS.map((base, idx) => {
-                  const wave = Math.sin(now / 110 + idx * 0.9) * 0.25 + 0.75;
-                  return Math.min(1, Math.max(0.16, base * 0.35 + level * wave));
-                })
-              );
-            } else {
-              setWaveformBars(IDLE_BARS);
-            }
+        const now = Date.now();
+        if (now - session.lastBarUpdate > 75) {
+          session.lastBarUpdate = now;
+          if (state === 'listening') {
+            const level = Math.min(1, Math.max(0.16, rms * 6));
+            callbacks.setWaveformBars(
+              IDLE_BARS.map((base, idx) => {
+                const wave = Math.sin(now / 110 + idx * 0.9) * 0.25 + 0.75;
+                return Math.min(1, Math.max(0.16, base * 0.35 + level * wave));
+              })
+            );
+          } else {
+            callbacks.setWaveformBars(IDLE_BARS);
           }
+        }
 
-          const resampled = downsampleToTarget(
-            rawChannel,
-            inputCtx.sampleRate,
-            TARGET_INPUT_RATE
-          );
-          const audioBase64 = float32ToInt16Base64(resampled);
-          socket.send(JSON.stringify({ type: 'audio', audio: audioBase64 }));
-        };
-      } catch {
-        failAndFallback(LIVE_UNAVAILABLE_MESSAGE);
-      }
-    },
-    [
-      failAndFallback,
-      playAudioChunk,
-      pushInputTranscript,
-      stopPlaybackQueue,
-      updateState,
-    ]
-  );
-
-  const endSession = useCallback(() => {
-    manualStopRef.current = true;
-    teardownSession();
-    setTapeWords([]);
-  }, [teardownSession]);
-
-  const interruptAndListen = useCallback(() => {
-    stopPlaybackQueue();
-    if (activeRef.current) {
-      updateState('listening');
+        const resampled = downsampleToTarget(
+          rawChannel,
+          inputCtx.sampleRate,
+          TARGET_INPUT_RATE
+        );
+        const audioBase64 = float32ToInt16Base64(resampled);
+        socket.send(JSON.stringify({ type: 'audio', audio: audioBase64 }));
+      };
+    } catch {
+      failSession(session, LIVE_UNAVAILABLE_MESSAGE);
     }
-  }, [stopPlaybackQueue, updateState]);
+  };
 
-  const sendUiState = useCallback((uiState: LiveUiStatePayload) => {
-    const ws = wsRef.current;
+  const endSession = () => {
+    const existing = currentSession;
+    currentSession = null;
+    if (existing) {
+      disposeSessionResources(existing);
+    }
+    resetUiToIdle(true);
+  };
+
+  const interruptAndListen = () => {
+    if (!currentSession || currentSession.disposed) return;
+    stopSessionPlayback(currentSession);
+    updateState('listening');
+  };
+
+  const sendUiState = (uiState: LiveUiStatePayload) => {
+    const session = currentSession;
+    const ws = session && !session.disposed ? session.ws : null;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(
         JSON.stringify({
@@ -704,29 +844,146 @@ export function useLiveTalk({
         })
       );
     }
-  }, []);
+  };
 
-  const sendText = useCallback((text: string) => {
-    const ws = wsRef.current;
+  const sendText = (text: string) => {
+    const session = currentSession;
+    const ws = session && !session.disposed ? session.ws : null;
     if (ws && ws.readyState === WebSocket.OPEN && text.trim()) {
       ws.send(JSON.stringify({ type: 'text', text: text.trim() }));
     }
-  }, []);
+  };
+
+  const cleanup = () => {
+    const existing = currentSession;
+    currentSession = null;
+    if (existing) {
+      disposeSessionResources(existing);
+    }
+    resetUiToIdle(false);
+  };
+
+  const updateOptions = (next: UseLiveTalkOptions) => {
+    voiceEnabled = next.voiceEnabled ?? true;
+    onAction = next.onAction;
+    onUnavailable = next.onUnavailable;
+    onModelTranscript = next.onModelTranscript;
+    onInputTranscript = next.onInputTranscript;
+    onTurnComplete = next.onTurnComplete;
+  };
+
+  return {
+    updateOptions,
+    startSession,
+    endSession,
+    interruptAndListen,
+    invalidatePendingUtterance,
+    sendUiState,
+    sendText,
+    cleanup,
+    getSnapshot: () => ({
+      active: Boolean(currentSession && !currentSession.disposed),
+      sessionId: currentSession?.id ?? null,
+      utteranceId: currentSession?.activeUtteranceId ?? null,
+      state,
+    }),
+  };
+}
+
+export function useLiveTalk({
+  voiceEnabled = true,
+  onAction,
+  onUnavailable,
+  onModelTranscript,
+  onInputTranscript,
+  onTurnComplete,
+}: UseLiveTalkOptions) {
+  const [conversationActive, setConversationActive] = useState(false);
+  const [state, setState] = useState<ConversationState>('idle');
+  const [tapeWords, setTapeWords] = useState<TapeWordToken[]>([]);
+  const [waveformBars, setWaveformBars] = useState<number[]>(IDLE_BARS);
+  const [speechError, setSpeechError] = useState<string | null>(null);
+
+  const controllerRef = useRef<ReturnType<typeof createLiveTalkController> | null>(null);
+  if (!controllerRef.current) {
+    controllerRef.current = createLiveTalkController(
+      {
+        voiceEnabled,
+        onAction,
+        onUnavailable,
+        onModelTranscript,
+        onInputTranscript,
+        onTurnComplete,
+      },
+      {
+        setConversationActive,
+        setState,
+        setTapeWords,
+        setWaveformBars,
+        setSpeechError,
+      }
+    );
+  }
+  controllerRef.current.updateOptions({
+    voiceEnabled,
+    onAction,
+    onUnavailable,
+    onModelTranscript,
+    onInputTranscript,
+    onTurnComplete,
+  });
 
   useEffect(() => {
+    const controller = controllerRef.current;
+    if (!controller) return;
     const onHide = () => {
-      if (activeRef.current) {
-        manualStopRef.current = true;
-        teardownSession();
+      if (controller.getSnapshot().active) {
+        controller.cleanup();
       }
     };
     window.addEventListener('pagehide', onHide);
     return () => {
       window.removeEventListener('pagehide', onHide);
-      manualStopRef.current = true;
-      teardownSession();
+      controller.cleanup();
     };
-  }, [teardownSession]);
+  }, []);
+
+  const startSession = useCallback(
+    async (uiState: LiveUiStatePayload = { confirmationOpen: false }) => {
+      await controllerRef.current?.startSession(uiState);
+    },
+    []
+  );
+
+  const endSession = useCallback(() => {
+    controllerRef.current?.endSession();
+  }, []);
+
+  const interruptAndListen = useCallback(() => {
+    controllerRef.current?.interruptAndListen();
+  }, []);
+
+  const sendUiState = useCallback((uiState: LiveUiStatePayload) => {
+    controllerRef.current?.sendUiState(uiState);
+  }, []);
+
+  const sendText = useCallback((text: string) => {
+    controllerRef.current?.sendText(text);
+  }, []);
+
+  const invalidatePendingUtterance = useCallback(() => {
+    controllerRef.current?.invalidatePendingUtterance();
+  }, []);
+
+  const getActiveSessionId = useCallback(
+    () => controllerRef.current?.getSnapshot().sessionId ?? null,
+    []
+  );
+
+  const getCurrentUtteranceId = useCallback(
+    () => controllerRef.current?.getSnapshot().utteranceId ?? null,
+    []
+  );
 
   return {
     conversationActive,
@@ -737,6 +994,9 @@ export function useLiveTalk({
     startSession,
     endSession,
     interruptAndListen,
+    invalidatePendingUtterance,
+    getActiveSessionId,
+    getCurrentUtteranceId,
     sendUiState,
     sendText,
     setTapeWords,

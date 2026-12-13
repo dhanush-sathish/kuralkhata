@@ -349,82 +349,335 @@ export const TAMIL_PHRASE_BANK = {
   },
 } as const;
 
+const UPI_PAYMENT_RE =
+  /(?:யூபிஐ|யுபிஐ|ஜி\s*பே|ஜிபே|கூகுள்\s*பே|ஃபோன்\s*பே|போன்\s*பே|பேடிஎம்|ஆன்லைன்|க்யூஆர்|यूपीआई|जीपे|गूगल\s*पे|फोन\s*पे|\b(?:upi|gpay|g\s*pay|google\s*pay|phonepe|phone\s*pe|paytm|online|qr|scan)\b)/iu;
+
+const CASH_PAYMENT_RE =
+  /(?:ரொக்கம்|ரொக்கம|ரொக்கமா|கேஷ்|காசு|கைக்காசு|பணம்|नकद|नगद|कैश|\b(?:cash|rokkam|kaasu|kasu)\b)/iu;
+
+const CREDIT_PAYMENT_RE =
+  /(?:கடன்|கடன|பற்று|கணக்கு|கணக்கில்|கணக்கில|கணக்குல|காதா|உதார்|उधार|खाता|\b(?:credit|kadan|khata|udhar|udhaar|account|later|kanakku|kanakkula)\b)/iu;
+
+const PAYMENT_NEGATION_RE =
+  /(?:இல்லை|இல்ல|வேண்டாம்|வேணாம்|அல்ல|नहीं|नही|मत|\b(?:illa|illai|ille|vendam|vendaam|venam|venaam|no|not|dont|don't|nahi|nahin|mat)\b)/iu;
+
+const PAYMENT_REMAINDER_RE =
+  /(?:மீதி|மிச்சம்|பாக்கி|बाकी|\b(?:meedhi|medi|micham|mitcham|baaki|baki|balance|remaining|rest)\b)/iu;
+
+export interface ResolveSpokenPaymentOptions {
+  allowCredit: boolean;
+  billTotalPaise?: number;
+  openingBalancePaise?: number;
+  hasCustomer?: boolean;
+}
+
+export type SpokenPaymentResolution =
+  | { kind: 'none' }
+  | {
+      kind: 'clarify';
+      reason: 'negated_only' | 'ambiguous_modes' | 'credit_needs_customer';
+      negatedModes: PaymentMode[];
+      mentionedModes: PaymentMode[];
+    }
+  | {
+      kind: 'single';
+      mode: PaymentMode;
+      negatedModes: PaymentMode[];
+    }
+  | {
+      kind: 'split_unsupported';
+      paidCashPaise: number;
+      paidUpiPaise: number;
+      paidTotalPaise: number;
+      creditRemainder: boolean;
+      billTotalPaise: number;
+      openingBalancePaise: number;
+      totalPayablePaise: number;
+      remainingDuePaise: number;
+      missingCustomer: boolean;
+    };
+
+function splitPaymentClauses(rawNormalized: string): string[] {
+  const base = rawNormalized
+    .replace(
+      /\s+(?=(?:மீதி|மிச்சம்|பாக்கி|बाकी|meedhi|medi|micham|mitcham|baaki|baki|balance|remaining|rest)\b)/giu,
+      ' , '
+    )
+    .replace(
+      /((?:இல்லை|இல்ல|வேண்டாம்|வேணாம்|அல்ல|नहीं|नही|मत|\b(?:illa|illai|ille|vendam|vendaam|venam|venaam|no|not|nahi|nahin|mat)\b))\s+(?=\S)/giu,
+      '$1 , '
+    );
+  return base
+    .split(/[,;.\n|]+/g)
+    .map((p) => p.trim())
+    .filter(Boolean);
+}
+
+function detectModesInPaymentClause(clause: string): PaymentMode[] {
+  const found: Array<{ mode: PaymentMode; idx: number }> = [];
+  const upiM = UPI_PAYMENT_RE.exec(clause);
+  if (upiM) found.push({ mode: 'upi', idx: upiM.index });
+  const cashM = CASH_PAYMENT_RE.exec(clause);
+  if (cashM) found.push({ mode: 'cash', idx: cashM.index });
+  const creditM = CREDIT_PAYMENT_RE.exec(clause);
+  if (creditM) found.push({ mode: 'credit', idx: creditM.index });
+  found.sort((a, b) => a.idx - b.idx);
+  return found.map((f) => f.mode);
+}
+
+/**
+ * Deterministic payment resolver with negated-mode handling and paise-exact split/partial detection.
+ */
+export function resolveSpokenPayment(
+  transcript: string,
+  options: ResolveSpokenPaymentOptions
+): SpokenPaymentResolution {
+  const clean = normalizeIndicDigitsAndUnicode(transcript).trim();
+  if (!clean) return { kind: 'none' };
+
+  const clauses = splitPaymentClauses(clean);
+  const negatedModes = new Set<PaymentMode>();
+  const positiveModes = new Set<PaymentMode>();
+  const mentionedModes = new Set<PaymentMode>();
+
+  let paidCashPaise = 0;
+  let paidUpiPaise = 0;
+  let hasCreditRemainder = false;
+  let hasExplicitPaidAmount = false;
+
+  for (const clause of clauses) {
+    const modes = detectModesInPaymentClause(clause);
+    const isNegated = PAYMENT_NEGATION_RE.test(clause);
+    const isRemainder = PAYMENT_REMAINDER_RE.test(clause);
+    const amountInr = parseSpokenRupeeAmount(clause);
+    const amountPaise = amountInr && amountInr > 0 ? Math.round(amountInr * 100) : null;
+
+    for (const m of modes) mentionedModes.add(m);
+
+    if (isNegated) {
+      for (const m of modes) negatedModes.add(m);
+      continue;
+    }
+
+    if (isRemainder && (modes.includes('credit') || modes.length === 0)) {
+      hasCreditRemainder = true;
+      if (modes.includes('credit')) positiveModes.add('credit');
+      continue;
+    }
+
+    if (modes.length === 1) {
+      const mode = modes[0];
+      positiveModes.add(mode);
+      if (amountPaise && amountPaise > 0) {
+        if (mode === 'cash') {
+          paidCashPaise += amountPaise;
+          hasExplicitPaidAmount = true;
+        } else if (mode === 'upi') {
+          paidUpiPaise += amountPaise;
+          hasExplicitPaidAmount = true;
+        }
+      }
+    } else if (modes.length > 1) {
+      for (const mode of modes) positiveModes.add(mode);
+      const allNums = Array.from(clause.matchAll(/(\d{1,6}(?:\.\d{1,2})?)/g)).map((m) =>
+        Math.round(Number(m[1]) * 100)
+      );
+      if (allNums.length >= 2) {
+        modes.forEach((mode, idx) => {
+          const val = allNums[idx];
+          if (!val || val <= 0) return;
+          if (mode === 'cash') {
+            paidCashPaise += val;
+            hasExplicitPaidAmount = true;
+          } else if (mode === 'upi') {
+            paidUpiPaise += val;
+            hasExplicitPaidAmount = true;
+          }
+        });
+      }
+    }
+  }
+
+  const billTotalPaise = Math.max(0, Math.round(options.billTotalPaise ?? 0));
+  const openingBalancePaise = Math.max(0, Math.round(options.openingBalancePaise ?? 0));
+  const totalPayablePaise = openingBalancePaise + billTotalPaise;
+  const paidTotalPaise = paidCashPaise + paidUpiPaise;
+
+  const isSplitOrPartial =
+    positiveModes.size > 1 ||
+    (hasCreditRemainder && (positiveModes.has('cash') || positiveModes.has('upi') || paidTotalPaise > 0)) ||
+    (hasExplicitPaidAmount &&
+      paidTotalPaise > 0 &&
+      ((billTotalPaise > 0 && paidTotalPaise < billTotalPaise) ||
+        (totalPayablePaise > 0 && paidTotalPaise < totalPayablePaise && openingBalancePaise > 0)));
+
+  if (isSplitOrPartial) {
+    const remainingDuePaise = Math.max(0, totalPayablePaise - paidTotalPaise);
+    const creditRemainder =
+      hasCreditRemainder ||
+      positiveModes.has('credit') ||
+      (totalPayablePaise > 0 && paidTotalPaise < totalPayablePaise);
+    return {
+      kind: 'split_unsupported',
+      paidCashPaise,
+      paidUpiPaise,
+      paidTotalPaise,
+      creditRemainder,
+      billTotalPaise,
+      openingBalancePaise,
+      totalPayablePaise,
+      remainingDuePaise,
+      missingCustomer: creditRemainder && !options.hasCustomer,
+    };
+  }
+
+  if (positiveModes.size === 1) {
+    const [mode] = Array.from(positiveModes);
+    if (mode === 'credit' && !options.allowCredit) {
+      return {
+        kind: 'clarify',
+        reason: 'credit_needs_customer',
+        negatedModes: Array.from(negatedModes),
+        mentionedModes: Array.from(mentionedModes),
+      };
+    }
+    return { kind: 'single', mode, negatedModes: Array.from(negatedModes) };
+  }
+
+  if (negatedModes.size > 0) {
+    return {
+      kind: 'clarify',
+      reason: 'negated_only',
+      negatedModes: Array.from(negatedModes),
+      mentionedModes: Array.from(mentionedModes),
+    };
+  }
+
+  return { kind: 'none' };
+}
+
 /**
  * Deterministic application-controlled spoken payment-mode matcher.
- * Matches Tamil, Tanglish, Hindi, and English payment phrases.
+ * Delegates to resolveSpokenPayment so negated and split phrases never mis-resolve.
  */
 export function matchSpokenPaymentMode(
   transcript: string,
   allowCredit = false
 ): PaymentMode | null {
-  const clean = normalizeIndicDigitsAndUnicode(transcript).trim().toLowerCase();
-  if (!clean) return null;
-
-  // UPI
-  if (
-    /(?:யூபிஐ|யுபிஐ|ஜிபே|ஜி\s*பே|போன்பே|பேடிஎம்|ஆன்லைன்|\bupi\b|\bgpay\b|g\s*pay|google\s*pay|phonepe|phone\s*pe|paytm|\bonline\b|यूपीआई|जीपे|गूगल\s*पे)/i.test(
-      clean
-    )
-  ) {
-    return 'upi';
-  }
-
-  // Cash
-  if (
-    /(?:ரொக்கம்|ரொக்கமா|காசு|கேஷ்|பணம்|\bcash\b|\bkaasu\b|\brokkam\b|नकद|कैश|नगद)/i.test(clean)
-  ) {
-    return 'cash';
-  }
-
-  // Credit / Khata (only if caller allows credit or customer/khata was explicitly mentioned)
-  if (
-    allowCredit &&
-    /(?:கடன்|கணக்கு|கணக்கில்|கணக்கில|காதா|\bcredit\b|\bkhata\b|\bkadan\b|\baccount\b|उधार|खाता)/i.test(
-      clean
-    )
-  ) {
-    return 'credit';
-  }
-
-  return null;
+  const res = resolveSpokenPayment(transcript, { allowCredit });
+  return res.kind === 'single' ? res.mode : null;
 }
 
 export type SpokenApprovalDecision = 'approve' | 'reject' | 'unclear';
 
+const SERVER_APPROVAL_REJECT_RE =
+  /(?:வேண்டாம்|வேணாம்|இல்லை|இல்ல|நிறுத்து|நிறுத்துங்க|ரத்து|விட்டுடு|மாற்று|மாத்து|மாத்துங்க|ஆனா|ஆனால்|தவறு|தப்பு|குறை|குறைங்க|நீக்கு|நீக்குங்க|கேன்சல்|नहीं|नही|मत|रुको|रुक|कैंसल|बदलो|बदल|हटाओ|गलत|कम|लेकिन|\b(?:no|nope|cancel|stop|dont|don't|wait|wrong|change|edit|modify|update|remove|delete|reduce|less|more|instead|but|aana|aanaa|anaa|venda|vendam|vendaam|vena|venam|venaam|illa|illai|ille|maathu|mathu|maathunga|mathunga|maattru|niruthu|niruththu|rathu|rattu|thappu|thavaru|nahi|nahin|mat|ruko|galat|badlo|hatao|quantity|qty|weight|price|rate)\b)/iu;
+
+const SERVER_CORE_AFFIRMATIVES = new Set([
+  'ஆமா',
+  'ஆமாம்',
+  'ஆமாங்க',
+  'ஆம்',
+  'சரி',
+  'சரிங்க',
+  'சேமி',
+  'சேமிங்க',
+  'சேமித்துடு',
+  'சேமிச்சிடு',
+  'சேமிக்கவும்',
+  'சேமிக்கலாம்',
+  'உறுதி',
+  'போடு',
+  'போடுங்க',
+  'ஓகே',
+  'हाँ',
+  'हां',
+  'ठीक',
+  'सेव',
+  'yes',
+  'yeah',
+  'yep',
+  'ok',
+  'okay',
+  'save',
+  'confirm',
+  'done',
+  'aam',
+  'aama',
+  'aamam',
+  'aamaam',
+  'aamanga',
+  'sari',
+  'seri',
+  'saringa',
+  'seringa',
+  'semi',
+  'seminga',
+  'semichidu',
+  'semithudu',
+  'seivunga',
+  'podu',
+  'podunga',
+  'ha',
+  'haan',
+  'theek',
+  'thik',
+]);
+
+const SERVER_AFFIRMATIVE_FILLERS = new Set([
+  'anna',
+  'akka',
+  'ji',
+  'sir',
+  'please',
+  'panna',
+  'pannu',
+  'pannunga',
+  'hai',
+  'he',
+  'அண்ணா',
+  'அக்கா',
+  'பண்ணு',
+  'பண்ணுங்க',
+  'செய்யுங்க',
+  'செய்',
+  'जी',
+]);
+
 /**
  * Application-controlled voice approval matcher.
  * Used ONLY while ConfirmSheet is open for the exact draft version.
- * Rejects negatives first so "ஆமா வேண்டாம்" never approves!
+ * Rejections and corrections always take priority; approval requires a standalone affirmative.
  */
 export function matchSpokenApproval(transcript: string): SpokenApprovalDecision {
   const clean = normalizeIndicDigitsAndUnicode(transcript)
     .trim()
     .toLowerCase()
-    .replace(/[.,!?।]+/g, ' ')
+    .replace(/[.,!?।\-–—:;/()"]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
   if (!clean) return 'unclear';
 
-  // Rejections ALWAYS win if present anywhere in the utterance
-  if (
-    /(?:வேண்டாம்|வேணாம்|இல்லை|இல்ல|நிறுத்து|நிறுத்துங்க|ரத்து|மாற்று|மாத்து|\bno\b|\bnope\b|\bcancel\b|\bstop\b|\bwait\b|\bvendam\b|\bvenaam\b|\billa\b|\billai\b|नहीं|मत|रुको|कैंसल)/i.test(
-      clean
-    )
-  ) {
+  if (SERVER_APPROVAL_REJECT_RE.test(clean)) {
     return 'reject';
   }
 
-  // Deliberate affirmatives
-  if (
-    /(?:^|\s)(?:ஆமா|ஆமாம்|ஆம்|சரி|சரிங்க|சேமி|சேமிங்க|சேமிச்சிடு|உறுதி|போடு|போடுங்க|ஓகே|ok|okay|yes|save|confirm|aama|aamam|aam|sari|seri|ha|haan|हाँ|हां|ठीक)(?:\s|$)/i.test(
-      clean
-    )
-  ) {
-    return 'approve';
+  const tokens = clean.split(' ').filter(Boolean);
+  if (tokens.length === 0 || tokens.length > 4) {
+    return 'unclear';
   }
 
-  return 'unclear';
+  let hasCore = false;
+  for (const tok of tokens) {
+    if (SERVER_CORE_AFFIRMATIVES.has(tok)) {
+      hasCore = true;
+    } else if (!SERVER_AFFIRMATIVE_FILLERS.has(tok)) {
+      return 'unclear';
+    }
+  }
+
+  return hasCore ? 'approve' : 'unclear';
 }
 
 /**

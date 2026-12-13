@@ -1804,10 +1804,16 @@ export function attachLiveWebSocketServer(
                   if (clientClosed) return;
                   const content = message.serverContent;
 
-                  if (content?.inputTranscription?.text) {
+                  const inputTx = content?.inputTranscription as
+                    | { text?: string; finished?: boolean }
+                    | undefined;
+                  if (inputTx?.text) {
+                    const isFinal = inputTx.finished === true;
                     sendJson(clientWs, {
                       type: 'input_transcript',
-                      text: content.inputTranscription.text,
+                      text: inputTx.text,
+                      is_final: isFinal,
+                      endpoint_reliable: isFinal,
                     });
                   }
                   if (content?.outputTranscription?.text) {

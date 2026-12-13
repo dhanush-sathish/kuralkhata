@@ -1102,6 +1102,29 @@ export function createApiRouter(deps: RouterDeps): express.Router {
       const resolvedTranscript =
         extraction.strict?.transcript ?? (textForExtract.trim() || null);
 
+      const audioOnlyUnavailable =
+        !textForExtract.trim() &&
+        Boolean(audioBase64 && audioMimeType) &&
+        extraction.parser_mode === 'rules' &&
+        !resolvedTranscript;
+
+      if (audioOnlyUnavailable) {
+        res.json({
+          status: 'needs_repeat',
+          parser_mode: 'rules',
+          notice: extraction.notice ?? BASIC_MODE_NOTICE,
+          message_ta:
+            'குரல் பதிவு மாற்றம் இப்போது கிடைக்கவில்லை. கீழே தட்டச்சு செய்து உள்ளிடவும்.',
+          message_en:
+            'Audio transcription is unavailable in Basic mode. Please type your order below.',
+          actions: [],
+          cancellations: [],
+          pending: null,
+          transcript: null,
+        });
+        return;
+      }
+
       const resolved = await resolveActions({
         pool,
         shopId,

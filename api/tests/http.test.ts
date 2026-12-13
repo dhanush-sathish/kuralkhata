@@ -695,3 +695,57 @@ test('SHOP_PASSCODE protects endpoints with Bearer token and PUBLIC_SHOP_MODE di
   }
 });
 
+test('POST /api/parse returns clear typed-entry recovery for audio-only input in Basic mode while still accepting browser text', async () => {
+  interface ParseRes {
+    status?: string;
+    parser_mode?: string;
+    notice?: string | null;
+    message_en?: string;
+    message_ta?: string;
+    actions: Array<{
+      items: Array<{ item: string; item_en?: string; qty: number; unit: string }>;
+    }>;
+    pending?: {
+      reason?: string;
+      draft?: {
+        items?: Array<{ item: string; item_en?: string; qty: number; unit: string }>;
+      };
+    } | null;
+  }
+
+  const audioOnly = await apiJson<ParseRes>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({
+      text: '',
+      audio_base64: Buffer.from('fake-webm-audio').toString('base64'),
+      audio_mime_type: 'audio/webm',
+      lang: 'ta-IN',
+    }),
+  });
+  assert.equal(audioOnly.status, 200);
+  assert.equal(audioOnly.body.status, 'needs_repeat');
+  assert.equal(audioOnly.body.parser_mode, 'rules');
+  assert.equal(audioOnly.body.notice, 'Basic mode');
+  assert.match(String(audioOnly.body.message_en || ''), /type|typed|manual/i);
+  assert.match(String(audioOnly.body.message_ta || ''), /தட்டச்சு/);
+
+  const browserTextInBasicMode = await apiJson<ParseRes>('/api/parse', {
+    method: 'POST',
+    body: JSON.stringify({
+      text: 'two kilos of rice',
+      lang: 'en-IN',
+    }),
+  });
+  assert.equal(browserTextInBasicMode.status, 200);
+  assert.equal(browserTextInBasicMode.body.parser_mode, 'rules');
+  const items =
+    browserTextInBasicMode.body.actions[0]?.items ??
+    browserTextInBasicMode.body.pending?.draft?.items ??
+    [];
+  assert.equal(items.length, 1);
+  assert.equal(items[0].qty, 2);
+  assert.equal(items[0].unit, 'kg');
+  assert.match(String(items[0].item_en || items[0].item), /rice/i);
+});
+
+

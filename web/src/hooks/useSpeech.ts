@@ -54,6 +54,15 @@ export interface SpeechRecognitionLike {
 
 export type SpeechCtor = new () => SpeechRecognitionLike;
 
+interface ActiveRecorderBundle {
+  id: number;
+  recorder: MediaRecorder;
+  mimeType: string;
+  chunks: Blob[];
+  startedAt: number;
+  closed: boolean;
+}
+
 const MAX_TAPE_WORDS = 12;
 const IDLE_BARS = [0.22, 0.3, 0.42, 0.52, 0.38, 0.5, 0.4, 0.28, 0.2];
 
@@ -289,7 +298,7 @@ function detachRecognitionHandlers(rec: SpeechRecognitionLike | null): void {
 
 /**
  * Stateful speech + MediaRecorder conversation controller used directly by `useLiveVoiceConversation`.
- * Exported so regression tests can exercise the exact recognition, timer, permission, and flush callbacks.
+ * Exported so regression tests can exercise the exact recognition, timer, permission, recorder isolation, and flush callbacks.
  */
 export function createSpeechConversationController(
   initialOptions: UseLiveVoiceOptions,
@@ -303,9 +312,12 @@ export function createSpeechConversationController(
   let state: ConversationState = 'idle';
   let fallbackLangUsed = false;
 
-  // Monotonic tokens prevent stale callbacks, double restarts, and post-stop permission races.
+  // Monotonic tokens prevent stale callbacks, double restarts, cross-recorder chunk leakage, and post-stop races.
   let sessionToken = 0;
   let recognitionCycleId = 0;
+  let recorderSeq = 0;
+  let submissionGeneration = 0;
+  let activeSubmissionId = 0;
   let recognition: SpeechRecognitionLike | null = null;
   let restartTimer: ReturnType<typeof setTimeout> | null = null;
   let silenceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -320,20 +332,29 @@ export function createSpeechConversationController(
   let submissionInFlight = false;
   let pendingMicRequest = false;
 
-  // Web Audio AnalyserNode + MediaRecorder state
+  // Web Audio AnalyserNode + per-recorder isolated bundle
   let audioStream: MediaStream | null = null;
   let audioCtx: AudioContext | null = null;
   let analyser: AnalyserNode | null = null;
-  let mediaRecorder: MediaRecorder | null = null;
-  let mediaChunks: Blob[] = [];
-  let mediaMimeType = 'audio/webm';
-  let segmentStartedAt = 0;
+  let activeRecorder: ActiveRecorderBundle | null = null;
   let rafId: number | null = null;
   let analyserActive = false;
 
   const updateState = (next: ConversationState) => {
     state = next;
     callbacks.setState(next);
+  };
+
+  const resetFallbackLang = () => {
+    if (fallbackLangUsed) {
+      fallbackLangUsed = false;
+      callbacks.setFallbackLangUsed?.(false);
+    }
+  };
+
+  const invalidateInFlightSubmissions = () => {
+    submissionGeneration += 1;
+    submissionInFlight = false;
   };
 
   const clearSilenceTimer = () => {
@@ -389,20 +410,26 @@ export function createSpeechConversationController(
     );
   };
 
-  const stopRecorderSilently = () => {
-    const rec = mediaRecorder;
-    mediaRecorder = null;
-    mediaChunks = [];
-    segmentStartedAt = 0;
-    if (rec && rec.state !== 'inactive') {
-      try {
-        rec.onstop = null;
-        rec.ondataavailable = null;
+  const disposeRecorderBundle = (bundle: ActiveRecorderBundle | null) => {
+    if (!bundle) return;
+    bundle.closed = true;
+    bundle.chunks = [];
+    const rec = bundle.recorder;
+    try {
+      rec.onstop = null;
+      rec.ondataavailable = null;
+      if (rec.state !== 'inactive') {
         rec.stop();
-      } catch {
-        // ignore
       }
+    } catch {
+      // ignore
     }
+  };
+
+  const stopRecorderSilently = () => {
+    const bundle = activeRecorder;
+    activeRecorder = null;
+    disposeRecorderBundle(bundle);
   };
 
   const startRecorderSegment = (resetSubmissionLock = false): boolean => {
@@ -413,56 +440,80 @@ export function createSpeechConversationController(
       const recorder = mimeType
         ? new MediaRecorder(audioStream, { mimeType })
         : new MediaRecorder(audioStream);
-      mediaMimeType = recorder.mimeType || mimeType || 'audio/webm';
-      mediaChunks = [];
-      segmentStartedAt = Date.now();
+      const bundle: ActiveRecorderBundle = {
+        id: ++recorderSeq,
+        recorder,
+        mimeType: recorder.mimeType || mimeType || 'audio/webm',
+        chunks: [],
+        startedAt: Date.now(),
+        closed: false,
+      };
       if (resetSubmissionLock) {
         segmentSubmitted = false;
       }
       recorder.ondataavailable = (ev) => {
-        if (mediaRecorder !== recorder) return;
+        if (bundle.closed) return;
         if (ev.data && ev.data.size > 0) {
-          mediaChunks.push(ev.data);
+          bundle.chunks.push(ev.data);
         }
       };
       recorder.start(250);
-      mediaRecorder = recorder;
+      activeRecorder = bundle;
       return true;
     } catch {
-      mediaRecorder = null;
-      mediaChunks = [];
-      segmentStartedAt = 0;
+      activeRecorder = null;
       return false;
     }
   };
 
-  const hasUsableRecordedAudio = (): boolean => {
-    if (mediaChunks.some((chunk) => chunk && chunk.size > 0)) return true;
-    return false;
+  const hasUsableRecordedAudio = (bundle: ActiveRecorderBundle | null = activeRecorder): boolean => {
+    if (!bundle || bundle.closed) return false;
+    return bundle.chunks.some((chunk) => chunk && chunk.size > 0);
   };
 
-  const harvestRecordedAudio = async (): Promise<AudioCapturePayload | undefined> => {
-    const rec = mediaRecorder;
-    mediaRecorder = null;
-    segmentStartedAt = 0;
-    if (!rec) {
-      mediaChunks = [];
-      return undefined;
+  const hasRecordedAudioCandidate = (bundle: ActiveRecorderBundle | null = activeRecorder): boolean => {
+    if (!bundle || bundle.closed) return false;
+    return (
+      bundle.chunks.some((chunk) => chunk && chunk.size > 0) ||
+      (bundle.startedAt > 0 && Date.now() - bundle.startedAt >= 250)
+    );
+  };
+
+  /**
+   * Detaches and harvests ONLY the given recorder bundle's private chunk buffer.
+   * Never reads from or clears any replacement recorder started afterwards.
+   */
+  const harvestRecorderBundle = async (
+    bundle: ActiveRecorderBundle | null
+  ): Promise<AudioCapturePayload | undefined> => {
+    if (!bundle || bundle.closed) return undefined;
+    if (activeRecorder === bundle) {
+      activeRecorder = null;
     }
 
-    const mimeType = (rec.mimeType || mediaMimeType || 'audio/webm').split(';')[0];
-    if (rec.state === 'inactive') {
-      const chunks = mediaChunks.splice(0);
+    const rec = bundle.recorder;
+    const mimeType = (rec.mimeType || bundle.mimeType || 'audio/webm').split(';')[0];
+
+    const encodeOwnedChunks = async (): Promise<AudioCapturePayload | undefined> => {
+      bundle.closed = true;
+      rec.onstop = null;
+      rec.ondataavailable = null;
+      const chunks = bundle.chunks.splice(0);
       if (chunks.length === 0) return undefined;
       const blob = new Blob(chunks, { type: mimeType });
       if (blob.size === 0 || blob.size > 3_500_000) return undefined;
       const base64 = await blobToBase64(blob);
       return base64 ? { base64, mimeType } : undefined;
+    };
+
+    if (rec.state === 'inactive') {
+      return encodeOwnedChunks();
     }
 
     return new Promise((resolve) => {
       let settled = false;
       let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
       const finish = async () => {
         if (settled) return;
         settled = true;
@@ -470,26 +521,15 @@ export function createSpeechConversationController(
           globalThis.clearTimeout(fallbackTimer);
           fallbackTimer = null;
         }
-        rec.onstop = null;
-        rec.ondataavailable = null;
-        const chunks = mediaChunks.splice(0);
-        if (chunks.length === 0) {
-          resolve(undefined);
-          return;
-        }
-        const blob = new Blob(chunks, { type: mimeType });
-        if (blob.size === 0 || blob.size > 3_500_000) {
-          resolve(undefined);
-          return;
-        }
-        const base64 = await blobToBase64(blob);
-        resolve(base64 ? { base64, mimeType } : undefined);
+        const payload = await encodeOwnedChunks();
+        resolve(payload);
       };
 
-      // Allow final dataavailable chunk emitted on stop() to be collected before finishing.
+      // Final dataavailable chunk belongs strictly to this bundle's private chunk array.
       rec.ondataavailable = (ev) => {
+        if (bundle.closed) return;
         if (ev.data && ev.data.size > 0) {
-          mediaChunks.push(ev.data);
+          bundle.chunks.push(ev.data);
         }
       };
       rec.onstop = () => {
@@ -602,6 +642,7 @@ export function createSpeechConversationController(
     active = false;
     pendingMicRequest = false;
     sessionToken += 1;
+    invalidateInFlightSubmissions();
     callbacks.setConversationActive(false);
     teardownRecognition();
     stopAudioAnalyser();
@@ -649,14 +690,25 @@ export function createSpeechConversationController(
       teardownRecognition();
     }
 
+    const ownedRecorder = activeRecorder;
+    activeRecorder = null;
+    const myGeneration = submissionGeneration;
+    const mySubmissionId = ++activeSubmissionId;
+
     submissionInFlight = true;
     updateState('thinking');
-    void harvestRecordedAudio()
+    void harvestRecorderBundle(ownedRecorder)
       .then((audio) => {
+        if (myGeneration !== submissionGeneration || activeSubmissionId !== mySubmissionId) {
+          return;
+        }
         submissionInFlight = false;
         onFinalUtterance(utterance, confidence, audio);
       })
       .catch(() => {
+        if (myGeneration !== submissionGeneration || activeSubmissionId !== mySubmissionId) {
+          return;
+        }
         submissionInFlight = false;
         onFinalUtterance(utterance, confidence, undefined);
       });
@@ -668,7 +720,7 @@ export function createSpeechConversationController(
    */
   const tryStartOptionalCompanionAudio = async (expectedSessionToken: number) => {
     if (audioStream) {
-      if (state === 'listening' && !mediaRecorder) {
+      if (state === 'listening' && !activeRecorder) {
         startRecorderSegment(false);
       }
       attachOptionalAnalyser(audioStream);
@@ -1008,6 +1060,8 @@ export function createSpeechConversationController(
     }
 
     stopSpeaking();
+    invalidateInFlightSubmissions();
+    resetFallbackLang();
     consecutiveErrorCount = 0;
     callbacks.setTapeWords([]);
     callbacks.setSpeechError(null);
@@ -1044,9 +1098,8 @@ export function createSpeechConversationController(
     callbacks.setInterimText('');
 
     const hasApi = Boolean(getSpeechRecognitionCtor());
-    const hasAudioDuration =
-      mediaChunks.some((c) => c && c.size > 0) ||
-      (segmentStartedAt > 0 && Date.now() - segmentStartedAt >= 250);
+    const ownedRecorder = activeRecorder;
+    const hasAudioDuration = hasRecordedAudioCandidate(ownedRecorder);
     const hasUncommittedAudio = hasApi
       ? Boolean(bufferedText) || (speechDetectedInCycle && hasAudioDuration)
       : hasAudioDuration;
@@ -1055,8 +1108,14 @@ export function createSpeechConversationController(
 
     let audio: AudioCapturePayload | undefined;
     if (shouldHarvest && claimSegmentForSubmission()) {
+      activeRecorder = null;
+      const myGeneration = submissionGeneration;
+      const mySubmissionId = ++activeSubmissionId;
       submissionInFlight = true;
-      audio = await harvestRecordedAudio();
+      audio = await harvestRecorderBundle(ownedRecorder);
+      if (myGeneration !== submissionGeneration || activeSubmissionId !== mySubmissionId) {
+        return null;
+      }
       submissionInFlight = false;
     }
 
@@ -1073,6 +1132,7 @@ export function createSpeechConversationController(
     active = false;
     pendingMicRequest = false;
     sessionToken += 1;
+    invalidateInFlightSubmissions();
     callbacks.setConversationActive(false);
     stopSpeaking();
     teardownRecognition();
@@ -1128,6 +1188,7 @@ export function createSpeechConversationController(
   };
 
   const discardUtterance = () => {
+    invalidateInFlightSubmissions();
     clearSilenceTimer();
     clearRestartTimer();
     captureSeg = createCaptureSegment();
@@ -1167,11 +1228,8 @@ export function createSpeechConversationController(
 
     const text = `${finalBuffer} ${interimBuffer}`.trim() || getCombinedSegmentText(captureSeg);
     const hasApi = Boolean(getSpeechRecognitionCtor());
-    const hasRecordedCandidate = Boolean(
-      mediaRecorder &&
-        (mediaChunks.some((c) => c && c.size > 0) ||
-          (segmentStartedAt > 0 && Date.now() - segmentStartedAt >= 250))
-    );
+    const ownedRecorder = activeRecorder;
+    const hasRecordedCandidate = hasRecordedAudioCandidate(ownedRecorder);
     const hasAudioToFlush = hasApi ? speechDetectedInCycle && hasRecordedCandidate : hasRecordedCandidate;
 
     if (!text && !hasAudioToFlush) {
@@ -1180,19 +1238,41 @@ export function createSpeechConversationController(
 
     if (!claimSegmentForSubmission()) return null;
     teardownRecognition();
+    activeRecorder = null;
     finalBuffer = '';
     interimBuffer = '';
     callbacks.setInterimText('');
+
+    const myGeneration = submissionGeneration;
+    const mySubmissionId = ++activeSubmissionId;
     submissionInFlight = true;
     updateState('thinking');
 
-    const audio = await harvestRecordedAudio();
+    const audio = await harvestRecorderBundle(ownedRecorder);
+    if (myGeneration !== submissionGeneration || activeSubmissionId !== mySubmissionId) {
+      return null;
+    }
     submissionInFlight = false;
 
     if (!text && !audio) {
       segmentSubmitted = false;
       captureSeg = createCaptureSegment();
-      updateState(active ? 'listening' : 'idle');
+      if (!active) {
+        updateState('idle');
+        return null;
+      }
+      // Recover cleanly: start a replacement recorder/recognizer BEFORE displaying 'listening'.
+      if (hasApi) {
+        startRecognitionCycle();
+      } else {
+        const restarted = startRecorderSegment(true);
+        if (restarted) {
+          callbacks.setConversationActive(true);
+          updateState('listening');
+        } else {
+          failAndStop(formatRecorderStartFailureMessage());
+        }
+      }
       return null;
     }
     return { text, audio };
@@ -1240,13 +1320,17 @@ export function createSpeechConversationController(
     active = false;
     pendingMicRequest = false;
     sessionToken += 1;
+    invalidateInFlightSubmissions();
     stopSpeaking();
     teardownRecognition();
     stopAudioAnalyser();
   };
 
   const updateOptions = (next: UseLiveVoiceOptions) => {
-    lang = next.lang;
+    if (next.lang !== lang) {
+      lang = next.lang;
+      resetFallbackLang();
+    }
     voiceEnabled = next.voiceEnabled;
     onFinalUtterance = next.onFinalUtterance;
   };
@@ -1277,7 +1361,7 @@ export function createSpeechConversationController(
       segmentSubmitted,
       submissionInFlight,
       hasAudioStream: Boolean(audioStream),
-      hasMediaRecorder: Boolean(mediaRecorder),
+      hasMediaRecorder: Boolean(activeRecorder && !activeRecorder.closed),
       analyserActive,
     }),
   };

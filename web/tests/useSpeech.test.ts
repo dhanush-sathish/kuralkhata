@@ -766,3 +766,231 @@ test('tick racing with final result and onend submits a single spoken command at
     restore();
   }
 });
+
+test('Priority 2: recorder isolation & submission identity prevent cross-recorder audio bleed on discard/restart, while preserving intentional end-and-submit', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  const stream = createMockStream(1);
+  const restore = installBrowserEnv({
+    withSpeechRecognition: true,
+    withMediaRecorder: true,
+    getUserMedia: async () => stream,
+  });
+  try {
+    MockMediaRecorder.delayStopMs = 50;
+    const { controller, ui } = createHarness('ta-IN');
+    controller.startConversation();
+    await flushMicrotasks();
+
+    // Recorder A captures audio-A and recognizer A emits final transcript A with a 50 ms stop delay.
+    const recA = MockSpeechRecognition.instances[0];
+    const mediaRecA = MockMediaRecorder.instances[0];
+    assert.ok(recA && mediaRecA);
+    mediaRecA.emitChunk('audio-A');
+
+    recA.onresult?.(makeResultEvent('transcript A', true));
+    // Recorder A's stop is now pending for 50 ms. Immediately discard A and start B.
+    controller.discardUtterance();
+    await flushMicrotasks();
+
+    assert.equal(MockSpeechRecognition.instances.length, 2, 'discard should start recognizer B');
+    assert.equal(MockMediaRecorder.instances.length, 2, 'discard should start replacement recorder B');
+    const recB = MockSpeechRecognition.instances[1];
+    const mediaRecB = MockMediaRecorder.instances[1];
+
+    // Deliver a chunk to recorder B BEFORE recorder A finishes its delayed stop!
+    mediaRecB.emitChunk('audio-B');
+
+    // Now advance past recorder A's 50 ms delayed stop.
+    t.mock.timers.tick(60);
+    await flushMicrotasks(16);
+
+    // Stale submission A must be completely invalidated — never paired with audio-B or emitted.
+    assert.equal(ui.submissions.length, 0, 'discarded submission A must NOT emit after delayed stop');
+
+    // Recorder B must still have its own isolated audio-B available for its own submission!
+    recB.onresult?.(makeResultEvent('transcript B', true));
+    t.mock.timers.tick(60);
+    await flushMicrotasks(16);
+
+    assert.equal(ui.submissions.length, 1, 'only submission B must fire');
+    assert.equal(ui.submissions[0].transcript, 'transcript B');
+    assert.ok(ui.submissions[0].audio?.base64, 'submission B must include its own audio');
+    const decodedB = Buffer.from(ui.submissions[0].audio!.base64, 'base64').toString('utf8');
+    assert.equal(decodedB, 'audio-B', 'submission B must carry exact bytes of audio-B (no cross-bleed)');
+
+    // Cleanup during an in-flight harvest must also invalidate stale completion.
+    controller.interruptAndListen();
+    await flushMicrotasks();
+    const recC = MockSpeechRecognition.instances[MockSpeechRecognition.instances.length - 1];
+    const mediaRecC = MockMediaRecorder.instances[MockMediaRecorder.instances.length - 1];
+    mediaRecC.emitChunk('audio-C');
+    recC.onresult?.(makeResultEvent('transcript C', true));
+    controller.cleanup();
+    t.mock.timers.tick(60);
+    await flushMicrotasks(16);
+    assert.equal(ui.submissions.length, 1, 'cleanup must invalidate stale in-flight completion');
+
+    // Intentional end-and-submit (endConversationWithAudio) preserves exact-once submission with its own audio.
+    const { controller: cEnd, ui: uiEnd } = createHarness('ta-IN');
+    cEnd.startConversation();
+    await flushMicrotasks();
+    const recEnd = MockSpeechRecognition.instances[MockSpeechRecognition.instances.length - 1];
+    const mediaRecEnd = MockMediaRecorder.instances[MockMediaRecorder.instances.length - 1];
+    mediaRecEnd.emitChunk('audio-end');
+    recEnd.onresult?.(makeResultEvent('2 kg rice', false));
+
+    const endPromise = cEnd.endConversationWithAudio();
+    t.mock.timers.tick(60);
+    const endPayload = await endPromise;
+    await flushMicrotasks(12);
+
+    assert.ok(endPayload !== null, 'intentional end-and-submit must return the buffered capture');
+    assert.equal(endPayload.text, '2 kg rice');
+    assert.ok(endPayload.audio?.base64);
+    assert.equal(Buffer.from(endPayload.audio!.base64, 'base64').toString('utf8'), 'audio-end');
+    assert.equal(uiEnd.submissions.length, 0, 'end-and-submit must not also double-emit via onFinalUtterance');
+    assert.equal(uiEnd.state, 'idle');
+    cEnd.cleanup();
+  } finally {
+    restore();
+  }
+});
+
+test('Priority 3A: recorder-only empty tick harvest starts replacement recorder before listening, supports second recording, or fails to idle with Retry', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  const stream = createMockStream(1);
+  const restore = installBrowserEnv({
+    withSpeechRecognition: false,
+    withMediaRecorder: true,
+    getUserMedia: async () => stream,
+  });
+  try {
+    const { controller, ui } = createHarness('ta-IN');
+    controller.startConversation();
+    await flushMicrotasks();
+
+    assert.equal(ui.state, 'listening');
+    assert.equal(MockMediaRecorder.instances.length, 1);
+
+    // Advance >= 250ms with NO chunks emitted -> tick harvests empty audio.
+    t.mock.timers.tick(300);
+    const emptyHarvest = await controller.flushCurrentUtteranceWithAudio();
+    await flushMicrotasks();
+
+    assert.equal(emptyHarvest, null, 'empty harvest should return null');
+    assert.equal(MockMediaRecorder.instances.length, 2, 'must start a replacement recorder BEFORE entering listening');
+    assert.equal(MockMediaRecorder.instances[1].state, 'recording');
+    assert.equal(ui.state, 'listening');
+    assert.equal(ui.conversationActive, true);
+    assert.equal(ui.speechError, null);
+
+    // Second recording succeeds and returns exact payload bytes!
+    MockMediaRecorder.instances[1].emitChunk('second-take-bytes');
+    const secondHarvest = await controller.flushCurrentUtteranceWithAudio();
+    await flushMicrotasks();
+
+    assert.ok(secondHarvest && secondHarvest.audio?.base64, 'second recording should succeed after empty harvest recovery');
+    assert.equal(
+      Buffer.from(secondHarvest.audio!.base64, 'base64').toString('utf8'),
+      'second-take-bytes'
+    );
+
+    // Now test failure to start replacement recorder on empty harvest -> must return to idle with actionable Retry!
+    controller.interruptAndListen();
+    await flushMicrotasks();
+    assert.equal(MockMediaRecorder.instances.length, 3);
+    t.mock.timers.tick(300);
+
+    MockMediaRecorder.throwOnStart = true;
+    const failedRecovery = await controller.flushCurrentUtteranceWithAudio();
+    await flushMicrotasks();
+
+    assert.equal(failedRecovery, null);
+    assert.equal(ui.state, 'idle', 'must return to idle if replacement recorder cannot start');
+    assert.equal(ui.conversationActive, false);
+    assert.ok(ui.speechError && /audio recording/i.test(ui.speechError));
+    assert.ok(stream.tracks.every((tr) => tr.stopCount === 1), 'tracks must be released on recovery failure');
+
+    controller.cleanup();
+  } finally {
+    restore();
+  }
+});
+
+test('Priority 4: language fallback resets on fresh conversation start and on explicit language change while staying bounded per session', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const restore = installBrowserEnv({ withSpeechRecognition: true, withMediaRecorder: false });
+  try {
+    const { controller, ui } = createHarness('ta-IN');
+
+    // Session 1: ta-IN fails with language-not-supported -> falls back to en-IN.
+    controller.startConversation();
+    const rec1 = MockSpeechRecognition.instances[0];
+    assert.equal(rec1.lang, 'ta-IN');
+
+    rec1.onerror?.({ error: 'language-not-supported' });
+    rec1.onend?.();
+    t.mock.timers.tick(250);
+
+    assert.equal(MockSpeechRecognition.instances.length, 2);
+    const rec2 = MockSpeechRecognition.instances[1];
+    assert.equal(rec2.lang, 'en-IN');
+    assert.equal(ui.fallbackLangUsed, true);
+
+    // End session 1, then start a fresh session with ta-IN still selected -> must retry ta-IN!
+    controller.endConversation();
+    controller.startConversation();
+
+    assert.equal(MockSpeechRecognition.instances.length, 3);
+    const rec3 = MockSpeechRecognition.instances[2];
+    assert.equal(rec3.lang, 'ta-IN');
+    assert.equal(ui.fallbackLangUsed, false);
+    assert.deepEqual(
+      MockSpeechRecognition.instances.map((r) => r.lang),
+      ['ta-IN', 'en-IN', 'ta-IN']
+    );
+
+    // Trigger fallback again in session 2 -> en-IN, then verify explicit language change resets fallbackLangUsed.
+    rec3.onerror?.({ error: 'language-not-supported' });
+    rec3.onend?.();
+    t.mock.timers.tick(250);
+    assert.equal(MockSpeechRecognition.instances.length, 4);
+    assert.equal(MockSpeechRecognition.instances[3].lang, 'en-IN');
+    assert.equal(ui.fallbackLangUsed, true);
+
+    controller.updateOptions({
+      lang: 'en-IN',
+      voiceEnabled: false,
+      onFinalUtterance: () => {},
+    });
+    assert.equal(ui.fallbackLangUsed, false, 'explicit language change must reset fallbackLangUsed');
+
+    controller.updateOptions({
+      lang: 'ta-IN',
+      voiceEnabled: false,
+      onFinalUtterance: () => {},
+    });
+    controller.interruptAndListen();
+    const rec5 = MockSpeechRecognition.instances[MockSpeechRecognition.instances.length - 1];
+    assert.equal(rec5.lang, 'ta-IN', 'switching back to ta-IN must use ta-IN rather than stuck en-IN');
+
+    // Within a single session, fallback remains bounded (ta-IN -> en-IN -> stops with error).
+    rec5.onerror?.({ error: 'language-not-supported' });
+    rec5.onend?.();
+    t.mock.timers.tick(250);
+    const rec6 = MockSpeechRecognition.instances[MockSpeechRecognition.instances.length - 1];
+    assert.equal(rec6.lang, 'en-IN');
+
+    rec6.onerror?.({ error: 'language-not-supported' });
+    rec6.onend?.();
+    t.mock.timers.tick(500);
+    assert.equal(ui.state, 'idle');
+    assert.equal(ui.conversationActive, false);
+    assert.ok(ui.speechError && ui.speechError.length > 0);
+
+    controller.cleanup();
+  } finally {
+    restore();
+  }
+});
+

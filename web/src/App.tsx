@@ -69,19 +69,27 @@ import type {
   VoiceParsedCancellation,
 } from './types';
 import {
+  createLiveVoiceCoordinator,
   getTamilFlowStatus,
   hasLatinLetters,
-  isTotalOrFinishCommand,
   LIVE_TAMIL_MESSAGES,
-  matchSpokenApproval,
-  matchSpokenPaymentMode,
+  type LiveInputTranscriptEvent,
+  type SplitPaymentReviewDetails,
 } from './utils/liveVoiceController';
 
 declare global {
   interface Window {
     kuralkhataSay?: (text: string) => Promise<void>;
     kuralkhataTestLiveAction?: (payload: LiveTalkActionPayload) => void;
-    kuralkhataTestLiveTranscript?: (text: string) => void;
+    kuralkhataTestLiveTranscript?: (
+      text: string,
+      opts?: {
+        isFinal?: boolean;
+        endpointReliable?: boolean;
+        utteranceId?: string;
+        sessionId?: number;
+      }
+    ) => void;
     kuralkhataTestLiveUnavailable?: (message?: string) => void;
   }
 }
@@ -458,6 +466,17 @@ export function App() {
     }
   }, []);
 
+  const liveVoiceCoordinatorRef = useRef(createLiveVoiceCoordinator());
+  const liveTalkControlRef = useRef<{
+    invalidatePendingUtterance: () => void;
+    getActiveSessionId: () => number | null;
+    getCurrentUtteranceId: () => string | null;
+  } | null>(null);
+  const testTranscriptSeqRef = useRef(0);
+  const [splitPaymentReview, setSplitPaymentReview] = useState<SplitPaymentReviewDetails | null>(
+    null
+  );
+
   const invalidateDraftConfirmation = useCallback(() => {
     const existing = activeDraftRef.current;
     if (existing && existing.status === 'open') {
@@ -465,6 +484,9 @@ export function App() {
     }
     approvedDraftKeyRef.current = null;
     approvalUnclearCountRef.current = 0;
+    liveVoiceCoordinatorRef.current.invalidatePendingSpeech();
+    liveTalkControlRef.current?.invalidatePendingUtterance();
+    setSplitPaymentReview(null);
     setActiveDraft(null);
     setConfirmActions([]);
     setConfirmError(null);
@@ -479,6 +501,7 @@ export function App() {
     setLiveBillCustomerId(null);
     setProposedCustomer(null);
     setLiveBillTotalOverride(null);
+    setSplitPaymentReview(null);
     clearDraftStorage(metaRef.current?.shop_id || 'sri-murugan-maligai');
     invalidateDraftConfirmation();
   }, [clearDraftStorage, invalidateDraftConfirmation]);
@@ -975,7 +998,7 @@ export function App() {
 
   const liveTalkActiveRef = useRef(false);
   const handleLiveActionRef = useRef<(payload: LiveTalkActionPayload) => void>(() => {});
-  const handleLiveInputTranscriptRef = useRef<(chunk: string, utterance: string) => void>(() => {});
+  const handleLiveInputTranscriptRef = useRef<(event: LiveInputTranscriptEvent) => void>(() => {});
   const handleConfirmCommitRef = useRef<() => Promise<void>>(async () => {});
   const handleCancelConfirmRef = useRef<() => void>(() => {});
   const openConfirmForLiveBillRef = useRef<
@@ -989,6 +1012,7 @@ export function App() {
   >(async () => false);
 
   const handleLiveUnavailable = useCallback((message?: string) => {
+    liveVoiceCoordinatorRef.current.invalidatePendingSpeech();
     setLiveTalkEnabled(false);
     setLiveTalkNotice(
       message && !hasLatinLetters(message) ? message : LIVE_TAMIL_MESSAGES.liveUnavailableFallback
@@ -1020,7 +1044,7 @@ export function App() {
     onAction: (payload) => handleLiveActionRef.current(payload),
     onUnavailable: handleLiveUnavailable,
     onModelTranscript: handleLiveModelTranscript,
-    onInputTranscript: (chunk, utterance) => handleLiveInputTranscriptRef.current(chunk, utterance),
+    onInputTranscript: (event) => handleLiveInputTranscriptRef.current(event),
     onTurnComplete: ({ tamil_only_violation }) => {
       liveHelperTurnDoneRef.current = true;
       if (isDevMode && tamil_only_violation) {
@@ -1030,6 +1054,11 @@ export function App() {
   });
 
   liveTalkActiveRef.current = liveTalk.conversationActive;
+  liveTalkControlRef.current = {
+    invalidatePendingUtterance: liveTalk.invalidatePendingUtterance,
+    getActiveSessionId: liveTalk.getActiveSessionId,
+    getCurrentUtteranceId: liveTalk.getCurrentUtteranceId,
+  };
 
   const buildCurrentLiveUiState = useCallback((): LiveUiStatePayload => {
     const rows = liveBillRowsRef.current;
@@ -1212,19 +1241,37 @@ export function App() {
                   ? Math.round(action.amount_inr * 100)
                   : undefined;
 
+        const isLumpSumGroceries =
+          action.items.length === 1 &&
+          action.items[0].item.trim().toLowerCase() === 'groceries' &&
+          !action.items[0].catalog_item_id &&
+          typeof amountPaise === 'number' &&
+          amountPaise > 0;
+
         const res = await api.createDraft({
           intent: mappedIntent,
-          items: action.items.map((it) => ({
-            item: it.item,
-            qty: it.qty,
-            unit: it.unit,
-            catalog_item_id: it.catalog_item_id,
-            explicit_price: it.explicit_price,
-            explicit_price_paise: it.explicit_price ? it.amount_paise : undefined,
-            explicit_price_inr: it.explicit_price ? it.amount_inr : undefined,
-            unit_assumed: it.unit_assumed,
-            quantity_confirmed: it.quantity_confirmed,
-          })),
+          items: action.items.map((it) => {
+            const lumpSum = isLumpSumGroceries && !it.explicit_price;
+            return {
+              item: it.item,
+              qty: it.qty,
+              unit: it.unit,
+              catalog_item_id: it.catalog_item_id,
+              explicit_price: lumpSum ? true : it.explicit_price,
+              explicit_price_paise: lumpSum
+                ? amountPaise
+                : it.explicit_price
+                  ? it.amount_paise
+                  : undefined,
+              explicit_price_inr: lumpSum
+                ? undefined
+                : it.explicit_price
+                  ? it.amount_inr
+                  : undefined,
+              unit_assumed: it.unit_assumed,
+              quantity_confirmed: it.quantity_confirmed,
+            };
+          }),
           payment_mode: action.payment_mode ?? null,
           customer_id: action.customer_id ?? null,
           proposed_customer: proposed,
@@ -1426,6 +1473,8 @@ export function App() {
     }
     approvedDraftKeyRef.current = null;
     approvalUnclearCountRef.current = 0;
+    liveVoiceCoordinatorRef.current.invalidatePendingSpeech();
+    liveTalkControlRef.current?.invalidatePendingUtterance();
     clearPendingOpStorage(metaRef.current?.shop_id || 'sri-murugan-maligai');
     setActiveDraft(null);
     setConfirmActions([]);
@@ -1437,101 +1486,124 @@ export function App() {
   handleConfirmCommitRef.current = handleConfirmCommit;
   handleCancelConfirmRef.current = handleCancelConfirm;
 
-  // Application-controlled spoken payment & confirmation approval handler
-  handleLiveInputTranscriptRef.current = (_chunk: string, utterance: string) => {
-    const cleaned = utterance.trim();
-    if (!cleaned) return;
-
-    // 1. Confirmation approval ONLY while ConfirmSheet is open for exact draft.id + draft.version
+  // Application-controlled spoken payment & confirmation approval handler.
+  // Decisions ONLY execute on finalized user utterances with a reliable endpoint,
+  // bound to the same live session and same open draft ID/version, with per-utterance consumption.
+  handleLiveInputTranscriptRef.current = (event: LiveInputTranscriptEvent) => {
     const openDraft = activeDraftRef.current;
-    if (openDraft) {
-      const draftKey = `${openDraft.id}:v${openDraft.version}`;
-      if (approvedDraftKeyRef.current === draftKey || submitLockRef.current) return;
+    const rows = liveBillRowsRef.current;
+    const hasUnpriced = rows.some(
+      (r) => Boolean(r.priceUnknown) || ((r.lineTotalPaise ?? Math.round(r.lineTotal * 100)) <= 0)
+    );
+    const runningPaise = rows.reduce(
+      (sum, r) => sum + (r.priceUnknown ? 0 : (r.lineTotalPaise ?? Math.round(r.lineTotal * 100))),
+      0
+    );
+    const billTotalPaise =
+      typeof liveBillTotalOverrideRef.current === 'number' && liveBillTotalOverrideRef.current > 0
+        ? Math.round(liveBillTotalOverrideRef.current * 100)
+        : runningPaise;
+    const selectedCustomer = liveBillCustomerIdRef.current
+      ? customersRef.current.find((c) => c.id === liveBillCustomerIdRef.current) ?? null
+      : null;
+    const openingBalancePaise = selectedCustomer
+      ? selectedCustomer.balance_paise ?? Math.round(selectedCustomer.balance_inr * 100)
+      : 0;
+    const hasCustomer = Boolean(liveBillCustomerIdRef.current) || Boolean(proposedCustomerRef.current);
 
-      const decision = matchSpokenApproval(cleaned);
-      if (decision === 'approve') {
-        approvedDraftKeyRef.current = draftKey;
-        approvalUnclearCountRef.current = 0;
-        setLiveHelperText(LIVE_TAMIL_MESSAGES.saving);
-        void handleConfirmCommitRef.current();
-        return;
-      }
-      if (decision === 'reject') {
-        approvalUnclearCountRef.current = 0;
-        handleCancelConfirmRef.current();
-        setLiveHelperText(LIVE_TAMIL_MESSAGES.cancelledReview);
-        showAssistantReply({ ta: LIVE_TAMIL_MESSAGES.cancelledReview, en: '' }, 3000);
-        return;
-      }
-      if (cleaned.length >= 2) {
-        if (approvalUnclearCountRef.current === 0) {
-          approvalUnclearCountRef.current = 1;
-          setLiveHelperText(LIVE_TAMIL_MESSAGES.askSave);
-        } else {
-          setLiveHelperText(LIVE_TAMIL_MESSAGES.askSaveFallbackTap);
-        }
-      }
+    const effect = liveVoiceCoordinatorRef.current.handleInputTranscript(event, {
+      activeSessionId: liveTalkControlRef.current?.getActiveSessionId() ?? null,
+      openDraftKey: openDraft ? `${openDraft.id}:v${openDraft.version}` : null,
+      approvedDraftKey: approvedDraftKeyRef.current,
+      submitLocked: submitLockRef.current,
+      rowCount: rows.length,
+      hasUnpriced,
+      awaitingPaymentMethod: awaitingPaymentMethodRef.current,
+      offerCreditOnPayment: offerCreditOnPaymentRef.current,
+      hasCustomer,
+      billTotalPaise,
+      openingBalancePaise,
+    });
+
+    if (effect.effect === 'commit_draft') {
+      approvedDraftKeyRef.current = effect.draftKey;
+      approvalUnclearCountRef.current = 0;
+      setLiveHelperText(LIVE_TAMIL_MESSAGES.saving);
+      void handleConfirmCommitRef.current();
       return;
     }
 
-    // 2. Payment mode matching when payment method was asked or finish command spoken
-    const rows = liveBillRowsRef.current;
-    if (rows.length > 0) {
-      const hasUnpriced = rows.some(
-        (r) => Boolean(r.priceUnknown) || ((r.lineTotalPaise ?? Math.round(r.lineTotal * 100)) <= 0)
+    if (effect.effect === 'cancel_draft') {
+      approvalUnclearCountRef.current = 0;
+      handleCancelConfirmRef.current();
+      setLiveHelperText(LIVE_TAMIL_MESSAGES.cancelledReview);
+      showAssistantReply({ ta: LIVE_TAMIL_MESSAGES.cancelledReview, en: '' }, 3000);
+      return;
+    }
+
+    if (effect.effect === 'prompt_unclear') {
+      approvalUnclearCountRef.current = liveVoiceCoordinatorRef.current.getUnclearCount();
+      setLiveHelperText(
+        effect.fallbackToTap ? LIVE_TAMIL_MESSAGES.askSaveFallbackTap : LIVE_TAMIL_MESSAGES.askSave
       );
-      if (awaitingPaymentMethodRef.current) {
-        if (hasUnpriced) {
-          setLiveHelperText(LIVE_TAMIL_MESSAGES.unpricedBlocksReview);
-          return;
-        }
-        const allowCredit =
-          offerCreditOnPaymentRef.current ||
-          Boolean(liveBillCustomerIdRef.current) ||
-          Boolean(proposedCustomerRef.current);
-        const mode = matchSpokenPaymentMode(cleaned, allowCredit);
-        if (mode) {
-          setAwaitingPaymentMethod(false);
-          setLiveBillPaymentMode(mode);
-          if (mode !== 'credit') {
-            setLiveBillCustomerId(null);
-            setProposedCustomer(null);
-          }
-          void openConfirmForLiveBillRef.current(
-            rows,
-            mode,
-            mode === 'credit' ? liveBillCustomerIdRef.current : null,
-            mode === 'credit' ? proposedCustomerRef.current : null,
-            liveBillTotalOverrideRef.current
-          );
-          return;
-        }
-      } else if (isTotalOrFinishCommand(cleaned)) {
-        if (hasUnpriced) {
-          setLiveHelperText(LIVE_TAMIL_MESSAGES.unpricedBlocksReview);
-          return;
-        }
-        const allowCredit =
-          Boolean(liveBillCustomerIdRef.current) || Boolean(proposedCustomerRef.current);
-        const inlineMode = matchSpokenPaymentMode(cleaned, allowCredit);
-        if (inlineMode) {
-          setLiveBillPaymentMode(inlineMode);
-          if (inlineMode !== 'credit') {
-            setLiveBillCustomerId(null);
-            setProposedCustomer(null);
-          }
-          void openConfirmForLiveBillRef.current(
-            rows,
-            inlineMode,
-            inlineMode === 'credit' ? liveBillCustomerIdRef.current : null,
-            inlineMode === 'credit' ? proposedCustomerRef.current : null,
-            liveBillTotalOverrideRef.current
-          );
-        } else {
-          setAwaitingPaymentMethod(true);
-          setOfferCreditOnPayment(allowCredit);
-        }
-      }
+      return;
+    }
+
+    if (effect.effect === 'blocked_unpriced') {
+      setLiveHelperText(LIVE_TAMIL_MESSAGES.unpricedBlocksReview);
+      return;
+    }
+
+    if (effect.effect === 'split_payment_review') {
+      // Explicitly block unsupported single-entry split, preserve customer & bill intact
+      awaitingPaymentMethodRef.current = false;
+      setAwaitingPaymentMethod(false);
+      setSplitPaymentReview(effect.resolution);
+      setLiveHelperText(effect.resolution.summaryTa);
+      return;
+    }
+
+    if (effect.effect === 'select_payment_and_review') {
+      setSplitPaymentReview(null);
+      awaitingPaymentMethodRef.current = false;
+      setAwaitingPaymentMethod(false);
+      setLiveBillPaymentMode(effect.mode);
+      void openConfirmForLiveBillRef.current(
+        rows,
+        effect.mode,
+        effect.mode === 'credit' ? liveBillCustomerIdRef.current : null,
+        effect.mode === 'credit' ? proposedCustomerRef.current : null,
+        liveBillTotalOverrideRef.current
+      );
+      return;
+    }
+
+    if (effect.effect === 'clarify_payment') {
+      awaitingPaymentMethodRef.current = true;
+      setAwaitingPaymentMethod(true);
+      const allowCredit = offerCreditOnPaymentRef.current || hasCustomer;
+      offerCreditOnPaymentRef.current = allowCredit;
+      setOfferCreditOnPayment(allowCredit);
+      setLiveHelperText(
+        effect.reason === 'credit_needs_customer'
+          ? LIVE_TAMIL_MESSAGES.askCustomerForCredit
+          : allowCredit
+            ? LIVE_TAMIL_MESSAGES.askPaymentCashUpiCredit
+            : LIVE_TAMIL_MESSAGES.askPaymentCashUpi
+      );
+      return;
+    }
+
+    if (effect.effect === 'ask_payment_method') {
+      awaitingPaymentMethodRef.current = true;
+      setAwaitingPaymentMethod(true);
+      offerCreditOnPaymentRef.current = effect.allowCredit;
+      setOfferCreditOnPayment(effect.allowCredit);
+      setLiveHelperText(
+        effect.allowCredit
+          ? LIVE_TAMIL_MESSAGES.askPaymentCashUpiCredit
+          : LIVE_TAMIL_MESSAGES.askPaymentCashUpi
+      );
     }
   };
 
@@ -2004,22 +2076,31 @@ export function App() {
         setLiveHelperText(LIVE_TAMIL_MESSAGES.unpricedBlocksReview);
         return;
       }
+      setSplitPaymentReview(null);
+      awaitingPaymentMethodRef.current = true;
+      offerCreditOnPaymentRef.current = Boolean(payload.offer_credit);
       setAwaitingPaymentMethod(true);
       setOfferCreditOnPayment(Boolean(payload.offer_credit));
       return;
     }
 
     if (payload.action === 'set_payment_mode') {
+      const activeUtt = liveTalkControlRef.current?.getCurrentUtteranceId();
+      if (activeUtt && !liveVoiceCoordinatorRef.current.consumeUtterance(activeUtt)) {
+        return;
+      }
+      setSplitPaymentReview(null);
+      awaitingPaymentMethodRef.current = false;
       setAwaitingPaymentMethod(false);
       setLiveBillPaymentMode(payload.payment_mode);
-      if (payload.payment_mode !== 'credit') {
-        setLiveBillCustomerId(null);
-        setProposedCustomer(null);
-      }
       return;
     }
 
     if (payload.action === 'request_save') {
+      const activeUtt = liveTalkControlRef.current?.getCurrentUtteranceId();
+      if (activeUtt && !liveVoiceCoordinatorRef.current.consumeUtterance(activeUtt)) {
+        return;
+      }
       const rows = liveBillRowsRef.current;
       if (rows.length === 0) return;
       const hasUnpriced = rows.some(
@@ -2029,6 +2110,8 @@ export function App() {
         setLiveHelperText(LIVE_TAMIL_MESSAGES.unpricedBlocksReview);
         return;
       }
+      setSplitPaymentReview(null);
+      awaitingPaymentMethodRef.current = false;
       setAwaitingPaymentMethod(false);
       const mode: PaymentMode =
         payload.payment_type === 'cash' ||
@@ -2038,10 +2121,6 @@ export function App() {
           : liveBillPaymentModeRef.current;
       if (mode !== liveBillPaymentModeRef.current) {
         setLiveBillPaymentMode(mode);
-        if (mode !== 'credit') {
-          setLiveBillCustomerId(null);
-          setProposedCustomer(null);
-        }
       }
       const totalOverride =
         typeof payload.bill_total_inr === 'number' && payload.bill_total_inr > 0
@@ -2061,6 +2140,9 @@ export function App() {
     }
 
     if (payload.action === 'cancel_save') {
+      liveVoiceCoordinatorRef.current.consumeUtterance(
+        liveTalkControlRef.current?.getCurrentUtteranceId()
+      );
       handleCancelConfirm();
     }
   };
@@ -2420,6 +2502,10 @@ export function App() {
         }
 
         if (result.status === 'needs_repeat') {
+          if (!trimmed && audio && result.parser_mode === 'rules') {
+            setManualEntryOpen(true);
+            setBasicModeNotice(result.notice || 'Basic mode');
+          }
           setUtteranceStatus({
             phase: 'clarify',
             heard: returnedTranscript || heardPreview,
@@ -2427,8 +2513,8 @@ export function App() {
             parserMode: result.parser_mode,
           });
           await deliverShortReply(
-            'தெளிவாகக் கேட்கவில்லை. மீண்டும் சொல்லுங்கள்.',
-            'Please repeat clearly.'
+            result.message_ta || 'தெளிவாகக் கேட்கவில்லை. மீண்டும் சொல்லுங்கள்.',
+            result.message_en || 'Please repeat clearly.'
           );
           return;
         }
@@ -2554,9 +2640,22 @@ export function App() {
       setActiveTab('home');
       handleLiveActionRef.current(payload);
     };
-    window.kuralkhataTestLiveTranscript = (text: string) => {
+    window.kuralkhataTestLiveTranscript = (text: string, opts) => {
       setActiveTab('home');
-      handleLiveInputTranscriptRef.current(text, text);
+      const isFinal = opts?.isFinal !== false;
+      const endpointReliable = opts?.endpointReliable !== false && isFinal;
+      const activeSess = liveTalkControlRef.current?.getActiveSessionId();
+      const sessionId = opts?.sessionId ?? activeSess ?? 1;
+      const utteranceId =
+        opts?.utteranceId ?? `test-u-${++testTranscriptSeqRef.current}`;
+      handleLiveInputTranscriptRef.current({
+        sessionId,
+        utteranceId,
+        chunk: text,
+        utterance: text,
+        isFinal,
+        endpointReliable,
+      });
     };
     window.kuralkhataTestLiveUnavailable = (message?: string) => {
       setActiveTab('home');
@@ -2583,6 +2682,8 @@ export function App() {
   // One-tap Live toggle: turning ON starts Live immediately; turning OFF stops mic/WS
   // without discarding the current draft or learned catalog.
   const handleToggleLiveTalk = () => {
+    liveVoiceCoordinatorRef.current.invalidatePendingSpeech();
+    liveTalk.invalidatePendingUtterance();
     if (liveTalkEnabled || liveTalk.conversationActive) {
       liveTalk.endSession();
       setLiveTalkEnabled(false);
@@ -3269,9 +3370,17 @@ export function App() {
                       <div
                         data-testid="live-talk-notice"
                         role="alert"
-                        className="rounded-xl border border-[#FCA5A5] bg-[#FEE2E2] px-3.5 py-2.5 text-[14px] font-extrabold text-[#991B1B]"
+                        className="rounded-xl border border-[#FCA5A5] bg-[#FEE2E2] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[14px] font-extrabold text-[#991B1B]"
                       >
-                        {liveTalkNotice}
+                        <span className="min-w-0 flex-1">{liveTalkNotice}</span>
+                        <button
+                          type="button"
+                          data-testid="live-retry-btn"
+                          onClick={handleToggleLiveTalk}
+                          className="min-h-[40px] shrink-0 rounded-lg bg-[#991B1B] px-3 py-1.5 text-[13px] font-extrabold text-white"
+                        >
+                          மீண்டும் முயற்சி · Retry
+                        </button>
                       </div>
                     )}
                   </section>
@@ -3473,6 +3582,130 @@ export function App() {
                         setPendingClarification(null);
                       }}
                     />
+                  )}
+
+                  {/* Split / Partial Payment Review Guard (never silently marks full bill paid) */}
+                  {splitPaymentReview && liveBillRows.length > 0 && (
+                    <section
+                      data-testid="split-payment-review"
+                      role="alert"
+                      aria-label="Split payment review"
+                      className="khata-card rounded-2xl border-2 border-[#D99B00] bg-[#FEF9E7] p-4 space-y-3"
+                    >
+                      <div className="space-y-1">
+                        <p className="text-[15px] font-extrabold text-[#92400E]">
+                          {splitPaymentReview.summaryTa}
+                        </p>
+                        <p className="text-[13px] font-semibold text-[#78350F]">
+                          {splitPaymentReview.summaryEn}
+                        </p>
+                      </div>
+
+                      <div className="rounded-xl border border-[#E5CFA0] bg-[#FFFDF5] p-3 text-[13px] font-bold text-[#1C1917] space-y-1 tabular-nums">
+                        <div className="flex justify-between">
+                          <span>இன்றைய பில் · Today&apos;s Bill</span>
+                          <span>₹{formatPaiseDisplay(splitPaymentReview.billTotalPaise)}</span>
+                        </div>
+                        {splitPaymentReview.openingBalancePaise > 0 && (
+                          <div className="flex justify-between text-[#574C3F]">
+                            <span>பழைய பாக்கி · Old Balance (once)</span>
+                            <span>₹{formatPaiseDisplay(splitPaymentReview.openingBalancePaise)}</span>
+                          </div>
+                        )}
+                        {splitPaymentReview.paidCashPaise > 0 && (
+                          <div className="flex justify-between text-[#15803D]">
+                            <span>ரொக்கம் · Cash Paid</span>
+                            <span>₹{formatPaiseDisplay(splitPaymentReview.paidCashPaise)}</span>
+                          </div>
+                        )}
+                        {splitPaymentReview.paidUpiPaise > 0 && (
+                          <div className="flex justify-between text-[#15803D]">
+                            <span>யூபிஐ · UPI Paid</span>
+                            <span>₹{formatPaiseDisplay(splitPaymentReview.paidUpiPaise)}</span>
+                          </div>
+                        )}
+                        <div className="flex justify-between border-t border-[#E5CFA0] pt-1 text-[#B91C1C]">
+                          <span>மீதி பாக்கி · Remaining Due</span>
+                          <span>₹{formatPaiseDisplay(splitPaymentReview.remainingDuePaise)}</span>
+                        </div>
+                      </div>
+
+                      {splitPaymentReview.missingCustomer && (
+                        <p
+                          data-testid="split-missing-customer"
+                          className="text-[13px] font-extrabold text-[#B91C1C]"
+                        >
+                          {LIVE_TAMIL_MESSAGES.askCustomerForCredit} · Select a customer below for the credit balance.
+                        </p>
+                      )}
+
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          data-testid="split-option-credit"
+                          onClick={() => {
+                            setSplitPaymentReview(null);
+                            setLiveBillPaymentMode('credit');
+                            if (liveBillCustomerIdRef.current || proposedCustomerRef.current) {
+                              void openConfirmForLiveBill(
+                                liveBillRowsRef.current,
+                                'credit',
+                                liveBillCustomerIdRef.current,
+                                proposedCustomerRef.current,
+                                liveBillTotalOverrideRef.current
+                              );
+                            }
+                          }}
+                          className="min-h-[44px] rounded-xl bg-[#B91C1C] px-3.5 text-[13px] font-extrabold text-white"
+                        >
+                          கடன் பதிவு (பிறகு வரவு) · Credit + Log Payment
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="split-option-cash"
+                          onClick={() => {
+                            setSplitPaymentReview(null);
+                            setLiveBillPaymentMode('cash');
+                            void openConfirmForLiveBill(
+                              liveBillRowsRef.current,
+                              'cash',
+                              null,
+                              null,
+                              liveBillTotalOverrideRef.current
+                            );
+                          }}
+                          className="min-h-[44px] rounded-xl border border-[#C7B797] bg-white px-3 text-[13px] font-extrabold text-[#1C1917]"
+                        >
+                          முழு ரொக்கம் · Full Cash
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="split-option-upi"
+                          onClick={() => {
+                            setSplitPaymentReview(null);
+                            setLiveBillPaymentMode('upi');
+                            void openConfirmForLiveBill(
+                              liveBillRowsRef.current,
+                              'upi',
+                              null,
+                              null,
+                              liveBillTotalOverrideRef.current
+                            );
+                          }}
+                          className="min-h-[44px] rounded-xl border border-[#C7B797] bg-white px-3 text-[13px] font-extrabold text-[#1C1917]"
+                        >
+                          முழு யூபிஐ · Full UPI
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="split-option-dismiss"
+                          onClick={() => setSplitPaymentReview(null)}
+                          className="min-h-[44px] rounded-xl border border-[#DFD3B8] bg-[#FAF5E6] px-3 text-[13px] font-bold text-[#574C3F]"
+                        >
+                          மூடு · Dismiss
+                        </button>
+                      </div>
+                    </section>
                   )}
 
                   {/* Mobile Live Bill */}
